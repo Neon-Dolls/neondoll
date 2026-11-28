@@ -89,6 +89,59 @@ type countingSkillInstaller struct {
 	artifact []byte
 }
 
+type proposalNotifier struct {
+	mu       sync.Mutex
+	calls    int
+	failures int
+}
+
+func (n *proposalNotifier) NotifyPackageProposal(context.Context, string, StoredProposal) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.calls++
+	if n.failures > 0 {
+		n.failures--
+		return errors.New("cognition unavailable")
+	}
+	return nil
+}
+
+func TestPendingProposalNotificationRetriesAndPersists(t *testing.T) {
+	ctx := context.Background()
+	plan := InstallationPlan{Version: 1, ID: "notify-plan", SourceID: "proposal-source", Operation: "install", CreatedAt: time.Now().UTC(), Approval: Approval{State: ApprovalReady}, ProposalID: "notify", Items: []PlanItem{{Package: Reference{SourceID: "proposal-source", ID: "skill", Version: "1"}, Kind: KindSkill, Artifact: Artifact{ID: "artifact", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: 0, MediaType: "application/zip"}}}}
+	source := &proposalSource{proposal: Proposal{ID: "notify", Plan: plan, CreatedAt: time.Now().UTC()}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}}
+	service, _ := NewService(ctx, registry, executor, state, "notify")
+	if err := service.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	notifier := &proposalNotifier{failures: 1}
+	service.SetProposalNotifier(notifier)
+	if err := service.NotifyPending(ctx); err == nil {
+		t.Fatal("notification failure was hidden")
+	}
+	if err := service.NotifyPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.calls != 2 {
+		t.Fatalf("notification calls=%d", notifier.calls)
+	}
+	restarted, err := NewService(ctx, registry, executor, state, "notify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.SetProposalNotifier(notifier)
+	if err = restarted.NotifyPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.calls != 2 {
+		t.Fatalf("durably notified proposal replayed: calls=%d", notifier.calls)
+	}
+}
+
 type unorderedProposalSource struct {
 	*proposalSource
 	proposals []Proposal

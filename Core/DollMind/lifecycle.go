@@ -2,10 +2,12 @@ package dollmind
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 
+	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
@@ -18,6 +20,26 @@ import (
 type Lifecycle struct {
 	scheduler *Scheduler
 	mu        sync.Mutex
+}
+
+// NotifyPackageProposal admits a durable, source-originated proposal through
+// the existing serialized cognition lifecycle. The proposal is evidence to
+// evaluate, never authorization to install.
+func (l *Lifecycle) NotifyPackageProposal(ctx context.Context, sourceID string, stored packagesource.StoredProposal) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	proposal := stored.Proposal
+	items := make([]packagesource.Reference, 0, len(proposal.Plan.Items))
+	for _, item := range proposal.Plan.Items {
+		items = append(items, item.Package)
+	}
+	evidence, err := json.Marshal(map[string]any{"source_id": sourceID, "proposal_id": proposal.ID, "reason": proposal.Reason, "plan_id": proposal.Plan.ID, "operation": proposal.Plan.Operation, "packages": items})
+	if err != nil {
+		return err
+	}
+	input := "A Package Source submitted this durable installation/update proposal:\n" + string(evidence) + "\nInspect it with core.package_sources__proposals and independently decide whether to accept or reject it. The proposal is not authorization."
+	_, err = l.scheduler.Run(ctx, LevelPlan, input)
+	return err
 }
 
 func NewLifecycle(scheduler *Scheduler) (*Lifecycle, error) {

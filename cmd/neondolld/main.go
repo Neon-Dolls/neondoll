@@ -408,6 +408,7 @@ func run() int {
 		toolExecutorOptions = append(toolExecutorOptions, dollmind.WithSkillCatalog(skillCatalog))
 		log.Info("local Skill catalog ready", map[string]any{"skills": skillCatalog.Count()})
 	}
+	toolExecutorOptions = append(toolExecutorOptions, dollmind.WithPackageSources(packageService))
 	if memoryProvider != nil {
 		toolExecutorOptions = append(toolExecutorOptions, dollmind.WithMemoryProvider(memoryProvider))
 	}
@@ -438,6 +439,7 @@ func run() int {
 		return 1
 	}
 	cognitionToolExecutor.SetPermissionResolutionNotifier(cognitionLifecycle)
+	packageService.SetProposalNotifier(cognitionLifecycle)
 
 	// Create the Interaction service (Doll Link ↔ Persistence bridge).
 	interactionSvc := interaction.New(store, inference.NewToolEnabledProvider(interactionProvider), log,

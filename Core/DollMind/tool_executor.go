@@ -16,6 +16,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Communication"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Memory"
+	"github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
@@ -41,6 +42,7 @@ type ToolExecutor struct {
 	memory              memory.Provider
 	self                *selfstate.Manager
 	skills              skill.Catalog
+	packageSources      packageSourceService
 	recoveryMu          sync.Mutex
 	recoveryInitialized bool
 }
@@ -90,6 +92,12 @@ func WithSkillCatalog(catalog skill.Catalog) ToolExecutorOption {
 	return func(executor *ToolExecutor) { executor.skills = catalog }
 }
 
+// WithPackageSources exposes the configured source registry and installation
+// lifecycle through the same authorized cognitive tool path as other actions.
+func WithPackageSources(service *packagesource.Service) ToolExecutorOption {
+	return func(executor *ToolExecutor) { executor.packageSources = service }
+}
+
 func (executor *ToolExecutor) SetPermissionResolutionNotifier(notifier PermissionResolutionNotifier) {
 	executor.notifier = notifier
 }
@@ -122,7 +130,7 @@ func NewToolExecutor(registry *body.Registry, guard *body.Guard, actionPolicy ac
 // Tools projects each currently available semantic capability/operation once.
 // Body selection stays internal; provider-visible names never encode identity.
 func (executor *ToolExecutor) Tools() []inference.Tool {
-	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.skills == nil {
+	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.skills == nil && executor.packageSources == nil {
 		return nil
 	}
 	var bodies []body.Body
@@ -154,6 +162,9 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
+	}
+	if executor.packageSources != nil {
+		tools = append(tools, packageSourceTools()...)
 	}
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
 	return tools
@@ -223,6 +234,9 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		case skillOperationRead:
 			return executor.readSkill(ctx, call)
 		}
+	}
+	if tool.CapabilityID == packageSourceCapability {
+		return executor.executePackageSourceTool(ctx, correlation, call, tool.OperationID)
 	}
 	if executor.registry == nil || executor.coordinator == nil {
 		return failureResult(call.ID, "invalid_configuration", "Body execution boundaries are unavailable")

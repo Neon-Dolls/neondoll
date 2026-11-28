@@ -29,8 +29,13 @@ const (
 type StoredProposal struct {
 	Proposal Proposal        `json:"proposal"`
 	State    ProposalState   `json:"state"`
+	Notified bool            `json:"notified,omitempty"`
 	Report   ExecutionReport `json:"report,omitempty"`
 	Error    string          `json:"error,omitempty"`
+}
+
+type ProposalNotifier interface {
+	NotifyPackageProposal(context.Context, string, StoredProposal) error
 }
 
 type serviceSnapshot struct {
@@ -47,13 +52,15 @@ type Service struct {
 	snapshot      serviceSnapshot
 	cancel        context.CancelFunc
 	done          chan struct{}
+	notifier      ProposalNotifier
+	notifying     map[string]bool
 }
 
 func NewService(ctx context.Context, registry *Registry, executor *Executor, state StateStore, stateInstance string) (*Service, error) {
 	if registry == nil || executor == nil || state == nil || stateInstance == "" {
 		return nil, ErrInvalid
 	}
-	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}}}
+	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}}, notifying: map[string]bool{}}
 	data, err := state.Get(ctx, stateInstance, serviceStateKey)
 	if err == nil {
 		if json.Unmarshal(data, &s.snapshot) != nil {
@@ -136,6 +143,7 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 	s.mu.Unlock()
 	go func() {
 		defer close(done)
+		_ = s.NotifyPending(runCtx)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -143,7 +151,9 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				_ = s.Poll(runCtx)
+				if s.Poll(runCtx) == nil {
+					_ = s.NotifyPending(runCtx)
+				}
 			}
 		}
 	}()
