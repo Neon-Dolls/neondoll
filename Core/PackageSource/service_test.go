@@ -147,6 +147,47 @@ func TestPendingProposalNotificationRetriesAndPersists(t *testing.T) {
 	}
 }
 
+func TestPollPublishesOnlyDurablyPersistedProposals(t *testing.T) {
+	ctx := context.Background()
+	plan := InstallationPlan{Version: 1, ID: "durable-plan", SourceID: "proposal-source", Operation: "install", CreatedAt: time.Now().UTC(), Approval: Approval{State: ApprovalReady}, ProposalID: "durable", Items: []PlanItem{{Package: Reference{SourceID: "proposal-source", ID: "skill", Version: "1"}, Kind: KindSkill, Artifact: Artifact{ID: "artifact", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MediaType: "application/zip"}}}}
+	source := &proposalSource{proposal: Proposal{ID: "durable", Plan: plan, CreatedAt: time.Now().UTC()}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}, fail: 1}
+	service, _ := NewService(ctx, registry, executor, state, "durable-poll")
+	if err := service.Poll(ctx); err == nil {
+		t.Fatal("poll persistence failure was hidden")
+	}
+	if len(service.Proposals()) != 0 || service.snapshot.Cursors["proposal-source"] != "" {
+		t.Fatalf("failed poll changed committed state: %+v", service.snapshot)
+	}
+	source.mu.Lock()
+	acknowledged := source.acknowledged["durable"]
+	source.mu.Unlock()
+	if acknowledged {
+		t.Fatal("source acknowledged before durable Core persistence")
+	}
+	notifier := &proposalNotifier{}
+	service.SetProposalNotifier(notifier)
+	if err := service.NotifyPending(ctx); err != nil || notifier.calls != 0 {
+		t.Fatalf("unpersisted proposal reached cognition: calls=%d err=%v", notifier.calls, err)
+	}
+	if err := service.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(service.Proposals()) != 1 || service.snapshot.Cursors["proposal-source"] != "durable" {
+		t.Fatalf("retry did not commit proposal: %+v", service.snapshot)
+	}
+	if err := service.NotifyPending(ctx); err != nil || notifier.calls != 1 {
+		t.Fatalf("committed proposal was not delivered: calls=%d err=%v", notifier.calls, err)
+	}
+	restarted, err := NewService(ctx, registry, executor, state, "durable-poll")
+	if err != nil || len(restarted.Proposals()) != 1 || restarted.snapshot.Cursors["proposal-source"] != "durable" {
+		t.Fatalf("restart state=%+v err=%v", restarted.snapshot, err)
+	}
+}
+
 type unorderedProposalSource struct {
 	*proposalSource
 	proposals []Proposal

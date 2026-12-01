@@ -3,8 +3,10 @@ package packagesource
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 )
 
@@ -51,47 +53,7 @@ func (s *Service) Plan(ctx context.Context, sourceID string, request PlanRequest
 	if err != nil {
 		return RetainedPlan{}, err
 	}
-	return s.retainPlan(ctx, sourceID, plan)
-}
-
-func (s *Service) RequestWorkflow(ctx context.Context, sourceID string, request WorkflowRequest) (Workflow, error) {
-	source, ok := s.registry.Source(sourceID)
-	if !ok || request.Package.SourceID != sourceID {
-		return Workflow{}, ErrNotFound
-	}
-	workflow, err := source.RequestWorkflow(ctx, request)
-	if err != nil {
-		return Workflow{}, err
-	}
-	return workflow, s.retainWorkflowPlan(ctx, sourceID, workflow)
-}
-
-func (s *Service) WorkflowStatus(ctx context.Context, sourceID, workflowID string) (Workflow, error) {
-	source, ok := s.registry.Source(sourceID)
-	if !ok {
-		return Workflow{}, ErrNotFound
-	}
-	workflow, err := source.WorkflowStatus(ctx, workflowID)
-	if err != nil {
-		return Workflow{}, err
-	}
-	return workflow, s.retainWorkflowPlan(ctx, sourceID, workflow)
-}
-
-func (s *Service) CancelWorkflow(ctx context.Context, sourceID, workflowID string) (Workflow, error) {
-	source, ok := s.registry.Source(sourceID)
-	if !ok {
-		return Workflow{}, ErrNotFound
-	}
-	workflow, err := source.CancelWorkflow(ctx, workflowID)
-	if err != nil {
-		return Workflow{}, err
-	}
-	s.mu.Lock()
-	delete(s.snapshot.Workflows, sourceID+"\x00"+workflowID)
-	err = s.persist(ctx)
-	s.mu.Unlock()
-	return workflow, err
+	return s.retainPlan(ctx, sourceID, plan, "")
 }
 
 func (s *Service) ExecutePlan(ctx context.Context, sourceID, planReference string) (ExecutionReport, error) {
@@ -99,41 +61,50 @@ func (s *Service) ExecutePlan(ctx context.Context, sourceID, planReference strin
 	if err != nil {
 		return ExecutionReport{}, err
 	}
+	if plan.Workflow != "" {
+		if err = s.validateWorkflow(ctx, sourceID, plan.Workflow, plan); err != nil {
+			return ExecutionReport{}, err
+		}
+	}
 	return s.executor.Execute(ctx, plan.Plan)
 }
 
-func (s *Service) ExecuteWorkflow(ctx context.Context, sourceID, workflowID string) (ExecutionReport, error) {
-	s.mu.Lock()
-	reference := s.snapshot.Workflows[sourceID+"\x00"+workflowID]
-	s.mu.Unlock()
-	if reference == "" {
-		return ExecutionReport{}, ErrNotReady
-	}
-	return s.ExecutePlan(ctx, sourceID, reference)
-}
-
-func (s *Service) retainPlan(ctx context.Context, sourceID string, plan InstallationPlan) (RetainedPlan, error) {
+func (s *Service) retainPlan(ctx context.Context, sourceID string, plan InstallationPlan, workflowID string) (RetainedPlan, error) {
 	if plan.SourceID != sourceID || plan.Validate() != nil {
 		return RetainedPlan{}, ErrInvalid
 	}
-	retained := RetainedPlan{Reference: plan.ID, Plan: plan}
+	encodedPlan, err := json.Marshal(plan)
+	if err != nil {
+		return RetainedPlan{}, ErrInvalid
+	}
+	var snapshot InstallationPlan
+	if json.Unmarshal(encodedPlan, &snapshot) != nil {
+		return RetainedPlan{}, ErrInvalid
+	}
+	identity := append(append(append([]byte(sourceID), 0), []byte(workflowID)...), 0)
+	digest := sha256.Sum256(append(identity, encodedPlan...))
+	retained := RetainedPlan{Reference: fmt.Sprintf("retained-v1-%x", digest[:]), Plan: snapshot, Workflow: workflowID}
 	key := sourceID + "\x00" + retained.Reference
-	encoded, _ := json.Marshal(retained)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.snapshot.Plans[key]; ok {
+		encoded, _ := json.Marshal(retained)
 		current, _ := json.Marshal(existing)
 		if !bytes.Equal(current, encoded) {
 			return RetainedPlan{}, ErrConflict
 		}
-		return existing, nil
+		return cloneRetainedPlan(existing)
 	}
-	s.snapshot.Plans[key] = retained
-	if err := s.persist(ctx); err != nil {
-		delete(s.snapshot.Plans, key)
+	staged, err := cloneSnapshot(s.snapshot)
+	if err != nil {
 		return RetainedPlan{}, err
 	}
-	return retained, nil
+	staged.Plans[key] = retained
+	if err = s.persistSnapshot(ctx, staged); err != nil {
+		return RetainedPlan{}, err
+	}
+	s.snapshot = staged
+	return cloneRetainedPlan(retained)
 }
 
 func (s *Service) retainedPlan(sourceID, reference string) (RetainedPlan, error) {
@@ -149,32 +120,19 @@ func (s *Service) retainedPlan(sourceID, reference string) (RetainedPlan, error)
 	if _, available := s.registry.Source(sourceID); !available {
 		return RetainedPlan{}, ErrNotFound
 	}
-	return retained, nil
+	return cloneRetainedPlan(retained)
 }
 
-func (s *Service) retainWorkflowPlan(ctx context.Context, sourceID string, workflow Workflow) error {
-	if workflow.State != WorkflowReady || workflow.Plan == nil {
-		return nil
-	}
-	retained, err := s.retainPlan(ctx, sourceID, *workflow.Plan)
+func cloneRetainedPlan(retained RetainedPlan) (RetainedPlan, error) {
+	data, err := json.Marshal(retained)
 	if err != nil {
-		return err
+		return RetainedPlan{}, err
 	}
-	key := sourceID + "\x00" + workflow.ID
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if existing := s.snapshot.Workflows[key]; existing != "" {
-		if existing != retained.Reference {
-			return ErrConflict
-		}
-		return nil
+	var cloned RetainedPlan
+	if err = json.Unmarshal(data, &cloned); err != nil {
+		return RetainedPlan{}, err
 	}
-	s.snapshot.Workflows[key] = retained.Reference
-	if err = s.persist(ctx); err != nil {
-		delete(s.snapshot.Workflows, key)
-		return err
-	}
-	return nil
+	return cloned, nil
 }
 
 // NotifyPending hands each durable pending proposal to cognition at least
@@ -212,14 +170,16 @@ func (s *Service) NotifyPending(ctx context.Context) error {
 		s.mu.Lock()
 		delete(s.notifying, key)
 		if err == nil {
-			current := s.snapshot.Proposals[key]
-			previous := current.Notified
-			current.Notified = true
-			s.snapshot.Proposals[key] = current
-			err = s.persist(ctx)
-			if err != nil {
-				current.Notified = previous
-				s.snapshot.Proposals[key] = current
+			var staged serviceSnapshot
+			staged, err = cloneSnapshot(s.snapshot)
+			if err == nil {
+				current := staged.Proposals[key]
+				current.Notified = true
+				staged.Proposals[key] = current
+				err = s.persistSnapshot(ctx, staged)
+				if err == nil {
+					s.snapshot = staged
+				}
 			}
 		}
 		s.mu.Unlock()

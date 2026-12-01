@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -49,6 +50,7 @@ type serviceSnapshot struct {
 type RetainedPlan struct {
 	Reference string           `json:"reference"`
 	Plan      InstallationPlan `json:"plan"`
+	Workflow  string           `json:"workflow,omitempty"`
 }
 
 type Service struct {
@@ -90,20 +92,40 @@ func NewService(ctx context.Context, registry *Registry, executor *Executor, sta
 	if s.snapshot.Workflows == nil {
 		s.snapshot.Workflows = map[string]string{}
 	}
-	return s, nil
-}
-
-func (s *Service) persist(ctx context.Context) error {
-	data, err := json.Marshal(s.snapshot)
-	if err != nil {
-		return err
+	migrated := false
+	for workflowKey, reference := range s.snapshot.Workflows {
+		sourceID, workflowID, ok := strings.Cut(workflowKey, "\x00")
+		if !ok {
+			return nil, ErrInvalid
+		}
+		planKey := sourceID + "\x00" + reference
+		retained, exists := s.snapshot.Plans[planKey]
+		if !exists {
+			return nil, ErrInvalid
+		}
+		if retained.Workflow == "" {
+			retained.Workflow = workflowID
+			s.snapshot.Plans[planKey] = retained
+			migrated = true
+		} else if retained.Workflow != workflowID {
+			return nil, ErrInvalid
+		}
 	}
-	return s.state.Put(ctx, s.stateInstance, serviceStateKey, data)
+	if migrated {
+		if err = s.persist(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 func (s *Service) Poll(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	staged, err := cloneSnapshot(s.snapshot)
+	if err != nil {
+		return err
+	}
 	acknowledgments := map[string][]string{}
 	var failures []error
 	for _, id := range s.registry.IDs() {
@@ -111,7 +133,7 @@ func (s *Service) Poll(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		result, err := source.Proposals(ctx, ProposalRequest{Cursor: s.snapshot.Cursors[id], Limit: 32})
+		result, err := source.Proposals(ctx, ProposalRequest{Cursor: staged.Cursors[id], Limit: 32})
 		if err != nil {
 			failures = append(failures, fmt.Errorf("package source %s: %w", id, err))
 			continue
@@ -122,18 +144,19 @@ func (s *Service) Poll(ctx context.Context) error {
 				continue
 			}
 			key := id + "\x00" + proposal.ID
-			if _, exists := s.snapshot.Proposals[key]; !exists {
-				s.snapshot.Proposals[key] = StoredProposal{Proposal: proposal, State: ProposalPending}
+			if _, exists := staged.Proposals[key]; !exists {
+				staged.Proposals[key] = StoredProposal{Proposal: proposal, State: ProposalPending}
 			}
 			acknowledgments[id] = append(acknowledgments[id], proposal.ID)
 		}
 		if result.Cursor != "" {
-			s.snapshot.Cursors[id] = result.Cursor
+			staged.Cursors[id] = result.Cursor
 		}
 	}
-	if err := s.persist(ctx); err != nil {
+	if err := s.persistSnapshot(ctx, staged); err != nil {
 		return errors.Join(append(failures, err)...)
 	}
+	s.snapshot = staged
 	for sourceID, ids := range acknowledgments {
 		source, ok := s.registry.Source(sourceID)
 		if !ok {

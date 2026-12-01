@@ -3,12 +3,14 @@ package dollmind
 import (
 	"context"
 	"io"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
 	"github.com/Neon-Dolls/neondoll/Core/Body"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 	"github.com/Neon-Dolls/neondoll/DollState"
@@ -21,15 +23,22 @@ func TestCognitionAcquiresLoadsAndUsesSkillWithoutRestart(t *testing.T) {
 	catalog, registry, service := packageToolServices(t, root)
 	bodyRegistry := body.NewRegistry()
 	executor := NewToolExecutor(bodyRegistry, body.NewGuard(bodyRegistry, allowAllEvaluator{}), actionpolicy.Default(), "skill-doll", WithSkillCatalog(catalog), WithPackageSources(service))
-	provider := &toolContextProvider{responses: []*inference.Response{
+	responses := []*inference.Response{
 		{ToolCalls: []inference.ToolCall{{ID: "sources", Name: "core.package_sources__list"}}},
 		{ToolCalls: []inference.ToolCall{{ID: "search", Name: "core.package_sources__search", Arguments: map[string]any{"source_id": "local", "query": "runtime", "kind": "skill"}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "plan", Name: "core.package_sources__plan", Arguments: map[string]any{"source_id": "local", "package_id": "acquired-runtime", "version": "1", "operation": "install"}}}},
-		{ToolCalls: []inference.ToolCall{{ID: "install", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "local", "plan_reference": "local:install:acquired-runtime@1"}}}},
+		nil,
 		{ToolCalls: []inference.ToolCall{{ID: "list-skill", Name: "core.skills__list", Arguments: map[string]any{"query": "runtime"}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "read-skill", Name: "core.skills__read", Arguments: map[string]any{"id": "acquired-runtime", "revision": float64(1), "resources": []any{"references/guide.md"}}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "runtime", Name: "runtime.info__read"}}},
 		{Content: "Installed guidance was applied to the original task."},
+	}
+	provider := &toolContextProvider{respond: func(index int, request inference.Request) *inference.Response {
+		if index == 3 {
+			reference := regexp.MustCompile(`retained-v1-[0-9a-f]+`).FindString(joinedInferenceContent(request.Messages))
+			return &inference.Response{ToolCalls: []inference.ToolCall{{ID: "install", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "local", "plan_reference": reference}}}}
+		}
+		return responses[index]
 	}}
 	state := &dollstate.DollState{Identity: dollstate.Identity{DollID: "skill-doll"}}
 	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: state}, WithToolExecutor(executor))
@@ -72,7 +81,8 @@ func TestPackageAcquisitionDoesNotGrantDeniedCapability(t *testing.T) {
 	if plan.Status != inference.ToolResultSuccess {
 		t.Fatalf("plan failed: %+v", plan)
 	}
-	install := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "local", "plan_reference": "local:install:denied-runtime@1"}}, findTool(t, executor, "core.package_sources__execute_plan"))
+	retained := plan.Result["package_source"].(packagesource.RetainedPlan)
+	install := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "local", "plan_reference": retained.Reference}}, findTool(t, executor, "core.package_sources__execute_plan"))
 	if install.Status != inference.ToolResultSuccess {
 		t.Fatalf("installation failed: %+v", install)
 	}

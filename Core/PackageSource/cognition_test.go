@@ -66,8 +66,18 @@ func TestExecutePlanUsesExactDurablyRetainedPlan(t *testing.T) {
 	if _, err = service.ExecutePlan(ctx, "changing", "unknown"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown plan error=%v", err)
 	}
-	if _, err = service.Plan(ctx, "changing", request); !errors.Is(err, ErrConflict) {
-		t.Fatalf("changed plan replaced retained plan: %v", err)
+	second, err := service.Plan(ctx, "changing", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Reference == retained.Reference {
+		t.Fatal("materially different snapshots share a retained reference")
+	}
+	if _, err = service.ExecutePlan(ctx, "changing", retained.Reference); err != nil || string(installer.artifact) != "accepted" {
+		t.Fatalf("first snapshot changed: artifact=%q err=%v", installer.artifact, err)
+	}
+	if _, err = service.ExecutePlan(ctx, "changing", second.Reference); err != nil || string(installer.artifact) != "replacement" {
+		t.Fatalf("second snapshot not executable: artifact=%q err=%v", installer.artifact, err)
 	}
 	restarted, err := NewService(ctx, registry, executor, state, "plans")
 	if err != nil {
@@ -75,6 +85,147 @@ func TestExecutePlanUsesExactDurablyRetainedPlan(t *testing.T) {
 	}
 	if _, err = restarted.ExecutePlan(ctx, "changing", retained.Reference); err != nil {
 		t.Fatalf("retained plan unavailable after restart: %v", err)
+	}
+	if _, err = restarted.ExecutePlan(ctx, "changing", second.Reference); err != nil {
+		t.Fatalf("second retained plan unavailable after restart: %v", err)
+	}
+}
+
+type workflowSource struct {
+	workflow Workflow
+}
+
+func (*workflowSource) ID() string { return "workflow" }
+func (*workflowSource) Search(context.Context, SearchRequest) (SearchResult, error) {
+	return SearchResult{}, nil
+}
+func (*workflowSource) Plan(context.Context, PlanRequest) (InstallationPlan, error) {
+	return InstallationPlan{}, ErrNotFound
+}
+func (*workflowSource) Acquire(_ context.Context, artifact Artifact, writer io.Writer) error {
+	_, err := writer.Write([]byte(artifact.ID))
+	return err
+}
+func (*workflowSource) Proposals(context.Context, ProposalRequest) (ProposalResult, error) {
+	return ProposalResult{}, nil
+}
+func (*workflowSource) AcknowledgeProposals(context.Context, []string) error { return nil }
+func (s *workflowSource) RequestWorkflow(context.Context, WorkflowRequest) (Workflow, error) {
+	return s.workflow, nil
+}
+func (s *workflowSource) WorkflowStatus(context.Context, string) (Workflow, error) {
+	return s.workflow, nil
+}
+func (s *workflowSource) CancelWorkflow(context.Context, string) (Workflow, error) {
+	s.workflow.State, s.workflow.Plan = WorkflowCancelled, nil
+	return s.workflow, nil
+}
+func (*workflowSource) Close(context.Context) error { return nil }
+
+func workflowPlan(artifact string, createdAt time.Time) InstallationPlan {
+	return InstallationPlan{
+		Version: 1, ID: "source-plan", SourceID: "workflow", Operation: "install", CreatedAt: createdAt,
+		Approval: Approval{State: ApprovalReady},
+		Items:    []PlanItem{{Package: Reference{SourceID: "workflow", ID: "skill", Version: "1"}, Kind: KindSkill, Artifact: Artifact{ID: artifact, SHA256: strings.Repeat("a", 64), Size: int64(len(artifact)), MediaType: "application/zip"}}},
+	}
+}
+
+func TestWorkflowPlansRequireCurrentSourceValidity(t *testing.T) {
+	ctx := context.Background()
+	firstPlan := workflowPlan("first", time.Unix(1, 0).UTC())
+	source := &workflowSource{workflow: Workflow{ID: "workflow-1", State: WorkflowReady, Plan: &firstPlan, UpdatedAt: time.Now().UTC()}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	installer := &countingSkillInstaller{}
+	executor, _ := NewExecutor(registry, installer, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}}
+	service, _ := NewService(ctx, registry, executor, state, "workflows")
+	if _, err := service.RequestWorkflow(ctx, "workflow", WorkflowRequest{Package: Reference{SourceID: "workflow", ID: "skill", Version: "1"}, Operation: "install"}); err != nil {
+		t.Fatal(err)
+	}
+	firstReference := service.snapshot.Workflows["workflow\x00workflow-1"]
+	if _, err := service.ExecuteWorkflow(ctx, "workflow", "workflow-1"); err != nil || string(installer.artifact) != "first" {
+		t.Fatalf("ready workflow artifact=%q err=%v", installer.artifact, err)
+	}
+	secondPlan := workflowPlan("second", time.Unix(2, 0).UTC())
+	source.workflow.Plan = &secondPlan
+	if _, err := service.ExecuteWorkflow(ctx, "workflow", "workflow-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed workflow plan executed: %v", err)
+	}
+	if _, err := service.ExecutePlan(ctx, "workflow", firstReference); !errors.Is(err, ErrConflict) {
+		t.Fatalf("generic execution bypassed changed workflow: %v", err)
+	}
+	if _, err := service.WorkflowStatus(ctx, "workflow", "workflow-1"); err != nil {
+		t.Fatal(err)
+	}
+	secondReference := service.snapshot.Workflows["workflow\x00workflow-1"]
+	if firstReference == secondReference {
+		t.Fatal("changed workflow did not require a new retained snapshot")
+	}
+	if _, err := service.ExecuteWorkflow(ctx, "workflow", "workflow-1"); err != nil || string(installer.artifact) != "second" {
+		t.Fatalf("re-inspected workflow artifact=%q err=%v", installer.artifact, err)
+	}
+	if _, err := service.CancelWorkflow(ctx, "workflow", "workflow-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ExecutePlan(ctx, "workflow", secondReference); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("cancelled workflow plan remained executable: %v", err)
+	}
+	restarted, _ := NewService(ctx, registry, executor, state, "workflows")
+	if _, err := restarted.ExecuteWorkflow(ctx, "workflow", "workflow-1"); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("workflow invalidation lost after restart: %v", err)
+	}
+}
+
+func TestSourceSideWorkflowCancellationIsRespected(t *testing.T) {
+	ctx := context.Background()
+	plan := workflowPlan("first", time.Unix(1, 0).UTC())
+	source := &workflowSource{workflow: Workflow{ID: "workflow-1", State: WorkflowReady, Plan: &plan}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}}
+	service, _ := NewService(ctx, registry, executor, state, "source-cancel")
+	_, _ = service.RequestWorkflow(ctx, "workflow", WorkflowRequest{Package: Reference{SourceID: "workflow", ID: "skill", Version: "1"}, Operation: "install"})
+	reference := service.snapshot.Workflows["workflow\x00workflow-1"]
+	source.workflow.State, source.workflow.Plan = WorkflowCancelled, nil
+	if _, err := service.ExecutePlan(ctx, "workflow", reference); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("source cancellation bypassed: %v", err)
+	}
+	if service.snapshot.Workflows["workflow\x00workflow-1"] != "" {
+		t.Fatal("source cancellation was not durably invalidated")
+	}
+}
+
+func TestWorkflowInvalidationPersistenceFailureRemainsSafeAndRetryable(t *testing.T) {
+	ctx := context.Background()
+	plan := workflowPlan("first", time.Unix(1, 0).UTC())
+	source := &workflowSource{workflow: Workflow{ID: "workflow-1", State: WorkflowReady, Plan: &plan}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}}
+	service, _ := NewService(ctx, registry, executor, state, "failed-invalidation")
+	_, _ = service.RequestWorkflow(ctx, "workflow", WorkflowRequest{Package: Reference{SourceID: "workflow", ID: "skill", Version: "1"}, Operation: "install"})
+	reference := service.snapshot.Workflows["workflow\x00workflow-1"]
+	state.mu.Lock()
+	state.fail = 1
+	state.mu.Unlock()
+	if _, err := service.CancelWorkflow(ctx, "workflow", "workflow-1"); err == nil {
+		t.Fatal("invalidation persistence failure was hidden")
+	}
+	if service.snapshot.Workflows["workflow\x00workflow-1"] != reference {
+		t.Fatal("failed persistence modified committed workflow binding")
+	}
+	if _, err := service.ExecutePlan(ctx, "workflow", reference); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("failed invalidation enabled execution: %v", err)
+	}
+	if service.snapshot.Workflows["workflow\x00workflow-1"] != "" {
+		t.Fatal("workflow invalidation was not retried")
+	}
+	restarted, _ := NewService(ctx, registry, executor, state, "failed-invalidation")
+	if _, err := restarted.ExecuteWorkflow(ctx, "workflow", "workflow-1"); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("retried invalidation lost after restart: %v", err)
 	}
 }
 

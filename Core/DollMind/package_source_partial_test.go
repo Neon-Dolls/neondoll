@@ -65,11 +65,15 @@ func TestCognitionReceivesPartialPackageExecutionReport(t *testing.T) {
 	installer := &partialSkillInstaller{}
 	packageExecutor, _ := packagesource.NewExecutor(registry, installer, nil, packagesource.ArtifactBounds{MaxBytes: 1024, MaxItems: 4})
 	service, _ := packagesource.NewService(ctx, registry, packageExecutor, &packageToolState{values: map[string][]byte{}}, "partial")
+	retained, err := service.Plan(ctx, "partial-source", packagesource.PlanRequest{Package: packagesource.Reference{SourceID: "partial-source", ID: "requested", Version: "1"}, Operation: "install"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	bodyRegistry := body.NewRegistry()
 	toolExecutor := NewToolExecutor(bodyRegistry, body.NewGuard(bodyRegistry, allowAllEvaluator{}), actionpolicy.Default(), "doll", WithPackageSources(service))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{ToolCalls: []inference.ToolCall{{ID: "plan", Name: "core.package_sources__plan", Arguments: map[string]any{"source_id": "partial-source", "package_id": "requested", "version": "1", "operation": "install"}}}},
-		{ToolCalls: []inference.ToolCall{{ID: "execute", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "partial-source", "plan_reference": "partial-plan"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "execute", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "partial-source", "plan_reference": retained.Reference}}}},
 		{Content: "I will account for the partial installation."},
 	}}
 	state := &dollstate.DollState{Identity: dollstate.Identity{DollID: "doll"}}

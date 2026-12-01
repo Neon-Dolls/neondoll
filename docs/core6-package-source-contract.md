@@ -124,7 +124,17 @@ after restart or source removal. Skill instructions remain contextual guidance:
 every later capability call still crosses ActionPolicy and Body Guard.
 Core never asks a source to recreate an accepted plan at execution time, and
 model-authored plan contents are not accepted. Unknown, changed, corrupt, or
-source-unavailable retained plan references fail explicitly.
+source-unavailable retained plan references fail explicitly. A retained-plan
+reference identifies Core's immutable snapshot, not the source-authored plan
+ID. Multiple inspections may therefore retain distinct snapshots with the
+same source plan ID, and each remains independently executable after restart.
+
+Plans returned by a source-owned workflow retain that workflow provenance.
+Core verifies that the workflow is still ready and still exposes the accepted
+snapshot before execution, including execution through the generic retained
+plan operation. Cancellation, rejection, expiry, or a changed source plan
+invalidates the accepted workflow binding; cognition must inspect and accept a
+new snapshot rather than receiving a silent replacement.
 
 Proposals are persisted before source acknowledgment. Pending proposals are
 offered to the existing serialized DollMind lifecycle at least once and marked
@@ -133,6 +143,9 @@ and that marker can repeat the signal; stable source/proposal IDs make the
 repeat visible and proposal state prevents duplicate acceptance. Cognition may
 inspect, accept, or reject the durable proposal, but the proposal itself grants
 no authority.
+Polling stages cursor and proposal changes separately from the active snapshot.
+They become visible to cognition, and are acknowledged to the source, only
+after the combined state is durably stored.
 
 The deterministic ABI fixture is independently compiled with TinyGo 0.39:
 
