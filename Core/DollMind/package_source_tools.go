@@ -15,11 +15,11 @@ const packageSourceCapability = "core.package_sources"
 type packageSourceService interface {
 	SourceIDs() []string
 	Search(context.Context, string, packagesource.SearchRequest) (packagesource.SearchResult, error)
-	Plan(context.Context, string, packagesource.PlanRequest) (packagesource.InstallationPlan, error)
+	Plan(context.Context, string, packagesource.PlanRequest) (packagesource.RetainedPlan, error)
 	RequestWorkflow(context.Context, string, packagesource.WorkflowRequest) (packagesource.Workflow, error)
 	WorkflowStatus(context.Context, string, string) (packagesource.Workflow, error)
 	CancelWorkflow(context.Context, string, string) (packagesource.Workflow, error)
-	ExecutePlan(context.Context, string, packagesource.PlanRequest) (packagesource.ExecutionReport, error)
+	ExecutePlan(context.Context, string, string) (packagesource.ExecutionReport, error)
 	ExecuteWorkflow(context.Context, string, string) (packagesource.ExecutionReport, error)
 	Proposals() []packagesource.StoredProposal
 	Accept(context.Context, string, string) (packagesource.ExecutionReport, error)
@@ -48,7 +48,7 @@ func packageSourceTools() []inference.Tool {
 		tool("request_workflow", "Ask a Package Source to begin its source-owned acquisition workflow.", ref, "source_id", "package_id", "version", "operation"),
 		tool("workflow_status", "Inspect a pending or ready source-owned acquisition workflow.", map[string]any{"source_id": map[string]any{"type": "string"}, "workflow_id": map[string]any{"type": "string"}}, "source_id", "workflow_id"),
 		tool("cancel_workflow", "Cancel a pending source-owned acquisition workflow.", map[string]any{"source_id": map[string]any{"type": "string"}, "workflow_id": map[string]any{"type": "string"}}, "source_id", "workflow_id"),
-		tool("execute_plan", "Resolve and execute an installation plan through Core's authorized lifecycle. Installation does not grant the installed package execution authority.", ref, "source_id", "package_id", "version", "operation"),
+		tool("execute_plan", "Execute one exact previously inspected source-authored plan through Core's authorized lifecycle. Installation does not grant the installed package execution authority.", map[string]any{"source_id": map[string]any{"type": "string"}, "plan_reference": map[string]any{"type": "string"}}, "source_id", "plan_reference"),
 		tool("execute_workflow", "Execute the ready plan returned by a source-owned workflow through Core's authorized lifecycle.", map[string]any{"source_id": map[string]any{"type": "string"}, "workflow_id": map[string]any{"type": "string"}}, "source_id", "workflow_id"),
 		tool("proposals", "List durable Package Source installation or update proposals. A proposal is not authorization to install.", map[string]any{"source_id": map[string]any{"type": "string"}}),
 		tool("accept_proposal", "Accept and execute one durable pending proposal through Core's authorized installation lifecycle.", map[string]any{"source_id": map[string]any{"type": "string"}, "proposal_id": map[string]any{"type": "string"}}, "source_id", "proposal_id"),
@@ -64,6 +64,7 @@ func (executor *ToolExecutor) executePackageSourceTool(ctx context.Context, corr
 	sourceID, _ := call.Arguments["source_id"].(string)
 	var value any
 	var err error
+	var executionReport *packagesource.ExecutionReport
 	switch operation {
 	case "list":
 		ids := service.SourceIDs()
@@ -101,13 +102,11 @@ func (executor *ToolExecutor) executePackageSourceTool(ctx context.Context, corr
 	case "cancel_workflow":
 		value, err = service.CancelWorkflow(ctx, sourceID, packageStringArgument(call.Arguments, "workflow_id"))
 	case "execute_plan":
-		var request packagesource.PlanRequest
-		request, err = packagePlanRequest(call.Arguments)
-		if err == nil {
-			value, err = service.ExecutePlan(ctx, sourceID, request)
-		}
+		report, executeErr := service.ExecutePlan(ctx, sourceID, packageStringArgument(call.Arguments, "plan_reference"))
+		executionReport, value, err = &report, packageExecutionValue(report), executeErr
 	case "execute_workflow":
-		value, err = service.ExecuteWorkflow(ctx, sourceID, packageStringArgument(call.Arguments, "workflow_id"))
+		report, executeErr := service.ExecuteWorkflow(ctx, sourceID, packageStringArgument(call.Arguments, "workflow_id"))
+		executionReport, value, err = &report, packageExecutionValue(report), executeErr
 	case "proposals":
 		proposals := service.Proposals()
 		if sourceID != "" {
@@ -121,7 +120,8 @@ func (executor *ToolExecutor) executePackageSourceTool(ctx context.Context, corr
 		}
 		value = map[string]any{"proposals": proposals, "proposal_count": len(proposals)}
 	case "accept_proposal":
-		value, err = service.Accept(ctx, sourceID, packageStringArgument(call.Arguments, "proposal_id"))
+		report, executeErr := service.Accept(ctx, sourceID, packageStringArgument(call.Arguments, "proposal_id"))
+		executionReport, value, err = &report, packageExecutionValue(report), executeErr
 	case "reject_proposal":
 		err = service.Reject(ctx, sourceID, packageStringArgument(call.Arguments, "proposal_id"), packageStringArgument(call.Arguments, "reason"))
 		value = map[string]any{"rejected": err == nil}
@@ -129,9 +129,17 @@ func (executor *ToolExecutor) executePackageSourceTool(ctx context.Context, corr
 		return failureResult(call.ID, "unknown_operation", "unknown Package Source operation")
 	}
 	if err != nil {
-		return packageSourceFailure(call.ID, err)
+		result := packageSourceFailure(call.ID, err)
+		if executionReport != nil {
+			result.Result = map[string]any{"package_source": value, "authority": "installation_does_not_grant_execution_authority"}
+		}
+		return result
 	}
 	return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"package_source": value, "authority": "installation_does_not_grant_execution_authority"}}
+}
+
+func packageExecutionValue(report packagesource.ExecutionReport) map[string]any {
+	return map[string]any{"execution_report": report, "completed": report.Completed, "partial": report.Partial, "items": report.Items}
 }
 
 func packagePlanRequest(arguments map[string]any) (packagesource.PlanRequest, error) {

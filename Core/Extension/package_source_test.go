@@ -253,7 +253,11 @@ func TestWASMPackageSourceInstallsSkillThroughCognitiveCapability(t *testing.T) 
 	if search.Status != inference.ToolResultSuccess {
 		t.Fatalf("search=%+v", search)
 	}
-	installed := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "wasm-source", "package_id": "wasm-skill", "version": "1", "operation": "install"}}, find("core.package_sources__execute_plan"))
+	planResult := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "plan", Arguments: map[string]any{"source_id": "wasm-source", "package_id": "wasm-skill", "version": "1", "operation": "install"}}, find("core.package_sources__plan"))
+	if planResult.Status != inference.ToolResultSuccess {
+		t.Fatalf("plan=%+v", planResult)
+	}
+	installed := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "wasm-source", "plan_reference": "wasm-plan"}}, find("core.package_sources__execute_plan"))
 	if installed.Status != inference.ToolResultSuccess || catalog.Count() != 1 {
 		t.Fatalf("install=%+v count=%d", installed, catalog.Count())
 	}

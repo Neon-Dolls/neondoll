@@ -111,8 +111,8 @@ there is no acquisition-specific inference loop.
 A normal Skill flow is:
 
 1. list/search configured sources;
-2. inspect a source-resolved plan or request a source-owned workflow;
-3. execute a ready plan through Core's existing Package Source executor;
+2. inspect and durably retain a source-resolved plan, or request a source-owned workflow;
+3. execute that exact retained plan reference through Core's existing Package Source executor;
 4. discover the refreshed local catalog with `core.skills__list`;
 5. selectively load instructions/resources with `core.skills__read`; and
 6. invoke existing authorized capabilities.
@@ -122,6 +122,9 @@ the same Cognition Run and Interaction Session can load the Skill immediately.
 The complete Agent Skills directory is installed locally and remains usable
 after restart or source removal. Skill instructions remain contextual guidance:
 every later capability call still crosses ActionPolicy and Body Guard.
+Core never asks a source to recreate an accepted plan at execution time, and
+model-authored plan contents are not accepted. Unknown, changed, corrupt, or
+source-unavailable retained plan references fail explicitly.
 
 Proposals are persisted before source acknowledgment. Pending proposals are
 offered to the existing serialized DollMind lifecycle at least once and marked

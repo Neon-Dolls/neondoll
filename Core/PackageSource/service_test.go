@@ -17,6 +17,7 @@ import (
 type memoryState struct {
 	mu     sync.Mutex
 	values map[string][]byte
+	fail   int
 }
 
 func (s *memoryState) Get(_ context.Context, instance, key string) ([]byte, error) {
@@ -31,6 +32,10 @@ func (s *memoryState) Get(_ context.Context, instance, key string) ([]byte, erro
 func (s *memoryState) Put(_ context.Context, instance, key string, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail > 0 {
+		s.fail--
+		return errors.New("state persistence failed")
+	}
 	s.values[instance+"/"+key] = append([]byte(nil), value...)
 	return nil
 }

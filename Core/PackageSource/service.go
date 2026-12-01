@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -41,6 +42,13 @@ type ProposalNotifier interface {
 type serviceSnapshot struct {
 	Cursors   map[string]string         `json:"cursors"`
 	Proposals map[string]StoredProposal `json:"proposals"`
+	Plans     map[string]RetainedPlan   `json:"plans,omitempty"`
+	Workflows map[string]string         `json:"workflows,omitempty"`
+}
+
+type RetainedPlan struct {
+	Reference string           `json:"reference"`
+	Plan      InstallationPlan `json:"plan"`
 }
 
 type Service struct {
@@ -54,13 +62,14 @@ type Service struct {
 	done          chan struct{}
 	notifier      ProposalNotifier
 	notifying     map[string]bool
+	reportError   func(error)
 }
 
 func NewService(ctx context.Context, registry *Registry, executor *Executor, state StateStore, stateInstance string) (*Service, error) {
 	if registry == nil || executor == nil || state == nil || stateInstance == "" {
 		return nil, ErrInvalid
 	}
-	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}}, notifying: map[string]bool{}}
+	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}, Plans: map[string]RetainedPlan{}, Workflows: map[string]string{}}, notifying: map[string]bool{}}
 	data, err := state.Get(ctx, stateInstance, serviceStateKey)
 	if err == nil {
 		if json.Unmarshal(data, &s.snapshot) != nil {
@@ -74,6 +83,12 @@ func NewService(ctx context.Context, registry *Registry, executor *Executor, sta
 	}
 	if s.snapshot.Proposals == nil {
 		s.snapshot.Proposals = map[string]StoredProposal{}
+	}
+	if s.snapshot.Plans == nil {
+		s.snapshot.Plans = map[string]RetainedPlan{}
+	}
+	if s.snapshot.Workflows == nil {
+		s.snapshot.Workflows = map[string]string{}
 	}
 	return s, nil
 }
@@ -90,6 +105,7 @@ func (s *Service) Poll(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	acknowledgments := map[string][]string{}
+	var failures []error
 	for _, id := range s.registry.IDs() {
 		source, ok := s.registry.Source(id)
 		if !ok {
@@ -97,11 +113,13 @@ func (s *Service) Poll(ctx context.Context) error {
 		}
 		result, err := source.Proposals(ctx, ProposalRequest{Cursor: s.snapshot.Cursors[id], Limit: 32})
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("package source %s: %w", id, err))
+			continue
 		}
 		for _, proposal := range result.Proposals {
 			if proposal.ID == "" || proposal.Plan.ProposalID != proposal.ID {
-				return ErrInvalid
+				failures = append(failures, fmt.Errorf("package source %s: %w", id, ErrInvalid))
+				continue
 			}
 			key := id + "\x00" + proposal.ID
 			if _, exists := s.snapshot.Proposals[key]; !exists {
@@ -114,7 +132,7 @@ func (s *Service) Poll(ctx context.Context) error {
 		}
 	}
 	if err := s.persist(ctx); err != nil {
-		return err
+		return errors.Join(append(failures, err)...)
 	}
 	for sourceID, ids := range acknowledgments {
 		source, ok := s.registry.Source(sourceID)
@@ -122,10 +140,10 @@ func (s *Service) Poll(ctx context.Context) error {
 			continue
 		}
 		if err := source.AcknowledgeProposals(ctx, ids); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("package source %s acknowledgment: %w", sourceID, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (s *Service) Start(ctx context.Context, interval time.Duration) error {
@@ -143,7 +161,7 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 	s.mu.Unlock()
 	go func() {
 		defer close(done)
-		_ = s.NotifyPending(runCtx)
+		s.report(s.NotifyPending(runCtx))
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -151,9 +169,8 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if s.Poll(runCtx) == nil {
-					_ = s.NotifyPending(runCtx)
-				}
+				s.report(s.Poll(runCtx))
+				s.report(s.NotifyPending(runCtx))
 			}
 		}
 	}()

@@ -24,7 +24,8 @@ func TestCognitionAcquiresLoadsAndUsesSkillWithoutRestart(t *testing.T) {
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{ToolCalls: []inference.ToolCall{{ID: "sources", Name: "core.package_sources__list"}}},
 		{ToolCalls: []inference.ToolCall{{ID: "search", Name: "core.package_sources__search", Arguments: map[string]any{"source_id": "local", "query": "runtime", "kind": "skill"}}}},
-		{ToolCalls: []inference.ToolCall{{ID: "install", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "local", "package_id": "acquired-runtime", "version": "1", "operation": "install"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "plan", Name: "core.package_sources__plan", Arguments: map[string]any{"source_id": "local", "package_id": "acquired-runtime", "version": "1", "operation": "install"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "install", Name: "core.package_sources__execute_plan", Arguments: map[string]any{"source_id": "local", "plan_reference": "local:install:acquired-runtime@1"}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "list-skill", Name: "core.skills__list", Arguments: map[string]any{"query": "runtime"}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "read-skill", Name: "core.skills__read", Arguments: map[string]any{"id": "acquired-runtime", "revision": float64(1), "resources": []any{"references/guide.md"}}}}},
 		{ToolCalls: []inference.ToolCall{{ID: "runtime", Name: "runtime.info__read"}}},
@@ -67,7 +68,11 @@ func TestPackageAcquisitionDoesNotGrantDeniedCapability(t *testing.T) {
 	}
 	registry := body.NewRegistry()
 	executor := NewToolExecutor(registry, body.NewGuard(registry, allowAllEvaluator{}), policy, "skill-doll", WithSkillCatalog(catalog), WithPackageSources(service))
-	install := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "local", "package_id": "denied-runtime", "version": "1", "operation": "install"}}, findTool(t, executor, "core.package_sources__execute_plan"))
+	plan := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "plan", Arguments: map[string]any{"source_id": "local", "package_id": "denied-runtime", "version": "1", "operation": "install"}}, findTool(t, executor, "core.package_sources__plan"))
+	if plan.Status != inference.ToolResultSuccess {
+		t.Fatalf("plan failed: %+v", plan)
+	}
+	install := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "local", "plan_reference": "local:install:denied-runtime@1"}}, findTool(t, executor, "core.package_sources__execute_plan"))
 	if install.Status != inference.ToolResultSuccess {
 		t.Fatalf("installation failed: %+v", install)
 	}

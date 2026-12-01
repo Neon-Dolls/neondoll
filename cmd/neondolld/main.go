@@ -440,6 +440,9 @@ func run() int {
 	}
 	cognitionToolExecutor.SetPermissionResolutionNotifier(cognitionLifecycle)
 	packageService.SetProposalNotifier(cognitionLifecycle)
+	packageService.SetErrorReporter(func(err error) {
+		log.Warn("Package Source background operation failed", map[string]any{"error": err.Error()})
+	})
 
 	// Create the Interaction service (Doll Link ↔ Persistence bridge).
 	interactionSvc := interaction.New(store, inference.NewToolEnabledProvider(interactionProvider), log,
