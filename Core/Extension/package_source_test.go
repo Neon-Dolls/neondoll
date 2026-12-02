@@ -11,8 +11,14 @@ import (
 	"sync"
 	"testing"
 
+	actionpolicy "github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
+	"github.com/Neon-Dolls/neondoll/Core/Body"
+	dollmind "github.com/Neon-Dolls/neondoll/Core/DollMind"
+	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	packagesourcelocal "github.com/Neon-Dolls/neondoll/Core/PackageSource/Local"
+	"github.com/Neon-Dolls/neondoll/Core/Skill"
+	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 )
 
 func packageSourceManifest(t *testing.T, root, id string) Manifest {
@@ -151,8 +157,8 @@ func TestIndependentWASMPackageSourceContract(t *testing.T) {
 		t.Fatalf("plan=%+v err=%v", plan, err)
 	}
 	var artifact bytes.Buffer
-	if err = source.Acquire(ctx, plan.Items[0].Artifact, &artifact); err != nil || artifact.String() != "abc" {
-		t.Fatalf("artifact=%q err=%v", artifact.String(), err)
+	if err = source.Acquire(ctx, plan.Items[0].Artifact, &artifact); err != nil || artifact.Len() != 430 || !bytes.HasPrefix(artifact.Bytes(), []byte("PK")) {
+		t.Fatalf("artifact length=%d err=%v", artifact.Len(), err)
 	}
 	workflow, err := source.RequestWorkflow(ctx, packagesource.WorkflowRequest{Package: search.Packages[0].Reference, Operation: "install", Correlation: "turn-1"})
 	if err != nil || workflow.State != packagesource.WorkflowReady {
@@ -177,6 +183,95 @@ func TestIndependentWASMPackageSourceContract(t *testing.T) {
 	if err != nil || bytes.Contains(pendingState, []byte("proposal-1")) {
 		t.Fatalf("acknowledged proposal retained: %q err=%v", pendingState, err)
 	}
+}
+
+type packageCognitionState struct {
+	mu     sync.Mutex
+	values map[string][]byte
+}
+
+func (s *packageCognitionState) Get(_ context.Context, instance, key string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.values[instance+"/"+key]
+	if !ok {
+		return nil, packagesource.ErrStateNotFound
+	}
+	return append([]byte(nil), value...), nil
+}
+
+func (s *packageCognitionState) Put(_ context.Context, instance, key string, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.values[instance+"/"+key] = append([]byte(nil), value...)
+	return nil
+}
+
+func TestWASMPackageSourceInstallsSkillThroughCognitiveCapability(t *testing.T) {
+	ctx := context.Background()
+	repoRoot, dataRoot := findRepoRoot(t), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataRoot, "skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := NewWASMRuntime(ctx, NewFileStateStore(filepath.Join(dataRoot, "extension-state")), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(ctx)
+	manifest := packageSourceManifest(t, repoRoot, "wasm-source")
+	if err = runtime.Load(ctx, manifest, repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	registry := packagesource.NewRegistry()
+	if err = registry.Register(NewWASMPackageSource(manifest, runtime)); err != nil {
+		t.Fatal(err)
+	}
+	skillConfig := skill.DefaultConfiguration()
+	skillConfig.Directory = "skills"
+	catalog, err := skilllocal.Open(skillConfig, skilllocal.Options{DataRoot: dataRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer, _ := packagesource.NewExecutor(registry, catalog, nil, packagesource.ArtifactBounds{MaxBytes: 1 << 20, MaxItems: 4})
+	service, err := packagesource.NewService(ctx, registry, installer, &packageCognitionState{values: map[string][]byte{}}, "wasm-cognition")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyRegistry := body.NewRegistry()
+	toolExecutor := dollmind.NewToolExecutor(bodyRegistry, body.NewGuard(bodyRegistry, allowBodyActions{}), actionpolicy.Default(), "doll", dollmind.WithSkillCatalog(catalog), dollmind.WithPackageSources(service))
+	find := func(name string) *inference.Tool {
+		for _, candidate := range toolExecutor.Tools() {
+			if candidate.Name == name {
+				tool := candidate
+				return &tool
+			}
+		}
+		t.Fatalf("missing tool %s", name)
+		return nil
+	}
+	search := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "search", Arguments: map[string]any{"source_id": "wasm-source", "kind": "skill"}}, find("core.package_sources__search"))
+	if search.Status != inference.ToolResultSuccess {
+		t.Fatalf("search=%+v", search)
+	}
+	planResult := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "plan", Arguments: map[string]any{"source_id": "wasm-source", "package_id": "wasm-skill", "version": "1", "operation": "install"}}, find("core.package_sources__plan"))
+	if planResult.Status != inference.ToolResultSuccess {
+		t.Fatalf("plan=%+v", planResult)
+	}
+	retained := planResult.Result["package_source"].(packagesource.RetainedPlan)
+	installed := toolExecutor.ExecuteCall(ctx, inference.ToolCall{ID: "install", Arguments: map[string]any{"source_id": "wasm-source", "plan_reference": retained.Reference}}, find("core.package_sources__execute_plan"))
+	if installed.Status != inference.ToolResultSuccess || catalog.Count() != 1 {
+		t.Fatalf("install=%+v count=%d", installed, catalog.Count())
+	}
+	loaded, err := catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "wasm-skill", Revision: 1}, Resources: []string{"references/guide.md"}})
+	if err != nil || !bytes.Contains(loaded.Instructions, []byte("runtime.info")) || !bytes.Equal(loaded.Resources[0].Data, []byte("portable WASM-source resource")) {
+		t.Fatalf("loaded=%+v err=%v", loaded, err)
+	}
+}
+
+type allowBodyActions struct{}
+
+func (allowBodyActions) Evaluate(body.AuthorityRequest) body.AuthorityResult {
+	return body.AuthorityResult{Decision: body.AuthorityAllow}
 }
 
 func TestManagerRegistersMultipleWASMPackageSources(t *testing.T) {

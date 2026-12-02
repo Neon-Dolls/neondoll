@@ -22,6 +22,7 @@ import (
 type toolContextProvider struct {
 	mu        sync.Mutex
 	responses []*inference.Response
+	respond   func(int, inference.Request) *inference.Response
 	requests  []inference.Request
 	runIDs    []string
 }
@@ -34,6 +35,9 @@ func (provider *toolContextProvider) Infer(ctx context.Context, request inferenc
 	provider.requests = append(provider.requests, request)
 	provider.runIDs = append(provider.runIDs, CognitionRunID(ctx))
 	index := len(provider.requests) - 1
+	if provider.respond != nil {
+		return provider.respond(index, request), nil
+	}
 	if index >= len(provider.responses) {
 		return &inference.Response{Content: makePlanJSON("fallback")}, nil
 	}

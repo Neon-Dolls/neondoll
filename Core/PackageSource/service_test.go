@@ -17,6 +17,7 @@ import (
 type memoryState struct {
 	mu     sync.Mutex
 	values map[string][]byte
+	fail   int
 }
 
 func (s *memoryState) Get(_ context.Context, instance, key string) ([]byte, error) {
@@ -31,6 +32,10 @@ func (s *memoryState) Get(_ context.Context, instance, key string) ([]byte, erro
 func (s *memoryState) Put(_ context.Context, instance, key string, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail > 0 {
+		s.fail--
+		return errors.New("state persistence failed")
+	}
 	s.values[instance+"/"+key] = append([]byte(nil), value...)
 	return nil
 }
@@ -87,6 +92,100 @@ type countingSkillInstaller struct {
 	mu       sync.Mutex
 	calls    int
 	artifact []byte
+}
+
+type proposalNotifier struct {
+	mu       sync.Mutex
+	calls    int
+	failures int
+}
+
+func (n *proposalNotifier) NotifyPackageProposal(context.Context, string, StoredProposal) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.calls++
+	if n.failures > 0 {
+		n.failures--
+		return errors.New("cognition unavailable")
+	}
+	return nil
+}
+
+func TestPendingProposalNotificationRetriesAndPersists(t *testing.T) {
+	ctx := context.Background()
+	plan := InstallationPlan{Version: 1, ID: "notify-plan", SourceID: "proposal-source", Operation: "install", CreatedAt: time.Now().UTC(), Approval: Approval{State: ApprovalReady}, ProposalID: "notify", Items: []PlanItem{{Package: Reference{SourceID: "proposal-source", ID: "skill", Version: "1"}, Kind: KindSkill, Artifact: Artifact{ID: "artifact", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: 0, MediaType: "application/zip"}}}}
+	source := &proposalSource{proposal: Proposal{ID: "notify", Plan: plan, CreatedAt: time.Now().UTC()}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}}
+	service, _ := NewService(ctx, registry, executor, state, "notify")
+	if err := service.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	notifier := &proposalNotifier{failures: 1}
+	service.SetProposalNotifier(notifier)
+	if err := service.NotifyPending(ctx); err == nil {
+		t.Fatal("notification failure was hidden")
+	}
+	if err := service.NotifyPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.calls != 2 {
+		t.Fatalf("notification calls=%d", notifier.calls)
+	}
+	restarted, err := NewService(ctx, registry, executor, state, "notify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.SetProposalNotifier(notifier)
+	if err = restarted.NotifyPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.calls != 2 {
+		t.Fatalf("durably notified proposal replayed: calls=%d", notifier.calls)
+	}
+}
+
+func TestPollPublishesOnlyDurablyPersistedProposals(t *testing.T) {
+	ctx := context.Background()
+	plan := InstallationPlan{Version: 1, ID: "durable-plan", SourceID: "proposal-source", Operation: "install", CreatedAt: time.Now().UTC(), Approval: Approval{State: ApprovalReady}, ProposalID: "durable", Items: []PlanItem{{Package: Reference{SourceID: "proposal-source", ID: "skill", Version: "1"}, Kind: KindSkill, Artifact: Artifact{ID: "artifact", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MediaType: "application/zip"}}}}
+	source := &proposalSource{proposal: Proposal{ID: "durable", Plan: plan, CreatedAt: time.Now().UTC()}}
+	registry := NewRegistry()
+	_ = registry.Register(source)
+	executor, _ := NewExecutor(registry, &countingSkillInstaller{}, nil, ArtifactBounds{MaxBytes: 1024, MaxItems: 2})
+	state := &memoryState{values: map[string][]byte{}, fail: 1}
+	service, _ := NewService(ctx, registry, executor, state, "durable-poll")
+	if err := service.Poll(ctx); err == nil {
+		t.Fatal("poll persistence failure was hidden")
+	}
+	if len(service.Proposals()) != 0 || service.snapshot.Cursors["proposal-source"] != "" {
+		t.Fatalf("failed poll changed committed state: %+v", service.snapshot)
+	}
+	source.mu.Lock()
+	acknowledged := source.acknowledged["durable"]
+	source.mu.Unlock()
+	if acknowledged {
+		t.Fatal("source acknowledged before durable Core persistence")
+	}
+	notifier := &proposalNotifier{}
+	service.SetProposalNotifier(notifier)
+	if err := service.NotifyPending(ctx); err != nil || notifier.calls != 0 {
+		t.Fatalf("unpersisted proposal reached cognition: calls=%d err=%v", notifier.calls, err)
+	}
+	if err := service.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(service.Proposals()) != 1 || service.snapshot.Cursors["proposal-source"] != "durable" {
+		t.Fatalf("retry did not commit proposal: %+v", service.snapshot)
+	}
+	if err := service.NotifyPending(ctx); err != nil || notifier.calls != 1 {
+		t.Fatalf("committed proposal was not delivered: calls=%d err=%v", notifier.calls, err)
+	}
+	restarted, err := NewService(ctx, registry, executor, state, "durable-poll")
+	if err != nil || len(restarted.Proposals()) != 1 || restarted.snapshot.Cursors["proposal-source"] != "durable" {
+		t.Fatalf("restart state=%+v err=%v", restarted.snapshot, err)
+	}
 }
 
 type unorderedProposalSource struct {

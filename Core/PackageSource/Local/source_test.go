@@ -11,11 +11,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 )
+
+type packageState struct{ value []byte }
+
+func (s *packageState) Get(context.Context, string, string) ([]byte, error) {
+	if s.value == nil {
+		return nil, packagesource.ErrStateNotFound
+	}
+	return append([]byte(nil), s.value...), nil
+}
+
+func (s *packageState) Put(_ context.Context, _, _ string, value []byte) error {
+	s.value = append([]byte(nil), value...)
+	return nil
+}
 
 func skillZIP(t *testing.T, id, body string) []byte {
 	t.Helper()
@@ -124,6 +139,46 @@ func TestLocalSourcePlanInstallsAndRefreshesSkillCatalog(t *testing.T) {
 	cancelled, err := source.CancelWorkflow(ctx, workflow.ID)
 	if err != nil || cancelled.State != packagesource.WorkflowCancelled || cancelled.Plan != nil {
 		t.Fatalf("cancelled=%+v err=%v", cancelled, err)
+	}
+}
+
+func TestServiceRetainsRepeatedLocalPlanSnapshots(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "skills"), 0o700)
+	writePackage(t, root, "offline-skill", "1", skillZIP(t, "offline-skill", "Use runtime.info."), false)
+	configuration := packagesource.DefaultConfiguration()
+	source, err := Open(root, configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := packagesource.NewRegistry()
+	_ = registry.Register(source)
+	skillConfiguration := skill.DefaultConfiguration()
+	skillConfiguration.Directory = "skills"
+	catalog, _ := skilllocal.Open(skillConfiguration, skilllocal.Options{DataRoot: root})
+	executor, _ := packagesource.NewExecutor(registry, catalog, nil, packagesource.ArtifactBounds{MaxBytes: configuration.MaxArtifactBytes, MaxItems: configuration.MaxPlanItems})
+	state := &packageState{}
+	service, _ := packagesource.NewService(ctx, registry, executor, state, "local-plans")
+	request := packagesource.PlanRequest{Package: packagesource.Reference{SourceID: SourceID, ID: "offline-skill", Version: "1"}, Operation: "install"}
+	first, err := service.Plan(ctx, SourceID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond)
+	second, err := service.Plan(ctx, SourceID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Plan.ID != second.Plan.ID || first.Plan.CreatedAt.Equal(second.Plan.CreatedAt) || first.Reference == second.Reference {
+		t.Fatalf("first=%+v second=%+v", first, second)
+	}
+	restarted, err := packagesource.NewService(ctx, registry, executor, state, "local-plans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restarted.ExecutePlan(ctx, SourceID, first.Reference); err != nil {
+		t.Fatalf("first snapshot unavailable after restart: %v", err)
 	}
 }
 

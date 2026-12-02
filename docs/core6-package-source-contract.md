@@ -99,10 +99,58 @@ There is no cross-package transaction or generic rollback: after a crash, an
 `executing` proposal and its durable item report require explicit recovery
 rather than blind replay.
 
+## Cognitive acquisition lifecycle (M4.2b)
+
+When the Package Source service is configured, the shared cognitive
+ToolExecutor exposes `core.package_sources` operations for source listing,
+search, plan inspection, source-owned workflow request/status/cancellation,
+plan execution, and durable proposal inspection/acceptance/rejection. These
+tools are available to Interaction and DollMind cognition, including L2 Plan;
+there is no acquisition-specific inference loop.
+
+A normal Skill flow is:
+
+1. list/search configured sources;
+2. inspect and durably retain a source-resolved plan, or request a source-owned workflow;
+3. execute that exact retained plan reference through Core's existing Package Source executor;
+4. discover the refreshed local catalog with `core.skills__list`;
+5. selectively load instructions/resources with `core.skills__read`; and
+6. invoke existing authorized capabilities.
+
+Successful Skill installation atomically refreshes the live M4.1 catalog, so
+the same Cognition Run and Interaction Session can load the Skill immediately.
+The complete Agent Skills directory is installed locally and remains usable
+after restart or source removal. Skill instructions remain contextual guidance:
+every later capability call still crosses ActionPolicy and Body Guard.
+Core never asks a source to recreate an accepted plan at execution time, and
+model-authored plan contents are not accepted. Unknown, changed, corrupt, or
+source-unavailable retained plan references fail explicitly. A retained-plan
+reference identifies Core's immutable snapshot, not the source-authored plan
+ID. Multiple inspections may therefore retain distinct snapshots with the
+same source plan ID, and each remains independently executable after restart.
+
+Plans returned by a source-owned workflow retain that workflow provenance.
+Core verifies that the workflow is still ready and still exposes the accepted
+snapshot before execution, including execution through the generic retained
+plan operation. Cancellation, rejection, expiry, or a changed source plan
+invalidates the accepted workflow binding; cognition must inspect and accept a
+new snapshot rather than receiving a silent replacement.
+
+Proposals are persisted before source acknowledgment. Pending proposals are
+offered to the existing serialized DollMind lifecycle at least once and marked
+notified only after a successful cognition handoff. A crash between cognition
+and that marker can repeat the signal; stable source/proposal IDs make the
+repeat visible and proposal state prevents duplicate acceptance. Cognition may
+inspect, accept, or reject the durable proposal, but the proposal itself grants
+no authority.
+Polling stages cursor and proposal changes separately from the active snapshot.
+They become visible to cognition, and are acknowledged to the source, only
+after the combined state is durably stored.
+
 The deterministic ABI fixture is independently compiled with TinyGo 0.39:
 
 ```sh
-tinygo build -target=wasi -opt=z -no-debug \
+tinygo build -target=wasi -opt=z -no-debug -scheduler=none \
   -o Core/Extension/testdata/package_source.wasm \
   Core/Extension/testdata/package_source_guest/main.go
 ```
@@ -113,8 +161,10 @@ tinygo build -target=wasi -opt=z -no-debug \
   version ranges and source-specific policy remain source-owned.
 - Core does not provide marketplace, payment, procurement, publishing, or
   automatic background update execution.
-- Proposals are durably recorded but require an explicit caller to accept or
-  reject them. They are never treated as permission decisions.
+- Proposal cognition handoff is at-least-once. A narrow crash boundary can
+  repeat the signal, while durable proposal state prevents repeated execution.
+- Source-owned workflows expose readiness and cancellation, but Core does not
+  implement source-specific payment, procurement, or approval semantics.
 - WASM acquisition is bounded by the existing 64 KiB event and 64-emission
   atomic-call limits. Larger source artifacts require a future bounded
   multi-call cursor protocol; Core does not silently truncate them.

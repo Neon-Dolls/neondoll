@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,13 +31,26 @@ const (
 type StoredProposal struct {
 	Proposal Proposal        `json:"proposal"`
 	State    ProposalState   `json:"state"`
+	Notified bool            `json:"notified,omitempty"`
 	Report   ExecutionReport `json:"report,omitempty"`
 	Error    string          `json:"error,omitempty"`
+}
+
+type ProposalNotifier interface {
+	NotifyPackageProposal(context.Context, string, StoredProposal) error
 }
 
 type serviceSnapshot struct {
 	Cursors   map[string]string         `json:"cursors"`
 	Proposals map[string]StoredProposal `json:"proposals"`
+	Plans     map[string]RetainedPlan   `json:"plans,omitempty"`
+	Workflows map[string]string         `json:"workflows,omitempty"`
+}
+
+type RetainedPlan struct {
+	Reference string           `json:"reference"`
+	Plan      InstallationPlan `json:"plan"`
+	Workflow  string           `json:"workflow,omitempty"`
 }
 
 type Service struct {
@@ -47,13 +62,16 @@ type Service struct {
 	snapshot      serviceSnapshot
 	cancel        context.CancelFunc
 	done          chan struct{}
+	notifier      ProposalNotifier
+	notifying     map[string]bool
+	reportError   func(error)
 }
 
 func NewService(ctx context.Context, registry *Registry, executor *Executor, state StateStore, stateInstance string) (*Service, error) {
 	if registry == nil || executor == nil || state == nil || stateInstance == "" {
 		return nil, ErrInvalid
 	}
-	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}}}
+	s := &Service{registry: registry, executor: executor, state: state, stateInstance: stateInstance, snapshot: serviceSnapshot{Cursors: map[string]string{}, Proposals: map[string]StoredProposal{}, Plans: map[string]RetainedPlan{}, Workflows: map[string]string{}}, notifying: map[string]bool{}}
 	data, err := state.Get(ctx, stateInstance, serviceStateKey)
 	if err == nil {
 		if json.Unmarshal(data, &s.snapshot) != nil {
@@ -68,57 +86,87 @@ func NewService(ctx context.Context, registry *Registry, executor *Executor, sta
 	if s.snapshot.Proposals == nil {
 		s.snapshot.Proposals = map[string]StoredProposal{}
 	}
-	return s, nil
-}
-
-func (s *Service) persist(ctx context.Context) error {
-	data, err := json.Marshal(s.snapshot)
-	if err != nil {
-		return err
+	if s.snapshot.Plans == nil {
+		s.snapshot.Plans = map[string]RetainedPlan{}
 	}
-	return s.state.Put(ctx, s.stateInstance, serviceStateKey, data)
+	if s.snapshot.Workflows == nil {
+		s.snapshot.Workflows = map[string]string{}
+	}
+	migrated := false
+	for workflowKey, reference := range s.snapshot.Workflows {
+		sourceID, workflowID, ok := strings.Cut(workflowKey, "\x00")
+		if !ok {
+			return nil, ErrInvalid
+		}
+		planKey := sourceID + "\x00" + reference
+		retained, exists := s.snapshot.Plans[planKey]
+		if !exists {
+			return nil, ErrInvalid
+		}
+		if retained.Workflow == "" {
+			retained.Workflow = workflowID
+			s.snapshot.Plans[planKey] = retained
+			migrated = true
+		} else if retained.Workflow != workflowID {
+			return nil, ErrInvalid
+		}
+	}
+	if migrated {
+		if err = s.persist(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 func (s *Service) Poll(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	staged, err := cloneSnapshot(s.snapshot)
+	if err != nil {
+		return err
+	}
 	acknowledgments := map[string][]string{}
+	var failures []error
 	for _, id := range s.registry.IDs() {
 		source, ok := s.registry.Source(id)
 		if !ok {
 			continue
 		}
-		result, err := source.Proposals(ctx, ProposalRequest{Cursor: s.snapshot.Cursors[id], Limit: 32})
+		result, err := source.Proposals(ctx, ProposalRequest{Cursor: staged.Cursors[id], Limit: 32})
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("package source %s: %w", id, err))
+			continue
 		}
 		for _, proposal := range result.Proposals {
 			if proposal.ID == "" || proposal.Plan.ProposalID != proposal.ID {
-				return ErrInvalid
+				failures = append(failures, fmt.Errorf("package source %s: %w", id, ErrInvalid))
+				continue
 			}
 			key := id + "\x00" + proposal.ID
-			if _, exists := s.snapshot.Proposals[key]; !exists {
-				s.snapshot.Proposals[key] = StoredProposal{Proposal: proposal, State: ProposalPending}
+			if _, exists := staged.Proposals[key]; !exists {
+				staged.Proposals[key] = StoredProposal{Proposal: proposal, State: ProposalPending}
 			}
 			acknowledgments[id] = append(acknowledgments[id], proposal.ID)
 		}
 		if result.Cursor != "" {
-			s.snapshot.Cursors[id] = result.Cursor
+			staged.Cursors[id] = result.Cursor
 		}
 	}
-	if err := s.persist(ctx); err != nil {
-		return err
+	if err := s.persistSnapshot(ctx, staged); err != nil {
+		return errors.Join(append(failures, err)...)
 	}
+	s.snapshot = staged
 	for sourceID, ids := range acknowledgments {
 		source, ok := s.registry.Source(sourceID)
 		if !ok {
 			continue
 		}
 		if err := source.AcknowledgeProposals(ctx, ids); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("package source %s acknowledgment: %w", sourceID, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (s *Service) Start(ctx context.Context, interval time.Duration) error {
@@ -136,6 +184,7 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 	s.mu.Unlock()
 	go func() {
 		defer close(done)
+		s.report(s.NotifyPending(runCtx))
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -143,7 +192,8 @@ func (s *Service) Start(ctx context.Context, interval time.Duration) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				_ = s.Poll(runCtx)
+				s.report(s.Poll(runCtx))
+				s.report(s.NotifyPending(runCtx))
 			}
 		}
 	}()
