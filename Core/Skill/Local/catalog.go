@@ -36,6 +36,7 @@ type Catalog struct {
 	configuration skill.Configuration
 	entries       map[skill.ID]entry
 	ordered       []skill.ID
+	beforeCommit  func() error
 }
 
 func Open(configuration skill.Configuration, options Options) (*Catalog, error) {

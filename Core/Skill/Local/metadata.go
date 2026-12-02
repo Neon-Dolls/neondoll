@@ -42,7 +42,8 @@ func inspectDirectory(root, name string, configuration skill.Configuration) (ent
 			return entry{}, fmt.Errorf("%w: invalid neondoll.revision", skill.ErrInvalidSkill)
 		}
 	}
-	descriptor := skill.Descriptor{SchemaVersion: skill.SchemaVersion, ID: skill.ID(metadata.Name), Revision: revision, Name: metadata.Name, Description: metadata.Description, Directory: name, DesiredActive: true}
+	desiredActive := strings.TrimSpace(metadata.Metadata["neondoll.active"]) != "false"
+	descriptor := skill.Descriptor{SchemaVersion: skill.SchemaVersion, ID: skill.ID(metadata.Name), Revision: revision, Name: metadata.Name, Description: metadata.Description, Directory: name, DesiredActive: desiredActive}
 	if err := descriptor.Validate(); err != nil {
 		return entry{}, err
 	}
@@ -51,6 +52,28 @@ func inspectDirectory(root, name string, configuration skill.Configuration) (ent
 		return entry{}, err
 	}
 	return entry{descriptor: descriptor, state: state, directory: directory, digest: sha256.Sum256(data)}, nil
+}
+
+func splitSkillDocument(data []byte) (frontmatter, []byte, error) {
+	metadata, err := parseSkillDocument(data)
+	if err != nil {
+		return frontmatter{}, nil, err
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	end := strings.Index(text[4:], "\n---\n")
+	body := []byte(text[4+end+5:])
+	return metadata, body, nil
+}
+
+func renderSkillDocument(metadata frontmatter, body []byte) ([]byte, error) {
+	encoded, err := yaml.Marshal(metadata)
+	if err != nil {
+		return nil, err
+	}
+	result := append([]byte("---\n"), encoded...)
+	result = append(result, []byte("---\n\n")...)
+	result = append(result, body...)
+	return result, nil
 }
 
 func parseSkillDocument(data []byte) (frontmatter, error) {

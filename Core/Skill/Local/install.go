@@ -16,6 +16,10 @@ import (
 // Install atomically installs a standard Skill ZIP whose entries are rooted at
 // SKILL.md. Existing installations are replaced only by an explicit update.
 func (catalog *Catalog) Install(ctx context.Context, id skill.ID, operation string, artifact []byte) error {
+	return catalog.install(ctx, id, operation, artifact, nil)
+}
+
+func (catalog *Catalog) install(ctx context.Context, id skill.ID, operation string, artifact []byte, expectedRevision *uint64) error {
 	if catalog == nil || strings.TrimSpace(string(id)) == "" || (operation != "install" && operation != "update") {
 		return skill.ErrInvalidSkill
 	}
@@ -96,6 +100,12 @@ func (catalog *Catalog) Install(ctx context.Context, id skill.ID, operation stri
 
 	catalog.mu.Lock()
 	defer catalog.mu.Unlock()
+	current, installed := catalog.entries[id]
+	if expectedRevision != nil {
+		if *expectedRevision == 0 && installed || *expectedRevision != 0 && (!installed || current.descriptor.Revision != *expectedRevision) {
+			return skill.ErrConflict
+		}
+	}
 	destination := filepath.Join(catalog.root, string(id))
 	_, statErr := os.Stat(destination)
 	if statErr == nil && operation != "update" {
@@ -108,6 +118,14 @@ func (catalog *Catalog) Install(ctx context.Context, id skill.ID, operation stri
 	_ = os.RemoveAll(backup)
 	if statErr == nil {
 		if err = os.Rename(destination, backup); err != nil {
+			return err
+		}
+	}
+	if catalog.beforeCommit != nil {
+		if err = catalog.beforeCommit(); err != nil {
+			if statErr == nil {
+				_ = os.Rename(backup, destination)
+			}
 			return err
 		}
 	}
