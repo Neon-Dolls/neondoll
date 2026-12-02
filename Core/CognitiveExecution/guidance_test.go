@@ -32,3 +32,14 @@ func TestSharedInstructionsAdvertiseSelectiveSkillsWithoutReplacingMemoryGuidanc
 		t.Fatalf("combined guidance = %q", got)
 	}
 }
+
+func TestSharedInstructionsAdvertiseSkillAuthoringOnlyWhenAvailable(t *testing.T) {
+	read := inference.Tool{Name: "core.skills__read", CapabilityID: skillCapability, OperationID: "read"}
+	author := inference.Tool{Name: "core.skills__author", CapabilityID: skillCapability, OperationID: "author"}
+	if got := SharedInstructions([]inference.Tool{read}); len(got) != 1 || got[0] != SkillGuidance {
+		t.Fatalf("read-only guidance = %q", got)
+	}
+	if got := SharedInstructions([]inference.Tool{read, author}); len(got) != 2 || got[1] != SkillAuthoringGuidance {
+		t.Fatalf("authoring guidance = %q", got)
+	}
+}

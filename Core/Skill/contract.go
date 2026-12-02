@@ -20,6 +20,7 @@ var (
 	ErrTransferBounds = errors.New("skill: transfer bounds exceeded")
 	ErrNotFound       = errors.New("skill: not found")
 	ErrUnavailable    = errors.New("skill: unavailable")
+	ErrConflict       = errors.New("skill: revision conflict")
 )
 
 // Configuration selects Core's local/offline Skill catalog. An empty

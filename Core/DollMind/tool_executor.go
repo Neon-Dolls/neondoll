@@ -162,6 +162,9 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
+		if _, mutable := executor.skills.(skill.Manager); mutable {
+			tools = append(tools, skillAuthorTool(), skillReviseTool(), skillRetireTool())
+		}
 	}
 	if executor.packageSources != nil {
 		tools = append(tools, packageSourceTools()...)
@@ -233,6 +236,12 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 			return executor.listSkills(ctx, call)
 		case skillOperationRead:
 			return executor.readSkill(ctx, call)
+		case skillOperationAuthor:
+			return executor.authorSkill(ctx, call)
+		case skillOperationRevise:
+			return executor.reviseSkill(ctx, call)
+		case skillOperationRetire:
+			return executor.retireSkill(ctx, call)
 		}
 	}
 	if tool.CapabilityID == packageSourceCapability {
