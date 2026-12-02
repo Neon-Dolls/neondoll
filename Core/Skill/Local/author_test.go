@@ -158,7 +158,7 @@ func TestConcurrentRevisionOnlyCommitsOnce(t *testing.T) {
 func TestRevisionPreservesExistingProvenanceMetadata(t *testing.T) {
 	ctx := context.Background()
 	catalog, _, _ := authoringCatalog(t)
-	artifact, err := catalog.authoredArtifact("external-skill", 1, "Externally acquired guidance.", []byte("original"), nil, map[string]string{"upstream.source": "package-source-a", "upstream.package": "external@1"})
+	artifact, err := catalog.authoredArtifact("external-skill", 1, "Externally acquired guidance.", []byte("original"), []skill.File{skill.NewFile("assets/upstream.bin", []byte{4, 5, 6})}, map[string]string{"upstream.source": "package-source-a", "upstream.package": "external@1"})
 	if err != nil || catalog.Install(ctx, "external-skill", "install", artifact) != nil {
 		t.Fatal(err)
 	}
@@ -170,5 +170,92 @@ func TestRevisionPreservesExistingProvenanceMetadata(t *testing.T) {
 	metadata, err := parseSkillDocument(document)
 	if err != nil || metadata.Metadata["upstream.source"] != "package-source-a" || metadata.Metadata["neondoll.revised_by"] != "doll-1" {
 		t.Fatalf("metadata=%+v err=%v", metadata.Metadata, err)
+	}
+	loaded, err := catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "external-skill", Revision: 2}, Resources: []string{"assets/upstream.bin"}})
+	if err != nil || !bytes.Equal(loaded.Resources[0].Data, []byte{4, 5, 6}) {
+		t.Fatalf("acquired resource was not preserved: %+v err=%v", loaded.Resources, err)
+	}
+}
+
+func TestRevisionResourcePatchPreservesUntouchedFiles(t *testing.T) {
+	ctx := context.Background()
+	catalog, _, _ := authoringCatalog(t)
+	binary := []byte{0, 0xff, 1, 0x80}
+	_, err := catalog.Author(ctx, skill.AuthorRequest{ID: "resource-skill", Description: "Resources.", Instructions: []byte("original"), Files: []skill.File{
+		skill.NewFile("references/keep.md", []byte("keep")), skill.NewFile("references/change.md", []byte("old")), skill.NewFile("assets/data.bin", binary),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Revise(ctx, skill.ReviseRequest{ID: "resource-skill", ExpectedRevision: 1, Description: "Resources.", Instructions: []byte("instructions only")}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "resource-skill", Revision: 2}, Resources: []string{"references/keep.md", "references/change.md", "assets/data.bin"}})
+	if err != nil || string(loaded.Resources[0].Data) != "keep" || string(loaded.Resources[1].Data) != "old" || !bytes.Equal(loaded.Resources[2].Data, binary) {
+		t.Fatalf("preserved resources=%+v err=%v", loaded.Resources, err)
+	}
+	if _, err = catalog.Revise(ctx, skill.ReviseRequest{ID: "resource-skill", ExpectedRevision: 2, Description: "Resources.", Instructions: []byte("patched"), Files: []skill.File{skill.NewFile("references/change.md", []byte("new")), skill.NewFile("references/added.md", []byte("added"))}, RemoveFiles: []string{"references/keep.md"}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "resource-skill", Revision: 3}, Resources: []string{"references/change.md", "references/added.md", "assets/data.bin"}})
+	if err != nil || string(loaded.Resources[0].Data) != "new" || string(loaded.Resources[1].Data) != "added" || !bytes.Equal(loaded.Resources[2].Data, binary) {
+		t.Fatalf("patched resources=%+v err=%v", loaded.Resources, err)
+	}
+	if _, err = catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "resource-skill", Revision: 3}, Resources: []string{"references/keep.md"}}); !errors.Is(err, skill.ErrNotFound) {
+		t.Fatalf("removed resource error=%v", err)
+	}
+	if _, err = catalog.Revise(ctx, skill.ReviseRequest{ID: "resource-skill", ExpectedRevision: 2, Description: "Resources.", Instructions: []byte("stale"), Files: []skill.File{skill.NewFile("assets/data.bin", []byte("stale"))}}); !errors.Is(err, skill.ErrConflict) {
+		t.Fatalf("stale resource revision error=%v", err)
+	}
+	for _, request := range []skill.ReviseRequest{
+		{ID: "resource-skill", ExpectedRevision: 3, Description: "Resources.", Instructions: []byte("bad"), Files: []skill.File{skill.NewFile("x", []byte("x"))}, RemoveFiles: []string{"x"}},
+		{ID: "resource-skill", ExpectedRevision: 3, Description: "Resources.", Instructions: []byte("bad"), RemoveFiles: []string{"../escape"}},
+	} {
+		if _, err = catalog.Revise(ctx, request); !errors.Is(err, skill.ErrInvalidSkill) {
+			t.Fatalf("conflicting revision error=%v", err)
+		}
+	}
+	loaded, err = catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "resource-skill", Revision: 3}, Resources: []string{"assets/data.bin"}})
+	if err != nil || !bytes.Equal(loaded.Resources[0].Data, binary) {
+		t.Fatalf("failed patch changed active Skill: %+v %v", loaded, err)
+	}
+}
+
+func TestCurrentPackageEnforcesTraversalBounds(t *testing.T) {
+	ctx := context.Background()
+	catalog, configuration, _ := authoringCatalog(t)
+	_, err := catalog.Author(ctx, skill.AuthorRequest{ID: "bounded-skill", Description: "Bounds.", Instructions: []byte("instructions"), Files: []skill.File{skill.NewFile("a", []byte("1234")), skill.NewFile("b", []byte("5678"))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name      string
+		configure func()
+	}{
+		{"count", func() { catalog.configuration.MaxResources = 1 }},
+		{"individual", func() { catalog.configuration.MaxResourceBytes = 3 }},
+		{"aggregate", func() { catalog.configuration.MaxLoadBytes = int64(len("instructions") + 6) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			catalog.configuration = configuration
+			test.configure()
+			_, got := catalog.Retire(ctx, skill.RetireRequest{ID: "bounded-skill", ExpectedRevision: 1})
+			if !errors.Is(got, skill.ErrTransferBounds) {
+				t.Fatalf("error=%v", got)
+			}
+			catalog.configuration = configuration
+			if _, got = catalog.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "bounded-skill", Revision: 1}, Resources: []string{"a", "b"}}); got != nil {
+				t.Fatalf("previous Skill changed: %v", got)
+			}
+		})
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err = catalog.Retire(cancelled, skill.RetireRequest{ID: "bounded-skill", ExpectedRevision: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel error=%v", err)
+	}
+	if _, err = catalog.Revise(ctx, skill.ReviseRequest{ID: "bounded-skill", ExpectedRevision: 1, Description: "Bounds.", Instructions: []byte("valid revision")}); err != nil {
+		t.Fatal(err)
 	}
 }

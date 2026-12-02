@@ -37,7 +37,11 @@ func (catalog *Catalog) Revise(ctx context.Context, request skill.ReviseRequest)
 	if catalog == nil || request.ExpectedRevision == 0 || !validAuthoredContent(request.Description, request.Instructions) {
 		return skill.Descriptor{}, skill.ErrInvalidSkill
 	}
-	frontmatter, err := catalog.currentMetadata(request.ID, request.ExpectedRevision)
+	frontmatter, _, existing, err := catalog.currentPackage(ctx, request.ID, request.ExpectedRevision)
+	if err != nil {
+		return skill.Descriptor{}, err
+	}
+	files, err := mergeResources(existing, request.Files, request.RemoveFiles)
 	if err != nil {
 		return skill.Descriptor{}, err
 	}
@@ -51,7 +55,7 @@ func (catalog *Catalog) Revise(ctx context.Context, request skill.ReviseRequest)
 	if err != nil {
 		return skill.Descriptor{}, err
 	}
-	artifact, err := catalog.archive(document, request.Files)
+	artifact, err := catalog.archive(document, files)
 	if err != nil {
 		return skill.Descriptor{}, err
 	}
@@ -149,32 +153,18 @@ func (catalog *Catalog) archive(document []byte, files []skill.File) ([]byte, er
 	return output.Bytes(), nil
 }
 
-func (catalog *Catalog) currentMetadata(id skill.ID, expected uint64) (frontmatter, error) {
-	catalog.mu.RLock()
-	entry, ok := catalog.entries[id]
-	catalog.mu.RUnlock()
-	if !ok || entry.descriptor.Revision != expected {
-		return frontmatter{}, skill.ErrConflict
-	}
-	document, err := secureReadNoContext(entry.directory, "SKILL.md", catalog.configuration.MaxInstructionBytes)
-	if err != nil {
-		return frontmatter{}, err
-	}
-	metadata, err := parseSkillDocument(document)
-	if err != nil {
-		return frontmatter{}, err
-	}
-	return metadata, nil
-}
-
 func (catalog *Catalog) currentPackage(ctx context.Context, id skill.ID, expected uint64) (frontmatter, []byte, []skill.File, error) {
 	catalog.mu.RLock()
+	defer catalog.mu.RUnlock()
 	entry, ok := catalog.entries[id]
-	catalog.mu.RUnlock()
 	if !ok || entry.descriptor.Revision != expected {
 		return frontmatter{}, nil, nil, skill.ErrConflict
 	}
-	document, err := secureRead(ctx, entry.directory, "SKILL.md", catalog.configuration.MaxInstructionBytes)
+	if err := ctx.Err(); err != nil {
+		return frontmatter{}, nil, nil, err
+	}
+	instructionLimit := min(catalog.configuration.MaxInstructionBytes, catalog.configuration.MaxLoadBytes)
+	document, err := secureRead(ctx, entry.directory, "SKILL.md", instructionLimit)
 	if err != nil {
 		return frontmatter{}, nil, nil, err
 	}
@@ -186,9 +176,16 @@ func (catalog *Catalog) currentPackage(ctx context.Context, id skill.ID, expecte
 		metadata.Metadata = map[string]string{}
 	}
 	var files []skill.File
+	total := int64(len(document))
 	err = fs.WalkDir(os.DirFS(entry.directory), ".", func(name string, item fs.DirEntry, walkErr error) error {
-		if walkErr != nil || name == "." || item.IsDir() {
+		if walkErr != nil {
 			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if name == "." || item.IsDir() {
+			return nil
 		}
 		if item.Type()&os.ModeSymlink != 0 || !skill.SafeRelativePath(filepath.ToSlash(name)) {
 			return skill.ErrInvalidSkill
@@ -196,14 +193,54 @@ func (catalog *Catalog) currentPackage(ctx context.Context, id skill.ID, expecte
 		if filepath.ToSlash(name) == "SKILL.md" {
 			return nil
 		}
-		data, readErr := secureRead(ctx, entry.directory, name, catalog.configuration.MaxResourceBytes)
+		if uint32(len(files)) >= catalog.configuration.MaxResources {
+			return skill.ErrTransferBounds
+		}
+		remaining := catalog.configuration.MaxLoadBytes - total
+		if remaining <= 0 {
+			return skill.ErrTransferBounds
+		}
+		limit := min(catalog.configuration.MaxResourceBytes, remaining)
+		data, readErr := secureRead(ctx, entry.directory, name, limit)
 		if readErr != nil {
 			return readErr
 		}
 		files = append(files, skill.NewFile(filepath.ToSlash(name), data))
+		total += int64(len(data))
 		return nil
 	})
 	return metadata, body, files, err
+}
+
+func mergeResources(existing, updates []skill.File, removals []string) ([]skill.File, error) {
+	merged := make(map[string]skill.File, len(existing)+len(updates))
+	for _, file := range existing {
+		merged[file.Path] = file
+	}
+	changed := make(map[string]bool, len(updates))
+	for _, file := range updates {
+		if !skill.SafeRelativePath(file.Path) || file.Path == "SKILL.md" || changed[file.Path] {
+			return nil, skill.ErrInvalidSkill
+		}
+		changed[file.Path] = true
+		merged[file.Path] = file
+	}
+	removed := make(map[string]bool, len(removals))
+	for _, name := range removals {
+		if !skill.SafeRelativePath(name) || name == "SKILL.md" || removed[name] || changed[name] {
+			return nil, skill.ErrInvalidSkill
+		}
+		if _, exists := merged[name]; !exists {
+			return nil, skill.ErrInvalidSkill
+		}
+		removed[name] = true
+		delete(merged, name)
+	}
+	result := make([]skill.File, 0, len(merged))
+	for _, file := range merged {
+		result = append(result, file)
+	}
+	return result, nil
 }
 
 func (catalog *Catalog) descriptor(id skill.ID) (skill.Descriptor, error) {

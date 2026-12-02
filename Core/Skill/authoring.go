@@ -18,9 +18,11 @@ type ReviseRequest struct {
 	ExpectedRevision uint64 `json:"expected_revision"`
 	Description      string `json:"description"`
 	Instructions     []byte `json:"instructions"`
-	Files            []File `json:"files,omitempty"`
-	Provenance       string `json:"provenance,omitempty"`
-	AuthorID         string `json:"author_id,omitempty"`
+	// Files are resource upserts. Omitted resources remain byte-identical.
+	Files       []File   `json:"files,omitempty"`
+	RemoveFiles []string `json:"remove_files,omitempty"`
+	Provenance  string   `json:"provenance,omitempty"`
+	AuthorID    string   `json:"author_id,omitempty"`
 }
 
 type RetireRequest struct {

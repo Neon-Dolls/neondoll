@@ -19,12 +19,17 @@ by Interaction and Plan. No Reflection run or Peer instruction is required.
 The Doll may solve a task, decide that the method is reusable, author it, and
 immediately discover and load it in the same cognitive episode.
 
-Author and revise accept a Markdown instruction body plus complete supporting
-resources. Core constructs a standard directory rooted at `SKILL.md`; scripts,
+Author accepts a Markdown instruction body plus complete supporting resources.
+Revision replaces the instruction body, preserves omitted resources, upserts
+resources named in `resources`, and removes only paths named in
+`remove_resources`. A path cannot be both updated and removed. Core constructs
+a standard directory rooted at `SKILL.md`; scripts,
 references, assets, and binary files remain ordinary portable resources.
 Paths, counts, individual sizes, aggregate size, metadata, and instruction
-content pass the existing local catalog validation. Script storage never
-executes a script.
+content pass the existing local catalog validation. Traversal enforces the
+resource count, per-file size, and aggregate load budget before accumulating
+the complete package; `SKILL.md` counts toward the aggregate. Script storage
+never executes a script.
 
 ## Revisions and provenance
 
@@ -60,9 +65,9 @@ back a committed Skill revision.
 
 ## Current limits
 
-- Revision requests provide a complete replacement instruction body and
-  supporting resource set; Core does not merge files or maintain revision
-  history.
+- Revision requests provide a complete replacement instruction body and a
+  simple resource upsert/removal set. Untouched resources are preserved
+  byte-for-byte; Core does not maintain revision history.
 - Retired Skills are retained locally; an explicit complete revision against
   their latest revision can reactivate them.
 - No publishing, marketplace upload, dependency resolver, automatic learning

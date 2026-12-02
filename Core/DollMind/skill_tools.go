@@ -48,7 +48,7 @@ func skillAuthorTool() inference.Tool {
 }
 
 func skillReviseTool() inference.Tool {
-	return skillMutationTool(skillOperationRevise, "Atomically replace one installed Agent Skill with a complete corrected revision. A stale or invalid revision leaves the active Skill unchanged.", true)
+	return skillMutationTool(skillOperationRevise, "Atomically revise one installed Agent Skill. Omitted resources are preserved; resources upsert individual files and remove_resources explicitly removes files. A stale or invalid revision leaves the active Skill unchanged.", true)
 }
 
 func skillMutationTool(operation, description string, revision bool) inference.Tool {
@@ -63,6 +63,10 @@ func skillMutationTool(operation, description string, revision bool) inference.T
 	required := []string{"id", "description", "instructions"}
 	if revision {
 		properties["expected_revision"] = map[string]any{"type": "integer", "minimum": 1}
+		properties["remove_resources"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Existing relative resource paths to remove; a path cannot also be updated"}
+		properties["resources"] = map[string]any{"type": "array", "description": "Resource upserts; omitted existing resources remain byte-identical", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}, "content_base64": map[string]any{"type": "string"},
+		}, "required": []string{"path"}}}
 		required = append(required, "expected_revision")
 	}
 	return inference.Tool{Name: skillCapability + inference.ToolNameDelimiter + operation, Description: description, CapabilityID: skillCapability, OperationID: operation,
@@ -150,10 +154,11 @@ func (executor *ToolExecutor) reviseSkill(ctx context.Context, call inference.To
 	}
 	id, description, instructions, provenance, files, err := skillMutationArguments(call.Arguments)
 	revision, revisionOK := numericArgument(call.Arguments["expected_revision"])
-	if err != nil || !revisionOK || revision < 1 {
+	removals, removalErr := stringArguments(call.Arguments["remove_resources"])
+	if err != nil || removalErr != nil || !revisionOK || revision < 1 {
 		return failureResult(call.ID, "invalid_arguments", "id, description, instructions, and expected_revision are required")
 	}
-	descriptor, err := manager.Revise(ctx, skill.ReviseRequest{ID: id, ExpectedRevision: uint64(revision), Description: description, Instructions: []byte(instructions), Files: files, Provenance: provenance, AuthorID: executor.dollID})
+	descriptor, err := manager.Revise(ctx, skill.ReviseRequest{ID: id, ExpectedRevision: uint64(revision), Description: description, Instructions: []byte(instructions), Files: files, RemoveFiles: removals, Provenance: provenance, AuthorID: executor.dollID})
 	return skillMutationResult(call.ID, "revised", descriptor, err)
 }
 
