@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Memory"
 	"github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
+	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
@@ -45,6 +47,13 @@ type ToolExecutor struct {
 	packageSources      packageSourceService
 	recoveryMu          sync.Mutex
 	recoveryInitialized bool
+	reflectionRecorder  interface {
+		RecordReflectiveEvidence(pulse.ReflectiveEvidence) error
+	}
+	reflectionError     func(error)
+	reflectionRequester interface {
+		EnterReflection(context.Context, ReflectionSignal) (*ReflectionOutcome, error)
+	}
 }
 
 type PermissionResolutionNotifier interface {
@@ -108,6 +117,25 @@ func (executor *ToolExecutor) SetCommunicationSender(sender communication.Sender
 	executor.communication = sender
 }
 
+func (executor *ToolExecutor) SetReflectionRecorder(recorder interface {
+	RecordReflectiveEvidence(pulse.ReflectiveEvidence) error
+}, report func(error)) {
+	executor.reflectionRecorder, executor.reflectionError = recorder, report
+}
+
+func (executor *ToolExecutor) SetReflectionRequester(requester interface {
+	EnterReflection(context.Context, ReflectionSignal) (*ReflectionOutcome, error)
+}) {
+	executor.reflectionRequester = requester
+}
+
+func (executor *ToolExecutor) settleReflectiveEvidence(ids []string) error {
+	if recorder, ok := executor.reflectionRecorder.(interface{ SettleReflectiveEvidence([]string) error }); ok {
+		return recorder.SettleReflectiveEvidence(ids)
+	}
+	return nil
+}
+
 func (executor *ToolExecutor) intentionAwaitingPermission(ctx context.Context, intentionID string, exclude permissionrequest.ID) (bool, error) {
 	if executor == nil || executor.requests == nil {
 		return false, nil
@@ -130,7 +158,7 @@ func NewToolExecutor(registry *body.Registry, guard *body.Guard, actionPolicy ac
 // Tools projects each currently available semantic capability/operation once.
 // Body selection stays internal; provider-visible names never encode identity.
 func (executor *ToolExecutor) Tools() []inference.Tool {
-	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.skills == nil && executor.packageSources == nil {
+	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.skills == nil && executor.packageSources == nil && executor.reflectionRequester == nil {
 		return nil
 	}
 	var bodies []body.Body
@@ -162,12 +190,18 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
+		if executor.reflectionRecorder != nil {
+			tools = append(tools, skillSelectionTool())
+		}
 		if _, mutable := executor.skills.(skill.Manager); mutable {
 			tools = append(tools, skillAuthorTool(), skillReviseTool(), skillRetireTool())
 		}
 	}
 	if executor.packageSources != nil {
 		tools = append(tools, packageSourceTools()...)
+	}
+	if executor.reflectionRequester != nil {
+		tools = append(tools, reflectionRequestTool())
 	}
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
 	return tools
@@ -176,11 +210,52 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 // ExecuteCall authorizes an action before discovery, resolves candidates from
 // trusted Registry state, then executes resolver ordering through Guard.
 func (executor *ToolExecutor) ExecuteCall(ctx context.Context, call inference.ToolCall, tool *inference.Tool) inference.ToolResult {
-	return executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{}, call, tool, false)
+	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{}, call, tool, false)
+	executor.recordReflectiveOutcome(cognitiveexecution.ToolCorrelation{}, call, tool, result)
+	return result
 }
 
 func (executor *ToolExecutor) ExecuteCorrelatedCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool) inference.ToolResult {
-	return executor.executeCall(ctx, correlation, call, tool, false)
+	result := executor.executeCall(ctx, correlation, call, tool, false)
+	executor.recordReflectiveOutcome(correlation, call, tool, result)
+	return result
+}
+
+func (executor *ToolExecutor) recordReflectiveOutcome(correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, result inference.ToolResult) {
+	if executor == nil || executor.reflectionRecorder == nil || tool == nil {
+		return
+	}
+	if correlation.Purpose == inference.PurposeReflect {
+		return
+	}
+	if result.Status == inference.ToolResultSuccess && ((tool.CapabilityID == skillCapability && (tool.OperationID == skillOperationList || tool.OperationID == skillOperationRead || tool.OperationID == skillOperationRecordSelection)) || (tool.CapabilityID == memoryCapability && tool.OperationID == memoryOperationRecall) || tool.CapabilityID == cognitionCapability) {
+		return
+	}
+	identity := correlation.CognitiveRunID
+	if identity == "" {
+		identity = string(correlation.TurnID)
+	}
+	if identity == "" || call.ID == "" {
+		return
+	}
+	weight, kind := 0.08, "tool_success"
+	if result.Status == inference.ToolResultFailure {
+		weight, kind = 0.35, "tool_failure"
+	}
+	summary := fmt.Sprintf("%s %s", call.Name, result.Status)
+	if result.Error != nil {
+		summary += ": " + result.Error.Code + " — " + result.Error.Message
+	}
+	if len(summary) > pulse.MaxReflectiveEvidenceSummary {
+		summary = summary[:pulse.MaxReflectiveEvidenceSummary]
+	}
+	evidence := pulse.ReflectiveEvidence{ID: identity + ":" + call.ID, Kind: kind, Summary: summary, OccurredAt: correlation.OperationStartedAt, Weight: weight}
+	if evidence.OccurredAt.IsZero() {
+		evidence.OccurredAt = time.Now().UTC()
+	}
+	if err := executor.reflectionRecorder.RecordReflectiveEvidence(evidence); err != nil && executor.reflectionError != nil {
+		executor.reflectionError(err)
+	}
 }
 
 func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, approved bool) inference.ToolResult {
@@ -242,10 +317,15 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 			return executor.reviseSkill(ctx, call)
 		case skillOperationRetire:
 			return executor.retireSkill(ctx, call)
+		case skillOperationRecordSelection:
+			return executor.recordSkillSelection(correlation, call)
 		}
 	}
 	if tool.CapabilityID == packageSourceCapability {
 		return executor.executePackageSourceTool(ctx, correlation, call, tool.OperationID)
+	}
+	if tool.CapabilityID == cognitionCapability && tool.OperationID == cognitionOperationReflect {
+		return executor.requestReflection(ctx, correlation, call)
 	}
 	if executor.registry == nil || executor.coordinator == nil {
 		return failureResult(call.ID, "invalid_configuration", "Body execution boundaries are unavailable")

@@ -7,17 +7,27 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
 	"github.com/Neon-Dolls/neondoll/Core/Body"
+	"github.com/Neon-Dolls/neondoll/Core/CognitiveExecution"
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	contextbuilder "github.com/Neon-Dolls/neondoll/Core/ContextBuilder"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
+
+type capturedReflectionEvidence struct{ items []pulse.ReflectiveEvidence }
+
+func (capture *capturedReflectionEvidence) RecordReflectiveEvidence(item pulse.ReflectiveEvidence) error {
+	capture.items = append(capture.items, item)
+	return nil
+}
 
 func exampleSkillCatalog(t *testing.T) *skilllocal.Catalog {
 	t.Helper()
@@ -144,5 +154,44 @@ func TestNoInstalledSkillsLeavesCognitionUnchanged(t *testing.T) {
 		if tool.CapabilityID == skillCapability {
 			t.Fatalf("Skill tool exposed without configured catalog: %+v", tool)
 		}
+	}
+}
+
+func TestSkillSelectionAndObservableOutcomeAreBoundedReflectionEvidence(t *testing.T) {
+	executor := skillExecutor(t, actionpolicy.Default(), exampleSkillCatalog(t))
+	capture := &capturedReflectionEvidence{}
+	executor.SetReflectionRecorder(capture, nil)
+	tool := findTool(t, executor, "core.skills__record_selection")
+	correlation := cognitiveexecution.ToolCorrelation{CognitiveRunID: "run-selection", OperationStartedAt: time.Unix(100, 0).UTC()}
+	result := executor.ExecuteCorrelatedCall(context.Background(), correlation, inference.ToolCall{ID: "selection", Name: tool.Name, Arguments: map[string]any{
+		"task_reference": "task-runtime", "surface": "reflection", "selected_id": "runtime-inspection", "selected_revision": float64(1),
+		"alternatives": []any{map[string]any{"id": "other-skill", "revision": float64(2)}}, "summary": "Selected the Skill whose declared purpose matches runtime inspection.", "outcome": "runtime.info returned go_version",
+	}}, tool)
+	if result.Status != inference.ToolResultSuccess || len(capture.items) < 1 {
+		t.Fatalf("result=%+v evidence=%+v", result, capture.items)
+	}
+	if capture.items[0].Kind != "skill_selection" || !strings.Contains(capture.items[0].Summary, "other-skill") || !strings.Contains(capture.items[0].Summary, "go_version") || len(capture.items[0].Summary) > pulse.MaxReflectiveEvidenceSummary {
+		t.Fatalf("selection evidence=%+v", capture.items[0])
+	}
+}
+
+func TestCorrelatedSkillMutationProducesOperationalReflectiveEvidence(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configuration := skill.DefaultConfiguration()
+	configuration.Directory = "skills"
+	catalog, err := skilllocal.Open(configuration, skilllocal.Options{DataRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := skillExecutor(t, actionpolicy.Default(), catalog)
+	capture := &capturedReflectionEvidence{}
+	executor.SetReflectionRecorder(capture, nil)
+	tool := findTool(t, executor, "core.skills__author")
+	result := executor.ExecuteCorrelatedCall(context.Background(), cognitiveexecution.ToolCorrelation{CognitiveRunID: "run-learning", OperationStartedAt: time.Unix(100, 0).UTC(), Purpose: inference.PurposePlan}, inference.ToolCall{ID: "author", Name: tool.Name, Arguments: map[string]any{"id": "learned", "description": "Learned method.", "instructions": "Use this method."}}, tool)
+	if result.Status != inference.ToolResultSuccess || len(capture.items) != 1 || capture.items[0].Kind != "tool_success" || capture.items[0].ID != "run-learning:author" {
+		t.Fatalf("result=%+v evidence=%+v", result, capture.items)
 	}
 }

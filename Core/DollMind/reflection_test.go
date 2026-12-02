@@ -3,14 +3,18 @@ package dollmind
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	"github.com/Neon-Dolls/neondoll/Core/Pulse"
+	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
@@ -84,6 +88,68 @@ type blockingReflectionProvider struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
+}
+
+type zeroRNG struct{}
+
+func (zeroRNG) Float64() float64 { return 0 }
+
+func TestReflectivePressureAutonomouslyEntersL3ThroughPulseLifecycle(t *testing.T) {
+	now := time.Unix(500, 0).UTC()
+	orientProvider := &universalContextProvider{responses: []string{`{"summary":"experience warrants reconsideration","matters":true,"reason":"several outcomes remain unprocessed","next_cognition":"reflect"}`}}
+	reflectProvider := &universalContextProvider{responses: []string{"I reconsidered the accumulated outcomes."}}
+	model := testModelConfiguration("reflective-pulse", inference.DefaultModelContextBudget())
+	scheduler := New(reflectProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}},
+		WithTimeProvider(func() time.Time { return now }),
+		WithTaskModelConfiguration(config.InferenceTaskOrient, orientProvider, model),
+		WithTaskModelConfiguration(config.InferenceTaskReflection, reflectProvider, model))
+	lifecycle, err := NewLifecycle(scheduler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticks, acknowledgements := make(chan time.Time, 1), make(chan struct{}, 1)
+	runner := pulse.NewTestRunner(config.PulseConfig{Enabled: true, IdleHorizon: 3600}, pulse.NewFakeClock(now), zeroRNG{}, logger.New(logger.ErrorLevel, io.Discard), lifecycle, ticks, acknowledgements)
+	for index := 0; index < 3; index++ {
+		evidence := pulse.ReflectiveEvidence{ID: fmt.Sprintf("experience-%d", index), Kind: "tool_success", Summary: fmt.Sprintf("observable outcome %d", index), OccurredAt: now.Add(time.Duration(index) * time.Second), Weight: .2}
+		if err := runner.RecordReflectiveEvidence(evidence); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := runner.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Stop()
+	ticks <- now
+	select {
+	case <-acknowledgements:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pulse lifecycle timed out")
+	}
+	if len(orientProvider.capturedRequests()) != 1 || len(reflectProvider.capturedRequests()) != 1 {
+		t.Fatalf("orient=%d reflect=%d", len(orientProvider.capturedRequests()), len(reflectProvider.capturedRequests()))
+	}
+	if got := runner.Snapshot(); got.ReflectivePressure != 0 || len(got.ReflectiveEvidence) != 0 {
+		t.Fatalf("processed evidence was not settled: %+v", got)
+	}
+	context := joinedInferenceContent(reflectProvider.capturedRequests()[0].Messages)
+	if !strings.Contains(context, "observable outcome 0") || !strings.Contains(context, "REFLECTION") {
+		t.Fatalf("reflection context lacks bounded evidence: %s", context)
+	}
+}
+
+func TestReflectiveWakeMayDeclineL3AndPreservesEvidence(t *testing.T) {
+	now := time.Unix(600, 0).UTC()
+	orientProvider := &universalContextProvider{responses: []string{`{"summary":"nothing needs reflection","matters":false,"reason":"ordinary outcomes","next_cognition":"none"}`}}
+	reflectionProvider := &failingReflectionProvider{err: errors.New("must not run")}
+	model := testModelConfiguration("decline-reflection", inference.DefaultModelContextBudget())
+	scheduler := New(reflectionProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithTaskModelConfiguration(config.InferenceTaskOrient, orientProvider, model))
+	wake := pulse.PulseWake{ReflectivePressure: .4, ReflectiveEvidence: []pulse.ReflectiveEvidence{{ID: "keep", Kind: "outcome", Summary: "ordinary outcome", OccurredAt: now, Weight: .4}}}
+	outcome, err := scheduler.EnterPulseWakeWithOutcome(context.Background(), wake)
+	if err != nil || len(outcome.ReflectedEvidenceIDs) != 0 || reflectionProvider.callCount() != 0 {
+		t.Fatalf("outcome=%+v calls=%d err=%v", outcome, reflectionProvider.callCount(), err)
+	}
 }
 
 type lifecycleDispatcher struct {
@@ -303,5 +369,50 @@ func TestIndependentReflectionThroughLifecycle(t *testing.T) {
 	outcome, err := lifecycle.EnterReflection(context.Background(), reflectionSignal("independent"))
 	if err != nil || outcome.Signal.ID != "independent" {
 		t.Fatalf("outcome=%+v err=%v", outcome, err)
+	}
+}
+
+func TestReflectionCreatesOrdinaryFutureIntention(t *testing.T) {
+	now := time.Unix(700, 0).UTC()
+	state := &dollstate.DollState{}
+	provider := &universalContextProvider{responses: []string{`{"reflection":"I should test this revised expectation later.","request_future_cognition":true,"future_subject":"test expectation","future_reason":"observe whether it holds","future_wake_time":"1970-01-01T00:13:20Z"}`}}
+	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: state}, WithTimeProvider(func() time.Time { return now }))
+	outcome, err := scheduler.Reflect(context.Background(), reflectionSignal("future-reflection"))
+	if err != nil || outcome.IntentionID == "" || len(state.Intentions.Items) != 1 || state.Intentions.Items[0].State != dollstate.IntentionStatePending {
+		t.Fatalf("outcome=%+v intentions=%+v err=%v", outcome, state.Intentions.Items, err)
+	}
+
+	wakeProvider := &toolContextProvider{responses: []*inference.Response{{Content: `{"summary":"test now","matters":true,"reason":"due"}`}, {Content: makePlanJSON("ordinary planning completed")}}}
+	wakeScheduler := New(wakeProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: state}, WithTimeProvider(func() time.Time { return time.Unix(900, 0).UTC() }))
+	result, err := wakeScheduler.EnterWake(context.Background(), events.IntentionWakePayload{IntentionID: outcome.IntentionID, Subject: "test expectation", Description: "observe whether it holds"})
+	if err != nil || result.Level != LevelPlan || state.Intentions.Items[0].State != dollstate.IntentionStateCompleted {
+		t.Fatalf("result=%+v intention=%+v err=%v", result, state.Intentions.Items[0], err)
+	}
+}
+
+func TestReflectionCannotBypassExplicitSkillProhibition(t *testing.T) {
+	catalog, _, _ := emptyAuthoringCatalog(t)
+	if _, err := catalog.Author(context.Background(), skill.AuthorRequest{ID: "protected-skill", Description: "Protected.", Instructions: []byte("original")}); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := actionpolicy.New([]actionpolicy.Rule{{Capability: skillCapability, Operation: skillOperationRevise, Decision: actionpolicy.DecisionDeny, Message: "reflection may not revise this"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := skillExecutor(t, policy, catalog)
+	provider := &toolContextProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "denied", Name: "core.skills__revise", Arguments: map[string]any{"id": "protected-skill", "expected_revision": float64(1), "description": "Changed.", "instructions": "changed"}}}},
+		{Content: "The revision was prohibited, so I made no change."},
+	}}
+	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
+	if _, err := scheduler.Reflect(context.Background(), reflectionSignal("denied-reflection")); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(context.Background(), skill.LoadRequest{Reference: skill.Reference{ID: "protected-skill", Revision: 1}})
+	if err != nil || !strings.HasSuffix(string(loaded.Instructions), "\noriginal") {
+		t.Fatalf("prohibited revision changed Skill: %+v err=%v", loaded, err)
+	}
+	if result := provider.requests[1].Messages; !strings.Contains(joinedInferenceContent(result), "action_denied") {
+		t.Fatal("authorization denial was not returned to Reflection")
 	}
 }

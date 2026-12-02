@@ -221,7 +221,8 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 		return &Result{Level: LevelReflex}, nil
 	case PathOrient:
 		var err error
-		ctx, _, err = s.ensureCognitionRun(ctx, cognitionObjective(eventType), "")
+		var run *cognitionRunExecution
+		ctx, run, err = s.ensureCognitionRun(ctx, cognitionObjective(eventType), "")
 		if err != nil {
 			return nil, fmt.Errorf("enter cognition run: %w", err)
 		}
@@ -233,6 +234,20 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 		}
 		if !orient.Matters {
 			return &Result{Level: LevelOrient, Orientation: orient}, nil
+		}
+		if orient.NextCognition == "none" {
+			return &Result{Level: LevelOrient, Orientation: orient}, nil
+		}
+		if eventType == events.TypePulseSpontaneous && orient.NextCognition == "reflect" {
+			signal, signalErr := NewReflectionSignal(ReflectionSourcePulse, orient.Reason, input, s.timeProvider())
+			if signalErr != nil {
+				return nil, fmt.Errorf("enter pulse reflection signal: %w", signalErr)
+			}
+			outcome, reflectErr := s.Reflect(ctx, signal)
+			if reflectErr != nil {
+				return nil, fmt.Errorf("enter pulse reflection: %w", reflectErr)
+			}
+			return &Result{Level: LevelReflect, Orientation: orient, Reflection: outcome}, nil
 		}
 		// Event matters — proceed to L2 planning
 		s.log.Info("cognition plan — L2 planning requested",
@@ -273,6 +288,16 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 			}
 			result.Level = LevelReflect
 			result.Reflection = outcome
+			if s.toolExecutor != nil {
+				var ids []string
+				for _, exchange := range run.snapshotToolExchanges() {
+					ids = append(ids, run.id+":"+exchange.Call.ID)
+				}
+				if settleErr := s.toolExecutor.settleReflectiveEvidence(ids); settleErr != nil {
+					result.ReflectionError = fmt.Errorf("settle reflected action outcomes: %w", settleErr)
+					s.log.Warn("reflected action outcome settlement failed", map[string]any{"error": settleErr.Error()})
+				}
+			}
 		}
 
 		return result, nil
@@ -462,6 +487,11 @@ func (s *Scheduler) Run(ctx context.Context, level Level, input string) (*Result
 // Errors are surfaced directly; occupancy release is the caller's
 // responsibility.
 func (s *Scheduler) EnterPulseWake(ctx context.Context, wake pulse.PulseWake) error {
+	_, err := s.EnterPulseWakeWithOutcome(ctx, wake)
+	return err
+}
+
+func (s *Scheduler) EnterPulseWakeWithOutcome(ctx context.Context, wake pulse.PulseWake) (pulse.WakeOutcome, error) {
 	input := FormatWakeEvidence(wake)
 	ctx, run, err := s.ensureCognitionRun(
 		ctx,
@@ -469,16 +499,22 @@ func (s *Scheduler) EnterPulseWake(ctx context.Context, wake pulse.PulseWake) er
 		input,
 	)
 	if err != nil {
-		return fmt.Errorf("enter pulse wake: %w", err)
+		return pulse.WakeOutcome{}, fmt.Errorf("enter pulse wake: %w", err)
 	}
 	s.log.Info("pulse cognition run starting", map[string]any{"run_id": run.id})
-	_, err = s.Enter(ctx, events.TypePulseSpontaneous, input)
+	result, err := s.Enter(ctx, events.TypePulseSpontaneous, input)
 	if err != nil {
 		s.log.Warn("pulse wake cognition failed",
 			map[string]any{"error": err.Error(), "pressure": wake.Pressure})
-		return fmt.Errorf("enter pulse wake: %w", err)
+		return pulse.WakeOutcome{}, fmt.Errorf("enter pulse wake: %w", err)
 	}
-	return nil
+	outcome := pulse.WakeOutcome{}
+	if result != nil && result.Level == LevelReflect {
+		for _, evidence := range wake.ReflectiveEvidence {
+			outcome.ReflectedEvidenceIDs = append(outcome.ReflectedEvidenceIDs, evidence.ID)
+		}
+	}
+	return outcome, nil
 }
 
 func cognitionObjective(eventType events.Type) string {
@@ -512,6 +548,12 @@ func FormatWakeEvidence(wake pulse.PulseWake) string {
 	}
 	if wake.ReflectivePressure > 0 {
 		text += "  Reflective pressure:   " + fmt.Sprintf("%.4f", wake.ReflectivePressure) + "\n"
+	}
+	if len(wake.ReflectiveEvidence) > 0 {
+		text += "  Unprocessed reflective evidence:\n"
+		for _, evidence := range wake.ReflectiveEvidence {
+			text += "    - [" + evidence.Kind + "] " + evidence.Summary + " (" + evidence.ID + ")\n"
+		}
 	}
 	if wake.Inhibition.Cooldown > 0 || wake.Inhibition.Budget > 0 {
 		text += "  Inhibition (cooldown/budget): " +

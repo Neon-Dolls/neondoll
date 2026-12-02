@@ -51,6 +51,7 @@ type ToolCorrelation struct {
 	CognitiveRunID     string
 	IntentionID        string
 	OperationStartedAt time.Time
+	Purpose            inference.Purpose
 }
 
 // CorrelatedToolExecutor receives explicit Core lifecycle identities. The
@@ -172,6 +173,7 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 				result = correlated.ExecuteCorrelatedCall(ctx, ToolCorrelation{
 					SessionID: request.SessionID, TurnID: request.TurnID, CognitiveRunID: request.CognitiveRunID, IntentionID: request.IntentionID,
 					OperationStartedAt: operationStartedAt,
+					Purpose:            request.Purpose,
 				}, call, toolMap[call.Name])
 			} else {
 				result = request.ToolExecutor.ExecuteCall(ctx, call, toolMap[call.Name])

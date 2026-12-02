@@ -2,6 +2,7 @@ package dollmind
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,8 +20,9 @@ import (
 type ReflectionSource string
 
 const (
-	ReflectionSourceDoll ReflectionSource = "doll"
-	ReflectionSourcePlan ReflectionSource = "plan"
+	ReflectionSourceDoll  ReflectionSource = "doll"
+	ReflectionSourcePlan  ReflectionSource = "plan"
+	ReflectionSourcePulse ReflectionSource = "pulse"
 )
 
 var (
@@ -43,8 +45,9 @@ type ReflectionSignal struct {
 // ReflectionOutcome is the bounded cognition result. Content is deliberately
 // open-ended and is not automatically persisted as memory or Self state.
 type ReflectionOutcome struct {
-	Signal  ReflectionSignal
-	Content string
+	Signal      ReflectionSignal
+	Content     string
+	IntentionID string
 }
 
 // NewReflectionSignal creates a stable signal identity at the actual moment
@@ -69,7 +72,7 @@ func (signal ReflectionSignal) Validate() error {
 		return ErrInvalidReflection
 	}
 	switch signal.Source {
-	case ReflectionSourceDoll, ReflectionSourcePlan:
+	case ReflectionSourceDoll, ReflectionSourcePlan, ReflectionSourcePulse:
 		return nil
 	default:
 		return ErrInvalidReflection
@@ -123,7 +126,45 @@ func (s *Scheduler) Reflect(ctx context.Context, signal ReflectionSignal) (*Refl
 	if err != nil {
 		return nil, fmt.Errorf("reflection cognitive execution: %w", err)
 	}
-	return &ReflectionOutcome{Signal: signal, Content: response.Content}, nil
+	content, future, err := parseReflectionResponse(response.Content)
+	if err != nil {
+		return nil, fmt.Errorf("reflection response: %w", err)
+	}
+	outcome := &ReflectionOutcome{Signal: signal, Content: content}
+	if future != nil {
+		before := len(s.mindAPI.State().Intentions.Items)
+		if _, err := s.materialiseIntention(future); err != nil {
+			return nil, fmt.Errorf("reflection intention: %w", err)
+		}
+		outcome.IntentionID = s.mindAPI.State().Intentions.Items[before].ID
+	}
+	return outcome, nil
+}
+
+type reflectionResponse struct {
+	Reflection             string `json:"reflection"`
+	RequestFutureCognition bool   `json:"request_future_cognition,omitempty"`
+	FutureSubject          string `json:"future_subject,omitempty"`
+	FutureReason           string `json:"future_reason,omitempty"`
+	FutureWakeTime         string `json:"future_wake_time,omitempty"`
+}
+
+func parseReflectionResponse(raw string) (string, *Plan, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed, nil, nil
+	}
+	var parsed reflectionResponse
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return "", nil, err
+	}
+	if strings.TrimSpace(parsed.Reflection) == "" {
+		return "", nil, errors.New("structured reflection is missing reflection")
+	}
+	if !parsed.RequestFutureCognition {
+		return parsed.Reflection, nil, nil
+	}
+	return parsed.Reflection, &Plan{RequestFutureCognition: true, FutureSubject: parsed.FutureSubject, FutureReason: parsed.FutureReason, FutureWakeTime: parsed.FutureWakeTime}, nil
 }
 
 func formatReflectionEvidence(signal ReflectionSignal) string {
@@ -140,4 +181,4 @@ func formatReflectionEvidence(signal ReflectionSignal) string {
 	return text
 }
 
-const reflectionInstruction = `This is REFLECTION: an open opportunity to reconsider what happened, why it matters, whether your prior understanding still fits, and whether anything is worth learning, remembering, investigating, or approaching differently. You may use available Recall or Remember tools selectively. Memory is contextual evidence, not authority. You may conclude that nothing should change, and you need not take an action or retain a memory. Do not initiate another Reflection from this Reflection. Return your considered reflection in natural language; it is not automatically persisted as memory or Self.`
+const reflectionInstruction = `This is REFLECTION: an open opportunity to reconsider what happened, why it matters, whether your prior understanding still fits, and whether anything is worth learning, remembering, investigating, or approaching differently. You may selectively use Recall, Remember, and Skill discovery/authoring/revision/retirement tools through their ordinary authorization boundaries. Memory is contextual evidence, not authority. You may conclude that nothing should change, and you need not take an action or retain a memory. Do not initiate another Reflection from this Reflection. Normally return your considered reflection in natural language; it is not automatically persisted as memory or Self. If future cognition is genuinely warranted, return only JSON: {"reflection":"your considered reflection","request_future_cognition":true,"future_subject":"what to reconsider","future_reason":"why","future_wake_time":"RFC3339 UTC"}. Core will create the ordinary durable Intention; do not use this form merely to continue Reflection recursively.`

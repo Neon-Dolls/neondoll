@@ -33,6 +33,7 @@ type PulseCheckpoint struct {
 	LastCognitionAt       time.Time                `json:"last_cognition_at,omitempty"`
 	LastSpontaneousWakeAt time.Time                `json:"last_spontaneous_wake_at,omitempty"`
 	ReflectivePressure    float64                  `json:"reflective_pressure,omitempty"`
+	ReflectiveEvidence    []ReflectiveEvidence     `json:"reflective_evidence,omitempty"`
 	Subjects              []PulseSubjectCheckpoint `json:"subjects,omitempty"`
 }
 
@@ -43,11 +44,15 @@ type PulseCheckpoint struct {
 func (r *Runner) ToCheckpoint() PulseCheckpoint {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.toCheckpointLocked()
+}
 
+func (r *Runner) toCheckpointLocked() PulseCheckpoint {
 	cp := PulseCheckpoint{
 		LastCognitionAt:       r.lastCognitionAt,
 		LastSpontaneousWakeAt: r.lastSpontaneousWakeAt,
 		ReflectivePressure:    r.reflectivePressure,
+		ReflectiveEvidence:    append([]ReflectiveEvidence(nil), r.reflectiveEvidence...),
 	}
 
 	subjs := make([]PulseSubjectCheckpoint, len(r.subjects))
@@ -81,6 +86,7 @@ func (r *Runner) RestoreFromCheckpoint(cp PulseCheckpoint) {
 	r.lastCognitionAt = cp.LastCognitionAt
 	r.lastSpontaneousWakeAt = cp.LastSpontaneousWakeAt
 	r.reflectivePressure = clampSignal(cp.ReflectivePressure)
+	r.reflectiveEvidence = validReflectiveEvidence(cp.ReflectiveEvidence)
 
 	// Build a lookup from checkpoint subjects.
 	restored := make(map[string]PulseSubjectCheckpoint, len(cp.Subjects))

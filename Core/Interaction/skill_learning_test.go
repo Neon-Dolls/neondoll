@@ -15,6 +15,7 @@ import (
 	inference "github.com/Neon-Dolls/neondoll/Core/Inference"
 	skill "github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
+	dollstate "github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
 
@@ -60,3 +61,42 @@ func TestOrdinaryInteractionCanAuthorAndLoadSkill(t *testing.T) {
 		t.Fatalf("authored Skill was not immediately discoverable and loadable: count=%d context=%s", catalog.Count(), final)
 	}
 }
+
+func TestOrdinaryInteractionMayDirectlyInitiateReflection(t *testing.T) {
+	store := openStore(t)
+	seedDoll(t, store, "reflecting-doll", "ReflectingDoll")
+	sessions, _ := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "body-one")
+	reflectionProvider := &interactionToolProvider{responses: []*inference.Response{{Content: "The correction changes what I expect next time."}}}
+	mind := &interactionMindAPI{state: &dollstate.DollState{Identity: dollstate.Identity{DollID: "reflecting-doll"}}, provider: reflectionProvider}
+	scheduler := dollmind.New(reflectionProvider, logger.New(logger.ErrorLevel, io.Discard), mind)
+	lifecycle, err := dollmind.NewLifecycle(scheduler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := body.NewRegistry()
+	executor := dollmind.NewToolExecutor(registry, body.NewGuard(registry, body.NewRuleEvaluator()), actionpolicy.Default(), "reflecting-doll")
+	executor.SetReflectionRequester(lifecycle)
+	provider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "reflect", Name: "core.cognition__reflect", Arguments: map[string]any{"reason": "a meaningful correction changed my expectation", "context": "the observed result contradicted the old approach"}}}},
+		{Content: "I reconsidered the correction without starting Planning."},
+	}}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(executor))
+	event := newResponse("reflecting-doll", "That outcome corrects what we assumed earlier.")
+	response, err := service.HandleInteraction(context.Background(), created, &event)
+	if err != nil || response == nil || len(provider.requests) != 2 || len(reflectionProvider.requests) != 1 {
+		t.Fatalf("response=%+v interaction=%d reflection=%d err=%v", response, len(provider.requests), len(reflectionProvider.requests), err)
+	}
+	if reflectionProvider.requests[0].Purpose != inference.PurposeReflect || !strings.Contains(strings.Join(messageContents(reflectionProvider.requests[0].Messages), "\n"), "meaningful correction") {
+		t.Fatalf("reflection request=%+v", reflectionProvider.requests[0])
+	}
+}
+
+type interactionMindAPI struct {
+	state    *dollstate.DollState
+	provider inference.Provider
+}
+
+func (mind *interactionMindAPI) Inference() inference.Provider { return mind.provider }
+func (mind *interactionMindAPI) State() *dollstate.DollState   { return mind.state }
+func (mind *interactionMindAPI) Save() error                   { return nil }

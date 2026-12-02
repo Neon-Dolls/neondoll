@@ -87,7 +87,7 @@ func TestExecuteRebuildsContextAndPinsModelAcrossToolIterations(t *testing.T) {
 	if tools.calls[0].ID != "call-one" || tools.calls[1].ID != "call-two" {
 		t.Fatalf("tool correlation = %+v", tools.calls)
 	}
-	wantCorrelation := cognitiveexecution.ToolCorrelation{SessionID: session.ID("session-1"), TurnID: session.TurnID("turn-1"), CognitiveRunID: "run-1", OperationStartedAt: operationStartedAt}
+	wantCorrelation := cognitiveexecution.ToolCorrelation{SessionID: session.ID("session-1"), TurnID: session.TurnID("turn-1"), CognitiveRunID: "run-1", OperationStartedAt: operationStartedAt, Purpose: inference.PurposePlan}
 	if len(tools.correlations) != 2 || tools.correlations[0] != wantCorrelation || tools.correlations[1] != wantCorrelation {
 		t.Fatalf("execution correlations=%+v", tools.correlations)
 	}
