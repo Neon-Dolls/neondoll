@@ -129,9 +129,20 @@ func (executor *ToolExecutor) SetReflectionRequester(requester interface {
 	executor.reflectionRequester = requester
 }
 
-func (executor *ToolExecutor) settleReflectiveEvidence(ids []string) error {
-	if recorder, ok := executor.reflectionRecorder.(interface{ SettleReflectiveEvidence([]string) error }); ok {
-		return recorder.SettleReflectiveEvidence(ids)
+func (executor *ToolExecutor) settleReflectiveEvidence(settlements []pulse.EvidenceSettlement) error {
+	if recorder, ok := executor.reflectionRecorder.(interface {
+		SettleReflectiveEvidence([]pulse.EvidenceSettlement) error
+	}); ok {
+		return recorder.SettleReflectiveEvidence(settlements)
+	}
+	return nil
+}
+
+func (executor *ToolExecutor) reflectiveEvidence() []pulse.ReflectiveEvidence {
+	if recorder, ok := executor.reflectionRecorder.(interface {
+		ReflectiveEvidence() []pulse.ReflectiveEvidence
+	}); ok {
+		return recorder.ReflectiveEvidence()
 	}
 	return nil
 }

@@ -10,10 +10,14 @@ not a daemon, transcript summarizer, maintenance job, or second agent loop.
 
 Core records bounded operational facts from correlated tool outcomes and
 explicit Skill selection/outcome records. Each fact has a stable ID, kind,
-short summary, timestamp, and deterministic pressure weight. Pulse retains at
-most 32 unprocessed facts, limits each summary to 512 bytes, combines their
-weights using its existing saturating pressure calculation, and persists the
-facts in the existing per-Doll Pulse checkpoint.
+short summary, timestamp, revision, bounded occurrence count, and deterministic
+pressure weight. Pulse retains at most 32 unprocessed entries and limits each
+summary to 512 bytes. Exact repetitive tool outcomes are coalesced. At
+capacity, a deterministic significance/recency rule admits stronger new
+evidence and retains displaced or lower-significance contributions in one
+bounded overflow entry. Counts saturate rather than grow without limit. All
+entries and their combined pressure are persisted in the existing per-Doll
+Pulse checkpoint.
 
 Several low-grade outcomes can therefore contribute to an autonomous wake.
 The normal cooldown, occupancy guard, stochastic admission, and Cognitive
@@ -21,11 +25,16 @@ Budget inhibition remain authoritative. The wake presents facts—not an
 interpretation—to L1 Orient. Orient chooses `reflect`, `plan`, or `none`; a
 nonzero reflective pressure never forces L3.
 
-Evidence is removed only after successful L3 processing. Declined, failed, or
-cancelled cognition leaves it durable. Recording and settlement update the
-checkpoint transactionally; failed persistence restores the prior in-memory
-snapshot. Stable IDs make repeated recording idempotent. Capacity exhaustion
-is explicit rather than silently dropping an experience.
+Inference completion does not settle evidence. A structured Reflection result
+must explicitly name the exact presented ID and revision and mark it
+`processed` or deliberately `dismissed`. Natural-language results and omitted
+entries settle nothing. Unknown, duplicate, stale-in-the-response, or
+unpresented references are rejected. Declined, failed, cancelled, and
+incomplete cognition leaves evidence durable. Recording, correlated updates,
+and settlement update the checkpoint transactionally; failed persistence
+restores the prior in-memory snapshot. If evidence is coalesced or updated
+while Reflection is running, settlement of the older presented revision does
+not remove the newer contribution.
 
 ```text
 observable outcomes / explicit Skill selection records
@@ -43,7 +52,7 @@ observable outcomes / explicit Skill selection records
               L1 chooses none/plan/L3
                          |
                          v
-       successful L3 settles presented evidence
+       L3 explicitly settles selected ID/revisions
 ```
 
 ## Reflection behavior
@@ -59,6 +68,10 @@ Ordinary Interaction may explicitly invoke `core.cognition__reflect` through
 the same ToolExecutor. The operation is available only at the Interaction
 response boundary; Orient and Plan use their existing structured cognition
 selection, preventing recursive L3 calls or a second execution pipeline.
+Orient may choose Reflection for internal or external events; event origin does
+not require an unnecessary L2 Planning step. An unresolved Intention that asks
+for future cognition during Reflection is rescheduled through its existing
+identity rather than being completed or duplicated.
 
 Natural-language reflection is not automatically stored. Reflection may
 explicitly return the documented structured future-cognition envelope; Core
@@ -70,9 +83,13 @@ persistence, wake, and Planning lifecycle. This is not a Reflection queue.
 When multiple Skills are viable, `core.skills__record_selection` can retain a
 validated `Skill.SelectionRecord` containing the task reference, cognitive
 surface, selected identity/revision, considered alternatives, a short explicit
-summary, and an observable outcome. The record is bounded reflective evidence,
-never hidden reasoning or execution authority. It is discarded when processed
-by successful Reflection and cannot grow into an unlimited journal.
+summary, and an observable outcome. Creation returns a stable selection
+reference. A later cognitive run can attach an observable outcome to that exact
+reference without replacing the selected Skill, alternatives, or decision
+summary. The revision-checked update survives restart; unknown, displaced, or
+already-settled references fail explicitly. The record remains bounded
+reflective evidence, never hidden reasoning or execution authority, and is
+removed only by explicit Reflection settlement.
 
 ## Boundaries and remaining limitations
 

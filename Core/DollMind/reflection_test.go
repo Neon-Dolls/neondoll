@@ -97,7 +97,7 @@ func (zeroRNG) Float64() float64 { return 0 }
 func TestReflectivePressureAutonomouslyEntersL3ThroughPulseLifecycle(t *testing.T) {
 	now := time.Unix(500, 0).UTC()
 	orientProvider := &universalContextProvider{responses: []string{`{"summary":"experience warrants reconsideration","matters":true,"reason":"several outcomes remain unprocessed","next_cognition":"reflect"}`}}
-	reflectProvider := &universalContextProvider{responses: []string{"I reconsidered the accumulated outcomes."}}
+	reflectProvider := &universalContextProvider{responses: []string{`{"reflection":"I reconsidered the accumulated outcomes.","evidence_settlements":[{"id":"experience-0","revision":1,"disposition":"processed"},{"id":"experience-1","revision":1,"disposition":"processed"},{"id":"experience-2","revision":1,"disposition":"processed"}]}`}}
 	model := testModelConfiguration("reflective-pulse", inference.DefaultModelContextBudget())
 	scheduler := New(reflectProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}},
 		WithTimeProvider(func() time.Time { return now }),
@@ -147,8 +147,70 @@ func TestReflectiveWakeMayDeclineL3AndPreservesEvidence(t *testing.T) {
 	scheduler := New(reflectionProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithTaskModelConfiguration(config.InferenceTaskOrient, orientProvider, model))
 	wake := pulse.PulseWake{ReflectivePressure: .4, ReflectiveEvidence: []pulse.ReflectiveEvidence{{ID: "keep", Kind: "outcome", Summary: "ordinary outcome", OccurredAt: now, Weight: .4}}}
 	outcome, err := scheduler.EnterPulseWakeWithOutcome(context.Background(), wake)
-	if err != nil || len(outcome.ReflectedEvidenceIDs) != 0 || reflectionProvider.callCount() != 0 {
+	if err != nil || len(outcome.EvidenceSettlements) != 0 || reflectionProvider.callCount() != 0 {
 		t.Fatalf("outcome=%+v calls=%d err=%v", outcome, reflectionProvider.callCount(), err)
+	}
+}
+
+func TestReflectionExplicitlySettlesOnlyPresentedSubset(t *testing.T) {
+	now := time.Unix(650, 0).UTC()
+	runner := pulse.NewRunner(config.PulseConfig{Enabled: true}, pulse.NewFakeClock(now), nil, logger.New(logger.ErrorLevel, io.Discard), nil)
+	for _, id := range []string{"processed", "dismissed", "pending"} {
+		if err := runner.RecordReflectiveEvidence(pulse.ReflectiveEvidence{ID: id, Kind: "outcome", Summary: id + " experience", OccurredAt: now, Weight: .2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executor := NewToolExecutor(nil, nil, actionpolicy.Default(), "doll")
+	executor.SetReflectionRecorder(runner, nil)
+	provider := &universalContextProvider{responses: []string{`{"reflection":"Two experiences are resolved; one needs more work.","evidence_settlements":[{"id":"processed","revision":1,"disposition":"processed"},{"id":"dismissed","revision":1,"disposition":"dismissed"}]}`}}
+	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
+	signal := reflectionSignal("partial-settlement")
+	signal.Evidence = runner.ReflectiveEvidence()
+	outcome, err := scheduler.Reflect(context.Background(), signal)
+	if err != nil || len(outcome.Settlements) != 2 {
+		t.Fatalf("outcome=%+v err=%v", outcome, err)
+	}
+	remaining := runner.Snapshot().ReflectiveEvidence
+	if len(remaining) != 1 || remaining[0].ID != "pending" {
+		t.Fatalf("remaining=%+v", remaining)
+	}
+}
+
+func TestReflectionWithoutSettlementRetainsEvidenceAndRejectsUnknownReference(t *testing.T) {
+	now := time.Unix(660, 0).UTC()
+	runner := pulse.NewRunner(config.PulseConfig{Enabled: true}, pulse.NewFakeClock(now), nil, logger.New(logger.ErrorLevel, io.Discard), nil)
+	if err := runner.RecordReflectiveEvidence(pulse.ReflectiveEvidence{ID: "known", Kind: "outcome", Summary: "needs thought", OccurredAt: now, Weight: .2}); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(nil, nil, actionpolicy.Default(), "doll")
+	executor.SetReflectionRecorder(runner, nil)
+	plain := &universalContextProvider{responses: []string{"I considered it but did not resolve it."}}
+	scheduler := New(plain, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
+	signal := reflectionSignal("no-settlement")
+	signal.Evidence = runner.ReflectiveEvidence()
+	if _, err := scheduler.Reflect(context.Background(), signal); err != nil || len(runner.Snapshot().ReflectiveEvidence) != 1 {
+		t.Fatalf("err=%v evidence=%+v", err, runner.Snapshot().ReflectiveEvidence)
+	}
+
+	invalid := &universalContextProvider{responses: []string{`{"reflection":"done","evidence_settlements":[{"id":"unknown","revision":1,"disposition":"processed"}]}`}}
+	scheduler = New(invalid, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
+	if _, err := scheduler.Reflect(context.Background(), signal); err == nil || len(runner.Snapshot().ReflectiveEvidence) != 1 {
+		t.Fatalf("unknown settlement err=%v evidence=%+v", err, runner.Snapshot().ReflectiveEvidence)
+	}
+}
+
+func TestExternalOrientCanEnterReflectionWithoutPlanning(t *testing.T) {
+	orientProvider := &universalContextProvider{responses: []string{`{"summary":"correction changes my understanding","matters":true,"reason":"reconsider the corrected expectation","next_cognition":"reflect"}`}}
+	reflectProvider := &universalContextProvider{responses: []string{"I reconsidered the correction."}}
+	planProvider := &failingReflectionProvider{err: errors.New("planning must not run")}
+	model := testModelConfiguration("external-reflection", inference.DefaultModelContextBudget())
+	scheduler := New(reflectProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}},
+		WithTaskModelConfiguration(config.InferenceTaskOrient, orientProvider, model),
+		WithTaskModelConfiguration(config.InferenceTaskPlan, planProvider, model),
+		WithTaskModelConfiguration(config.InferenceTaskReflection, reflectProvider, model))
+	result, err := scheduler.Enter(context.Background(), events.TypeMessage, "That expectation was incorrect.")
+	if err != nil || result.Level != LevelReflect || result.Reflection == nil || planProvider.callCount() != 0 {
+		t.Fatalf("result=%+v plan_calls=%d err=%v", result, planProvider.callCount(), err)
 	}
 }
 
@@ -387,6 +449,20 @@ func TestReflectionCreatesOrdinaryFutureIntention(t *testing.T) {
 	result, err := wakeScheduler.EnterWake(context.Background(), events.IntentionWakePayload{IntentionID: outcome.IntentionID, Subject: "test expectation", Description: "observe whether it holds"})
 	if err != nil || result.Level != LevelPlan || state.Intentions.Items[0].State != dollstate.IntentionStateCompleted {
 		t.Fatalf("result=%+v intention=%+v err=%v", result, state.Intentions.Items[0], err)
+	}
+}
+
+func TestIntentionOrientingToReflectionReschedulesOriginalWhenStillUnresolved(t *testing.T) {
+	now := time.Unix(700, 0).UTC()
+	state := &dollstate.DollState{Intentions: dollstate.Intentions{Items: []dollstate.IntentionItem{{ID: "original", Subject: "reconsider", Description: "unfinished", WakeTime: now.Format(time.RFC3339), State: dollstate.IntentionStatePending}}}}
+	orientProvider := &universalContextProvider{responses: []string{`{"summary":"reflection is appropriate","matters":true,"reason":"understanding must change","next_cognition":"reflect"}`}}
+	reflectProvider := &universalContextProvider{responses: []string{`{"reflection":"This remains unfinished.","request_future_cognition":true,"future_subject":"reconsider again","future_reason":"observe more evidence","future_wake_time":"1970-01-01T00:13:20Z"}`}}
+	model := testModelConfiguration("intention-reflection", inference.DefaultModelContextBudget())
+	scheduler := New(reflectProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: state}, WithTimeProvider(func() time.Time { return now }),
+		WithTaskModelConfiguration(config.InferenceTaskOrient, orientProvider, model), WithTaskModelConfiguration(config.InferenceTaskReflection, reflectProvider, model))
+	result, err := scheduler.EnterWake(context.Background(), events.IntentionWakePayload{IntentionID: "original", Subject: "reconsider", Description: "unfinished"})
+	if err != nil || result.Level != LevelReflect || len(state.Intentions.Items) != 1 || state.Intentions.Items[0].ID != "original" || state.Intentions.Items[0].State != dollstate.IntentionStatePending || state.Intentions.Items[0].Subject != "reconsider again" {
+		t.Fatalf("result=%+v intentions=%+v err=%v", result, state.Intentions.Items, err)
 	}
 }
 

@@ -201,6 +201,6 @@ func orientInstruction(eventType events.Type, input string) string {
 	} else if eventType != events.TypePulseSpontaneous {
 		parts = append(parts, "Event type: "+string(eventType)+"\nEvent: "+input)
 	}
-	parts = append(parts, `Your task is ORIENTATION: interpret what is happening and explain why. For a spontaneous internal wake, choose whether the appropriate next cognition is "reflect", "plan", or "none"; reflective pressure is an opportunity, never a command. For other events use "plan" or "none". Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"...","next_cognition":"plan"}`)
+	parts = append(parts, `Your task is ORIENTATION: interpret what is happening and explain why. Choose whether the appropriate next cognition is "reflect", "plan", or "none", regardless of whether the event is internal or external. Reflection is optional and never a mandatory escalation. Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"...","next_cognition":"plan"}`)
 	return strings.Join(parts, "\n\n")
 }

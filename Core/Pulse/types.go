@@ -13,17 +13,36 @@ const (
 
 var (
 	ErrInvalidReflectiveEvidence = errors.New("pulse: invalid reflective evidence")
-	ErrReflectiveEvidenceFull    = errors.New("pulse: reflective evidence capacity reached")
+	ErrReflectiveEvidenceMissing = errors.New("pulse: reflective evidence not found")
+	ErrReflectiveEvidenceStale   = errors.New("pulse: reflective evidence revision is stale")
 )
 
 // ReflectiveEvidence is bounded operational evidence, not a memory or an
-// interpretation. Pulse retains it until DollMind actually completes L3.
+// interpretation. Pulse retains an exact revision until Reflection explicitly
+// processes or dismisses it.
 type ReflectiveEvidence struct {
 	ID         string    `json:"id"`
 	Kind       string    `json:"kind"`
 	Summary    string    `json:"summary"`
 	OccurredAt time.Time `json:"occurred_at"`
 	Weight     float64   `json:"weight"`
+	Revision   uint64    `json:"revision"`
+	Count      uint64    `json:"count"`
+}
+
+type EvidenceDisposition string
+
+const (
+	EvidenceProcessed EvidenceDisposition = "processed"
+	EvidenceDismissed EvidenceDisposition = "dismissed"
+)
+
+// EvidenceSettlement identifies the exact presented evidence revision that
+// Reflection explicitly processed or deliberately dismissed.
+type EvidenceSettlement struct {
+	ID          string              `json:"id"`
+	Revision    uint64              `json:"revision"`
+	Disposition EvidenceDisposition `json:"disposition"`
 }
 
 // LifecycleStateUnresolved is the explicit lifecycle state value that causes
@@ -198,11 +217,10 @@ type PulseWake struct {
 	RandomSample       float64              `json:"random_sample"`
 }
 
-// WakeOutcome lets DollMind report whether the presented reflective material
-// was actually processed. A successful Orient/Plan that declines L3 does not
-// settle reflective pressure.
+// WakeOutcome reports only explicit decisions about the exact evidence
+// presented at wake admission. Cognitive completion alone settles nothing.
 type WakeOutcome struct {
-	ReflectedEvidenceIDs []string
+	EvidenceSettlements []EvidenceSettlement
 }
 
 // OutcomeMindEntrance is an optional extension of MindEntrance. Existing

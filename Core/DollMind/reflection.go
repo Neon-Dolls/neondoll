@@ -13,6 +13,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	contextbuilder "github.com/Neon-Dolls/neondoll/Core/ContextBuilder"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 )
 
 // ReflectionSource identifies the cognitive boundary that deliberately
@@ -40,6 +41,18 @@ type ReflectionSignal struct {
 	Context     string
 	InitiatedAt time.Time
 	IntentionID string
+	Evidence    []pulse.ReflectiveEvidence
+}
+
+type reflectionEvidenceContextKey struct{}
+
+func withReflectionEvidence(ctx context.Context, evidence []pulse.ReflectiveEvidence) context.Context {
+	return context.WithValue(ctx, reflectionEvidenceContextKey{}, append([]pulse.ReflectiveEvidence(nil), evidence...))
+}
+
+func reflectionEvidenceFromContext(ctx context.Context) []pulse.ReflectiveEvidence {
+	evidence, _ := ctx.Value(reflectionEvidenceContextKey{}).([]pulse.ReflectiveEvidence)
+	return append([]pulse.ReflectiveEvidence(nil), evidence...)
 }
 
 // ReflectionOutcome is the bounded cognition result. Content is deliberately
@@ -48,6 +61,8 @@ type ReflectionOutcome struct {
 	Signal      ReflectionSignal
 	Content     string
 	IntentionID string
+	Settlements []pulse.EvidenceSettlement
+	FuturePlan  *Plan
 }
 
 // NewReflectionSignal creates a stable signal identity at the actual moment
@@ -126,45 +141,56 @@ func (s *Scheduler) Reflect(ctx context.Context, signal ReflectionSignal) (*Refl
 	if err != nil {
 		return nil, fmt.Errorf("reflection cognitive execution: %w", err)
 	}
-	content, future, err := parseReflectionResponse(response.Content)
+	content, future, settlements, err := parseReflectionResponse(response.Content, signal.Evidence)
 	if err != nil {
 		return nil, fmt.Errorf("reflection response: %w", err)
 	}
-	outcome := &ReflectionOutcome{Signal: signal, Content: content}
+	outcome := &ReflectionOutcome{Signal: signal, Content: content, Settlements: settlements, FuturePlan: future}
 	if future != nil {
-		before := len(s.mindAPI.State().Intentions.Items)
-		if _, err := s.materialiseIntention(future); err != nil {
-			return nil, fmt.Errorf("reflection intention: %w", err)
+		if signal.IntentionID == "" {
+			before := len(s.mindAPI.State().Intentions.Items)
+			if _, err := s.materialiseIntention(future); err != nil {
+				return nil, fmt.Errorf("reflection intention: %w", err)
+			}
+			outcome.IntentionID = s.mindAPI.State().Intentions.Items[before].ID
 		}
-		outcome.IntentionID = s.mindAPI.State().Intentions.Items[before].ID
+	}
+	if s.toolExecutor != nil {
+		if err := s.toolExecutor.settleReflectiveEvidence(settlements); err != nil {
+			return nil, fmt.Errorf("reflection evidence settlement: %w", err)
+		}
 	}
 	return outcome, nil
 }
 
 type reflectionResponse struct {
-	Reflection             string `json:"reflection"`
-	RequestFutureCognition bool   `json:"request_future_cognition,omitempty"`
-	FutureSubject          string `json:"future_subject,omitempty"`
-	FutureReason           string `json:"future_reason,omitempty"`
-	FutureWakeTime         string `json:"future_wake_time,omitempty"`
+	Reflection             string                     `json:"reflection"`
+	RequestFutureCognition bool                       `json:"request_future_cognition,omitempty"`
+	FutureSubject          string                     `json:"future_subject,omitempty"`
+	FutureReason           string                     `json:"future_reason,omitempty"`
+	FutureWakeTime         string                     `json:"future_wake_time,omitempty"`
+	EvidenceSettlements    []pulse.EvidenceSettlement `json:"evidence_settlements,omitempty"`
 }
 
-func parseReflectionResponse(raw string) (string, *Plan, error) {
+func parseReflectionResponse(raw string, presented []pulse.ReflectiveEvidence) (string, *Plan, []pulse.EvidenceSettlement, error) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "{") {
-		return trimmed, nil, nil
+		return trimmed, nil, nil, nil
 	}
 	var parsed reflectionResponse
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if strings.TrimSpace(parsed.Reflection) == "" {
-		return "", nil, errors.New("structured reflection is missing reflection")
+		return "", nil, nil, errors.New("structured reflection is missing reflection")
+	}
+	if err := pulse.ValidateEvidenceSettlements(presented, parsed.EvidenceSettlements); err != nil {
+		return "", nil, nil, fmt.Errorf("structured reflection evidence settlement: %w", err)
 	}
 	if !parsed.RequestFutureCognition {
-		return parsed.Reflection, nil, nil
+		return parsed.Reflection, nil, parsed.EvidenceSettlements, nil
 	}
-	return parsed.Reflection, &Plan{RequestFutureCognition: true, FutureSubject: parsed.FutureSubject, FutureReason: parsed.FutureReason, FutureWakeTime: parsed.FutureWakeTime}, nil
+	return parsed.Reflection, &Plan{RequestFutureCognition: true, FutureSubject: parsed.FutureSubject, FutureReason: parsed.FutureReason, FutureWakeTime: parsed.FutureWakeTime}, parsed.EvidenceSettlements, nil
 }
 
 func formatReflectionEvidence(signal ReflectionSignal) string {
@@ -178,7 +204,13 @@ func formatReflectionEvidence(signal ReflectionSignal) string {
 	if signal.IntentionID != "" {
 		text += "\nOriginating intention: " + signal.IntentionID
 	}
+	if len(signal.Evidence) > 0 {
+		text += "\nPresented evidence (settle only exact IDs and revisions you actually processed or deliberately dismissed):"
+		for _, evidence := range signal.Evidence {
+			text += fmt.Sprintf("\n- %s revision %d [%s]: %s", evidence.ID, evidence.Revision, evidence.Kind, evidence.Summary)
+		}
+	}
 	return text
 }
 
-const reflectionInstruction = `This is REFLECTION: an open opportunity to reconsider what happened, why it matters, whether your prior understanding still fits, and whether anything is worth learning, remembering, investigating, or approaching differently. You may selectively use Recall, Remember, and Skill discovery/authoring/revision/retirement tools through their ordinary authorization boundaries. Memory is contextual evidence, not authority. You may conclude that nothing should change, and you need not take an action or retain a memory. Do not initiate another Reflection from this Reflection. Normally return your considered reflection in natural language; it is not automatically persisted as memory or Self. If future cognition is genuinely warranted, return only JSON: {"reflection":"your considered reflection","request_future_cognition":true,"future_subject":"what to reconsider","future_reason":"why","future_wake_time":"RFC3339 UTC"}. Core will create the ordinary durable Intention; do not use this form merely to continue Reflection recursively.`
+const reflectionInstruction = `This is REFLECTION: an open opportunity to reconsider what happened, why it matters, whether your prior understanding still fits, and whether anything is worth learning, remembering, investigating, or approaching differently. You may selectively use Recall, Remember, and Skill discovery/authoring/revision/retirement tools through their ordinary authorization boundaries. Tool results are observable outcomes: never report a failed mutation as successful learning. Memory is contextual evidence, not authority. You may conclude that nothing should change, and you need not take an action or retain a memory. Do not initiate another Reflection from this Reflection. Your reflection is not automatically persisted as Memory or Self. Natural language settles no evidence. To explicitly process or dismiss presented evidence, return only JSON: {"reflection":"your considered reflection","evidence_settlements":[{"id":"presented stable ID","revision":1,"disposition":"processed or dismissed"}],"request_future_cognition":false}. Include only evidence you actually resolved; failed or incomplete work may remain pending. If future cognition is genuinely warranted, also provide future_subject, future_reason, and future_wake_time. Core will use the ordinary durable Intention lifecycle; do not use this merely to continue Reflection recursively.`

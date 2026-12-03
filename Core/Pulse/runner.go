@@ -547,6 +547,9 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 	// On error/cancellation: presentation from admission remains, but
 	// last_settled_at and last_cognition_at are NOT updated.
 	if err == nil {
+		if validationErr := ValidateEvidenceSettlements(wake.ReflectiveEvidence, outcome.EvidenceSettlements); validationErr != nil {
+			return fmt.Errorf("pulse: invalid reflective evidence settlement: %w", validationErr)
+		}
 		completionTime := r.clock.Now()
 		r.mu.Lock()
 		for _, sa := range wake.Subjects {
@@ -561,7 +564,7 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 			r.lastCognitionAt = completionTime
 		}
 		r.mu.Unlock()
-		if settleErr := r.SettleReflectiveEvidence(outcome.ReflectedEvidenceIDs); settleErr != nil {
+		if settleErr := r.SettleReflectiveEvidence(outcome.EvidenceSettlements); settleErr != nil {
 			return fmt.Errorf("pulse: settle reflective evidence: %w", settleErr)
 		}
 

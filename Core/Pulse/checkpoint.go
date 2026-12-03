@@ -85,8 +85,11 @@ func (r *Runner) RestoreFromCheckpoint(cp PulseCheckpoint) {
 
 	r.lastCognitionAt = cp.LastCognitionAt
 	r.lastSpontaneousWakeAt = cp.LastSpontaneousWakeAt
-	r.reflectivePressure = clampSignal(cp.ReflectivePressure)
 	r.reflectiveEvidence = validReflectiveEvidence(cp.ReflectiveEvidence)
+	r.reflectivePressure = pressureForEvidence(r.reflectiveEvidence)
+	if legacy := clampSignal(cp.ReflectivePressure); legacy > r.reflectivePressure {
+		r.reflectivePressure = legacy
+	}
 
 	// Build a lookup from checkpoint subjects.
 	restored := make(map[string]PulseSubjectCheckpoint, len(cp.Subjects))

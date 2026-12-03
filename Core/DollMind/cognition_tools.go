@@ -35,6 +35,7 @@ func (executor *ToolExecutor) requestReflection(ctx context.Context, correlation
 		return failureResult(call.ID, "invalid_reflection", err.Error())
 	}
 	signal.IntentionID = correlation.IntentionID
+	signal.Evidence = executor.reflectiveEvidence()
 	outcome, err := executor.reflectionRequester.EnterReflection(ctx, signal)
 	if err != nil {
 		return failureResult(call.ID, "reflection_failed", err.Error())

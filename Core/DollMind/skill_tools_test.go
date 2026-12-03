@@ -175,6 +175,70 @@ func TestSkillSelectionAndObservableOutcomeAreBoundedReflectionEvidence(t *testi
 	}
 }
 
+func TestSkillSelectionOutcomeCorrelationSurvivesRestart(t *testing.T) {
+	now := time.Unix(200, 0).UTC()
+	runner := pulse.NewRunner(config.PulseConfig{Enabled: true}, pulse.NewFakeClock(now), nil, logger.New(logger.ErrorLevel, io.Discard), nil)
+	executor := skillExecutor(t, actionpolicy.Default(), exampleSkillCatalog(t))
+	executor.SetReflectionRecorder(runner, nil)
+	tool := findTool(t, executor, "core.skills__record_selection")
+	selected := executor.ExecuteCorrelatedCall(context.Background(), cognitiveexecution.ToolCorrelation{CognitiveRunID: "selection-run", OperationStartedAt: now}, inference.ToolCall{ID: "choose", Name: tool.Name, Arguments: map[string]any{
+		"task_reference": "task-runtime", "surface": "interaction", "selected_id": "runtime-inspection", "selected_revision": float64(1), "alternatives": []any{map[string]any{"id": "other-skill", "revision": float64(2)}}, "summary": "Selected the relevant runtime Skill.",
+	}}, tool)
+	if selected.Status != inference.ToolResultSuccess {
+		t.Fatalf("selection=%+v", selected)
+	}
+	reference, _ := selected.Result["selection_reference"].(string)
+	if reference == "" {
+		t.Fatalf("missing reference: %+v", selected.Result)
+	}
+
+	restarted := pulse.NewRunner(config.PulseConfig{Enabled: true}, pulse.NewFakeClock(now), nil, logger.New(logger.ErrorLevel, io.Discard), nil)
+	restarted.RestoreFromCheckpoint(runner.ToCheckpoint())
+	executor = skillExecutor(t, actionpolicy.Default(), exampleSkillCatalog(t))
+	executor.SetReflectionRecorder(restarted, nil)
+	tool = findTool(t, executor, "core.skills__record_selection")
+	outcomeCall := inference.ToolCall{ID: "later-outcome", Name: tool.Name, Arguments: map[string]any{"selection_reference": reference, "outcome": "runtime inspection succeeded"}}
+	outcome := executor.ExecuteCorrelatedCall(context.Background(), cognitiveexecution.ToolCorrelation{CognitiveRunID: "later-run", OperationStartedAt: now.Add(time.Hour)}, outcomeCall, tool)
+	if outcome.Status != inference.ToolResultSuccess {
+		t.Fatalf("outcome=%+v", outcome)
+	}
+	evidence := restarted.ReflectiveEvidence()
+	if len(evidence) != 1 || evidence[0].ID != reference || evidence[0].Revision != 2 || !strings.Contains(evidence[0].Summary, "runtime inspection succeeded") || !strings.Contains(evidence[0].Summary, "other-skill") {
+		t.Fatalf("correlated evidence=%+v", evidence)
+	}
+	postOutcome := pulse.NewRunner(config.PulseConfig{Enabled: true}, pulse.NewFakeClock(now), nil, logger.New(logger.ErrorLevel, io.Discard), nil)
+	postOutcome.RestoreFromCheckpoint(restarted.ToCheckpoint())
+	reflectionProvider := &universalContextProvider{responses: []string{"The recorded outcome is useful."}}
+	reflectionScheduler := New(reflectionProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}})
+	signal := reflectionSignal("selection-reflection")
+	signal.Evidence = postOutcome.ReflectiveEvidence()
+	if _, err := reflectionScheduler.Reflect(context.Background(), signal); err != nil {
+		t.Fatal(err)
+	}
+	reflectionContext := joinedInferenceContent(reflectionProvider.capturedRequests()[0].Messages)
+	if !strings.Contains(reflectionContext, "runtime inspection succeeded") || !strings.Contains(reflectionContext, "other-skill") || !strings.Contains(reflectionContext, reference) {
+		t.Fatalf("reflection context lacks correlated selection: %s", reflectionContext)
+	}
+	// An identical later submission is idempotent and does not grow state.
+	again := executor.ExecuteCorrelatedCall(context.Background(), cognitiveexecution.ToolCorrelation{CognitiveRunID: "another-run", OperationStartedAt: now.Add(2 * time.Hour)}, outcomeCall, tool)
+	if again.Status != inference.ToolResultSuccess || len(restarted.ReflectiveEvidence()) != 1 || restarted.ReflectiveEvidence()[0].Revision != 2 {
+		t.Fatalf("repeated outcome=%+v evidence=%+v", again, restarted.ReflectiveEvidence())
+	}
+	invalid := executor.ExecuteCorrelatedCall(context.Background(), cognitiveexecution.ToolCorrelation{CognitiveRunID: "invalid-run", OperationStartedAt: now}, inference.ToolCall{ID: "invalid", Name: tool.Name, Arguments: map[string]any{"selection_reference": "skill-selection:unknown", "outcome": "must not attach"}}, tool)
+	if invalid.Status != inference.ToolResultFailure {
+		t.Fatalf("invalid=%+v evidence=%+v", invalid, restarted.ReflectiveEvidence())
+	}
+	var preserved bool
+	for _, item := range restarted.ReflectiveEvidence() {
+		if item.ID == reference && item.Revision == 2 && strings.Contains(item.Summary, "runtime inspection succeeded") {
+			preserved = true
+		}
+	}
+	if !preserved {
+		t.Fatalf("invalid reference modified the selection: %+v", restarted.ReflectiveEvidence())
+	}
+}
+
 func TestCorrelatedSkillMutationProducesOperationalReflectiveEvidence(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "skills"), 0o700); err != nil {
