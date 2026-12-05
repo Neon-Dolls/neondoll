@@ -2,12 +2,22 @@ package self
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/DollState"
 )
+
+type failingReplaceStore struct {
+	*fakeStore
+	err error
+}
+
+func (store *failingReplaceStore) ReplaceSelf(context.Context, string, string, dollstate.Self) (bool, error) {
+	return false, store.err
+}
 
 type fakeStore struct {
 	mu    sync.Mutex
@@ -124,5 +134,23 @@ func TestWholeDollSaveCannotRestoreStaleSelf(t *testing.T) {
 	current, _ := manager.Current(context.Background())
 	if current != active || staleState.Self != active {
 		t.Fatalf("whole-Doll save restored stale Self: current=%+v state=%+v", current, staleState.Self)
+	}
+}
+
+func TestFailedSelfPersistencePreservesActiveRevision(t *testing.T) {
+	base := &fakeStore{dolls: map[string]bool{"doll": true}}
+	manager, _ := NewManager(base, "doll", DefaultMaxTokens)
+	active, err := manager.Revise(context.Background(), RevisionRequest{Content: "active understanding"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("storage unavailable")
+	failing, _ := NewManager(&failingReplaceStore{fakeStore: base, err: failure}, "doll", DefaultMaxTokens)
+	if _, err := failing.Revise(context.Background(), RevisionRequest{ExpectedRevisionID: active.RevisionID, Content: "uncommitted understanding"}); !errors.Is(err, failure) {
+		t.Fatalf("revision error = %v", err)
+	}
+	current, err := manager.Current(context.Background())
+	if err != nil || current != active {
+		t.Fatalf("failed persistence changed active Self: current=%+v err=%v", current, err)
 	}
 }

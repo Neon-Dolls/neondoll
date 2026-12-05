@@ -47,6 +47,10 @@ func (manager *Manager) Current(ctx context.Context) (dollstate.Self, error) {
 	return manager.store.LoadSelf(ctx, manager.dollID)
 }
 
+// MaxTokens returns the configured bound for the complete active Self
+// document. It is immutable for the lifetime of a Manager.
+func (manager *Manager) MaxTokens() int { return manager.maxTokens }
+
 // SaveState serializes a whole-Doll save with Self replacement and refreshes
 // the active Self under the same lock. This prevents an unrelated state save
 // from restoring a stale Self snapshot after a concurrent revision.
