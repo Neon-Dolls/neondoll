@@ -301,6 +301,9 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 						signal.Evidence = append(signal.Evidence, evidence)
 					}
 				}
+				if len(signal.Evidence) == 0 {
+					signal.Evidence = available
+				}
 			}
 			outcome, reflectErr := s.Reflect(ctx, signal)
 			if reflectErr != nil {
@@ -522,7 +525,7 @@ func (s *Scheduler) EnterPulseWakeWithOutcome(ctx context.Context, wake pulse.Pu
 		return pulse.WakeOutcome{}, fmt.Errorf("enter pulse wake: %w", err)
 	}
 	outcome := pulse.WakeOutcome{}
-	if result != nil && result.Reflection != nil {
+	if result != nil && result.Reflection != nil && !result.Reflection.SettlementCommitted {
 		outcome.EvidenceSettlements = append(outcome.EvidenceSettlements, result.Reflection.Settlements...)
 	}
 	return outcome, nil

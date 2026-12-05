@@ -33,7 +33,7 @@ func TestFailedMemoryMutationLeavesAssociatedEvidencePending(t *testing.T) {
 	executor.SetReflectionRecorder(runner, nil)
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{ToolCalls: []inference.ToolCall{{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": "learned expectation", "media_type": "text/plain", "kind": "experience"}}}},
-		{Content: `{"reflection":"The provider failed, so that experience remains unresolved; the other needed no mutation.","evidence_settlements":[{"id":"resolved-experience","revision":1,"disposition":"processed"}]}`},
+		{Content: `{"reflection":"The provider failed, so that experience remains unresolved; the other needed no mutation.","evidence_settlements":[{"id":"resolved-experience","revision":2,"disposition":"processed"}]}`},
 	}}
 	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
 	signal := reflectionSignal("memory-failure")

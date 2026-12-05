@@ -7,8 +7,9 @@ import (
 
 // ---------------------------------------------------------------------------
 // PulseCheckpoint — durable representation of Pulse runtime bookkeeping.
-// Written at lifecycle boundaries (wake admission, cognition completion) and
-// restored when a *new* Runner is created in a fresh process.
+// Written at lifecycle boundaries (wake admission, cognition completion and
+// reflective evidence mutation) and restored when a *new* Runner is created
+// in a fresh process.
 //
 // The struct is JSON-serializable so it can live in any backend that handles
 // arbitrary bytes. It does NOT store ephemeral state (tick_count, last_tick_at,
@@ -25,8 +26,9 @@ type PulseSubjectCheckpoint struct {
 	LastSettledAt         time.Time `json:"last_settled_at,omitempty"`
 }
 
-// PulseCheckpoint holds the minimal Pulse runtime bookkeeping that must be
-// restored after a process restart. DollID identifies which doll this
+// PulseCheckpoint holds the bounded Pulse runtime bookkeeping that must be
+// restored after a process restart, including reflective admission receipts
+// and the evidence revision sequence. DollID identifies which doll this
 // checkpoint belongs to; only one checkpoint exists per doll at a time.
 type PulseCheckpoint struct {
 	DollID                string                   `json:"doll_id"`
@@ -34,6 +36,8 @@ type PulseCheckpoint struct {
 	LastSpontaneousWakeAt time.Time                `json:"last_spontaneous_wake_at,omitempty"`
 	ReflectivePressure    float64                  `json:"reflective_pressure,omitempty"`
 	ReflectiveEvidence    []ReflectiveEvidence     `json:"reflective_evidence,omitempty"`
+	ReflectiveAdmissions  []ReflectiveAdmission    `json:"reflective_admissions,omitempty"`
+	EvidenceSequence      uint64                   `json:"evidence_sequence,omitempty"`
 	Subjects              []PulseSubjectCheckpoint `json:"subjects,omitempty"`
 }
 
@@ -53,6 +57,8 @@ func (r *Runner) toCheckpointLocked() PulseCheckpoint {
 		LastSpontaneousWakeAt: r.lastSpontaneousWakeAt,
 		ReflectivePressure:    r.reflectivePressure,
 		ReflectiveEvidence:    append([]ReflectiveEvidence(nil), r.reflectiveEvidence...),
+		ReflectiveAdmissions:  append([]ReflectiveAdmission(nil), r.reflectiveAdmissions...),
+		EvidenceSequence:      r.evidenceSequence,
 	}
 
 	subjs := make([]PulseSubjectCheckpoint, len(r.subjects))
@@ -86,6 +92,13 @@ func (r *Runner) RestoreFromCheckpoint(cp PulseCheckpoint) {
 	r.lastCognitionAt = cp.LastCognitionAt
 	r.lastSpontaneousWakeAt = cp.LastSpontaneousWakeAt
 	r.reflectiveEvidence = validReflectiveEvidence(cp.ReflectiveEvidence)
+	r.reflectiveAdmissions = validReflectiveAdmissions(cp.ReflectiveAdmissions)
+	r.evidenceSequence = cp.EvidenceSequence
+	for _, evidence := range r.reflectiveEvidence {
+		if evidence.Revision > r.evidenceSequence {
+			r.evidenceSequence = evidence.Revision
+		}
+	}
 	r.reflectivePressure = pressureForEvidence(r.reflectiveEvidence)
 	if legacy := clampSignal(cp.ReflectivePressure); legacy > r.reflectivePressure {
 		r.reflectivePressure = legacy

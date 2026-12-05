@@ -97,7 +97,7 @@ func (zeroRNG) Float64() float64 { return 0 }
 func TestReflectivePressureAutonomouslyEntersL3ThroughPulseLifecycle(t *testing.T) {
 	now := time.Unix(500, 0).UTC()
 	orientProvider := &universalContextProvider{responses: []string{`{"summary":"experience warrants reconsideration","matters":true,"reason":"several outcomes remain unprocessed","next_cognition":"reflect"}`}}
-	reflectProvider := &universalContextProvider{responses: []string{`{"reflection":"I reconsidered the accumulated outcomes.","evidence_settlements":[{"id":"experience-0","revision":1,"disposition":"processed"},{"id":"experience-1","revision":1,"disposition":"processed"},{"id":"experience-2","revision":1,"disposition":"processed"}]}`}}
+	reflectProvider := &universalContextProvider{responses: []string{`{"reflection":"I reconsidered the accumulated outcomes.","evidence_settlements":[{"id":"experience-0","revision":1,"disposition":"processed"},{"id":"experience-1","revision":2,"disposition":"processed"},{"id":"experience-2","revision":3,"disposition":"processed"}]}`}}
 	model := testModelConfiguration("reflective-pulse", inference.DefaultModelContextBudget())
 	scheduler := New(reflectProvider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}},
 		WithTimeProvider(func() time.Time { return now }),
@@ -162,7 +162,7 @@ func TestReflectionExplicitlySettlesOnlyPresentedSubset(t *testing.T) {
 	}
 	executor := NewToolExecutor(nil, nil, actionpolicy.Default(), "doll")
 	executor.SetReflectionRecorder(runner, nil)
-	provider := &universalContextProvider{responses: []string{`{"reflection":"Two experiences are resolved; one needs more work.","evidence_settlements":[{"id":"processed","revision":1,"disposition":"processed"},{"id":"dismissed","revision":1,"disposition":"dismissed"}]}`}}
+	provider := &universalContextProvider{responses: []string{`{"reflection":"Two experiences are resolved; one needs more work.","evidence_settlements":[{"id":"processed","revision":1,"disposition":"processed"},{"id":"dismissed","revision":2,"disposition":"dismissed"}]}`}}
 	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: &dollstate.DollState{}}, WithToolExecutor(executor))
 	signal := reflectionSignal("partial-settlement")
 	signal.Evidence = runner.ReflectiveEvidence()

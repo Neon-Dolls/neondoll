@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	MaxReflectiveEvidence        = 32
-	MaxReflectiveEvidenceSummary = 512
+	MaxReflectiveEvidence         = 32
+	MaxReflectiveEvidenceSummary  = 512
+	MaxReflectiveAdmissionHistory = 256
 )
 
 var (
@@ -28,6 +29,14 @@ type ReflectiveEvidence struct {
 	Weight     float64   `json:"weight"`
 	Revision   uint64    `json:"revision"`
 	Count      uint64    `json:"count"`
+}
+
+// ReflectiveAdmission is a bounded idempotency receipt. It intentionally
+// retains no experience content beyond a digest needed to detect conflicting
+// identity reuse within the supported admission window.
+type ReflectiveAdmission struct {
+	ID          string `json:"id"`
+	Fingerprint string `json:"fingerprint"`
 }
 
 type EvidenceDisposition string

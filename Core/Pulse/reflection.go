@@ -15,32 +15,53 @@ func (r *Runner) RecordReflectiveEvidence(evidence ReflectiveEvidence) error {
 	if err := validateReflectiveEvidence(evidence); err != nil {
 		return err
 	}
+	if evidence.ID == reflectiveOverflowID {
+		return ErrInvalidReflectiveEvidence
+	}
 	evidence = normalizeReflectiveEvidence(evidence)
+	evidence.Revision = 0
+	fingerprint := evidenceFingerprint(evidence)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, existing := range r.reflectiveEvidence {
-		if existing.ID == evidence.ID {
-			if existing.Kind == evidence.Kind && existing.Summary == evidence.Summary && existing.Weight == evidence.Weight {
-				return nil
-			}
-			return ErrInvalidReflectiveEvidence
+	if r.evidenceSequence > math.MaxUint64-2 {
+		return ErrInvalidReflectiveEvidence
+	}
+	if known, found := admissionFingerprint(r.reflectiveAdmissions, evidence.ID); found {
+		if known == fingerprint {
+			return nil
 		}
+		return ErrInvalidReflectiveEvidence
 	}
 	previous := append([]ReflectiveEvidence(nil), r.reflectiveEvidence...)
+	previousAdmissions := append([]ReflectiveAdmission(nil), r.reflectiveAdmissions...)
 	previousPressure := r.reflectivePressure
+	previousSequence := r.evidenceSequence
+	if index := evidenceIndex(r.reflectiveEvidence, evidence.ID); index >= 0 {
+		existing := r.reflectiveEvidence[index]
+		if evidenceFingerprint(existing) != fingerprint {
+			return ErrInvalidReflectiveEvidence
+		}
+		r.recordAdmissionLocked(evidence.ID, fingerprint)
+		if err := r.writeCheckpointLocked(); err != nil {
+			r.reflectiveAdmissions = previousAdmissions
+			return err
+		}
+		return nil
+	}
 	if index := coalescibleEvidence(r.reflectiveEvidence, evidence); index >= 0 {
-		r.reflectiveEvidence[index] = mergeEvidence(r.reflectiveEvidence[index], evidence)
+		r.reflectiveEvidence[index] = r.mergeEvidence(r.reflectiveEvidence[index], evidence)
 	} else if len(r.reflectiveEvidence) < MaxReflectiveEvidence {
+		evidence.Revision = r.nextEvidenceRevisionLocked()
 		r.reflectiveEvidence = append(r.reflectiveEvidence, evidence)
 	} else {
 		r.retainAtCapacity(evidence)
 	}
+	r.recordAdmissionLocked(evidence.ID, fingerprint)
 	r.reflectivePressure = pressureForEvidence(r.reflectiveEvidence)
-	if r.CheckpointWriter != nil {
-		if err := r.CheckpointWriter(r.toCheckpointLocked()); err != nil {
-			r.reflectiveEvidence, r.reflectivePressure = previous, previousPressure
-			return err
-		}
+	if err := r.writeCheckpointLocked(); err != nil {
+		r.reflectiveEvidence, r.reflectiveAdmissions = previous, previousAdmissions
+		r.reflectivePressure, r.evidenceSequence = previousPressure, previousSequence
+		return err
 	}
 	return nil
 }
@@ -52,6 +73,9 @@ func (r *Runner) UpdateReflectiveEvidence(expectedRevision uint64, evidence Refl
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.evidenceSequence == math.MaxUint64 {
+		return ErrInvalidReflectiveEvidence
+	}
 	index := evidenceIndex(r.reflectiveEvidence, evidence.ID)
 	if index < 0 {
 		return ErrReflectiveEvidenceMissing
@@ -61,18 +85,17 @@ func (r *Runner) UpdateReflectiveEvidence(expectedRevision uint64, evidence Refl
 	}
 	previous := r.reflectiveEvidence[index]
 	previousPressure := r.reflectivePressure
-	evidence.Revision = expectedRevision + 1
+	previousSequence := r.evidenceSequence
+	evidence.Revision = r.nextEvidenceRevisionLocked()
 	if evidence.Count == 0 {
 		evidence.Count = previous.Count
 	}
 	evidence.OccurredAt = evidence.OccurredAt.UTC()
 	r.reflectiveEvidence[index] = evidence
 	r.reflectivePressure = pressureForEvidence(r.reflectiveEvidence)
-	if r.CheckpointWriter != nil {
-		if err := r.CheckpointWriter(r.toCheckpointLocked()); err != nil {
-			r.reflectiveEvidence[index], r.reflectivePressure = previous, previousPressure
-			return err
-		}
+	if err := r.writeCheckpointLocked(); err != nil {
+		r.reflectiveEvidence[index], r.reflectivePressure, r.evidenceSequence = previous, previousPressure, previousSequence
+		return err
 	}
 	return nil
 }
@@ -117,11 +140,9 @@ func (r *Runner) SettleReflectiveEvidence(settlements []EvidenceSettlement) erro
 		return nil
 	}
 	r.reflectiveEvidence, r.reflectivePressure = remaining, pressureForEvidence(remaining)
-	if r.CheckpointWriter != nil {
-		if err := r.CheckpointWriter(r.toCheckpointLocked()); err != nil {
-			r.reflectiveEvidence, r.reflectivePressure = previous, previousPressure
-			return err
-		}
+	if err := r.writeCheckpointLocked(); err != nil {
+		r.reflectiveEvidence, r.reflectivePressure = previous, previousPressure
+		return err
 	}
 	return nil
 }
@@ -149,49 +170,6 @@ func ValidateEvidenceSettlements(presented []ReflectiveEvidence, settlements []E
 	return nil
 }
 
-func (r *Runner) retainAtCapacity(incoming ReflectiveEvidence) {
-	overflow := evidenceIndex(r.reflectiveEvidence, reflectiveOverflowID)
-	weakest := weakestEvidence(r.reflectiveEvidence, true)
-	if overflow >= 0 {
-		if weakest >= 0 && incoming.Weight > r.reflectiveEvidence[weakest].Weight {
-			displaced := r.reflectiveEvidence[weakest]
-			r.reflectiveEvidence[weakest] = incoming
-			r.reflectiveEvidence[overflow] = mergeOverflow(r.reflectiveEvidence[overflow], displaced)
-			return
-		}
-		r.reflectiveEvidence[overflow] = mergeOverflow(r.reflectiveEvidence[overflow], incoming)
-		return
-	}
-	if incoming.Weight <= r.reflectiveEvidence[weakest].Weight {
-		r.reflectiveEvidence[weakest] = newOverflow(r.reflectiveEvidence[weakest], incoming)
-		return
-	}
-	second := weakestEvidenceExcept(r.reflectiveEvidence, weakest)
-	displaced := r.reflectiveEvidence[weakest]
-	r.reflectiveEvidence[weakest] = incoming
-	r.reflectiveEvidence[second] = newOverflow(displaced, r.reflectiveEvidence[second])
-}
-
-func newOverflow(first, second ReflectiveEvidence) ReflectiveEvidence {
-	count := saturatingAdd(first.Count, second.Count)
-	latest := first.OccurredAt
-	if second.OccurredAt.After(latest) {
-		latest = second.OccurredAt
-	}
-	return ReflectiveEvidence{ID: reflectiveOverflowID, Kind: "overflow", Summary: fmt.Sprintf("%d displaced or lower-significance operational outcomes remain unprocessed", count), OccurredAt: latest, Weight: combinedWeight(first.Weight, second.Weight), Revision: 1, Count: count}
-}
-
-func mergeOverflow(overflow, item ReflectiveEvidence) ReflectiveEvidence {
-	overflow.Count = saturatingAdd(overflow.Count, item.Count)
-	overflow.Revision++
-	if item.OccurredAt.After(overflow.OccurredAt) {
-		overflow.OccurredAt = item.OccurredAt
-	}
-	overflow.Weight = combinedWeight(overflow.Weight, item.Weight)
-	overflow.Summary = fmt.Sprintf("%d displaced or lower-significance operational outcomes remain unprocessed", overflow.Count)
-	return overflow
-}
-
 func coalescibleEvidence(items []ReflectiveEvidence, incoming ReflectiveEvidence) int {
 	if incoming.Kind != "tool_success" && incoming.Kind != "tool_failure" {
 		return -1
@@ -204,9 +182,9 @@ func coalescibleEvidence(items []ReflectiveEvidence, incoming ReflectiveEvidence
 	return -1
 }
 
-func mergeEvidence(existing, incoming ReflectiveEvidence) ReflectiveEvidence {
+func (r *Runner) mergeEvidence(existing, incoming ReflectiveEvidence) ReflectiveEvidence {
 	existing.Count = saturatingAdd(existing.Count, incoming.Count)
-	existing.Revision++
+	existing.Revision = r.nextEvidenceRevisionLocked()
 	if incoming.OccurredAt.After(existing.OccurredAt) {
 		existing.OccurredAt = incoming.OccurredAt
 	}
@@ -221,27 +199,6 @@ func saturatingAdd(a, b uint64) uint64 {
 		return math.MaxUint64
 	}
 	return a + b
-}
-
-func weakestEvidence(items []ReflectiveEvidence, skipOverflow bool) int {
-	return weakestEvidenceExceptKind(items, -1, skipOverflow)
-}
-
-func weakestEvidenceExcept(items []ReflectiveEvidence, excluded int) int {
-	return weakestEvidenceExceptKind(items, excluded, false)
-}
-
-func weakestEvidenceExceptKind(items []ReflectiveEvidence, excluded int, skipOverflow bool) int {
-	index := -1
-	for candidate := range items {
-		if candidate == excluded || (skipOverflow && items[candidate].ID == reflectiveOverflowID) {
-			continue
-		}
-		if index < 0 || items[candidate].Weight < items[index].Weight || (items[candidate].Weight == items[index].Weight && items[candidate].OccurredAt.Before(items[index].OccurredAt)) {
-			index = candidate
-		}
-	}
-	return index
 }
 
 func evidenceIndex(items []ReflectiveEvidence, id string) int {
@@ -270,13 +227,24 @@ func validateReflectiveEvidence(item ReflectiveEvidence) error {
 
 func normalizeReflectiveEvidence(item ReflectiveEvidence) ReflectiveEvidence {
 	item.OccurredAt = item.OccurredAt.UTC()
-	if item.Revision == 0 {
-		item.Revision = 1
-	}
 	if item.Count == 0 {
 		item.Count = 1
 	}
 	return item
+}
+
+func (r *Runner) nextEvidenceRevisionLocked() uint64 {
+	if r.evidenceSequence < math.MaxUint64 {
+		r.evidenceSequence++
+	}
+	return r.evidenceSequence
+}
+
+func (r *Runner) writeCheckpointLocked() error {
+	if r.CheckpointWriter == nil {
+		return nil
+	}
+	return r.CheckpointWriter(r.toCheckpointLocked())
 }
 
 func validReflectiveEvidence(input []ReflectiveEvidence) []ReflectiveEvidence {
@@ -290,7 +258,11 @@ func validReflectiveEvidence(input []ReflectiveEvidence) []ReflectiveEvidence {
 			continue
 		}
 		seen[item.ID] = struct{}{}
-		result = append(result, normalizeReflectiveEvidence(item))
+		item = normalizeReflectiveEvidence(item)
+		if item.Revision == 0 {
+			item.Revision = 1
+		}
+		result = append(result, item)
 	}
 	return result
 }

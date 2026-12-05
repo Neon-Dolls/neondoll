@@ -746,6 +746,8 @@ func TestM7_ScenarioE_IntentionSeparation(t *testing.T) {
 		"LastSpontaneousWakeAt": true,
 		"ReflectivePressure":    true,
 		"ReflectiveEvidence":    true,
+		"ReflectiveAdmissions":  true,
+		"EvidenceSequence":      true,
 		"Subjects":              true,
 	}
 	for _, f := range cpFields {

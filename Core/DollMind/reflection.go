@@ -58,11 +58,12 @@ func reflectionEvidenceFromContext(ctx context.Context) []pulse.ReflectiveEviden
 // ReflectionOutcome is the bounded cognition result. Content is deliberately
 // open-ended and is not automatically persisted as memory or Self state.
 type ReflectionOutcome struct {
-	Signal      ReflectionSignal
-	Content     string
-	IntentionID string
-	Settlements []pulse.EvidenceSettlement
-	FuturePlan  *Plan
+	Signal              ReflectionSignal
+	Content             string
+	IntentionID         string
+	Settlements         []pulse.EvidenceSettlement
+	FuturePlan          *Plan
+	SettlementCommitted bool
 }
 
 // NewReflectionSignal creates a stable signal identity at the actual moment
@@ -155,10 +156,11 @@ func (s *Scheduler) Reflect(ctx context.Context, signal ReflectionSignal) (*Refl
 			outcome.IntentionID = s.mindAPI.State().Intentions.Items[before].ID
 		}
 	}
-	if s.toolExecutor != nil {
+	if signal.Source != ReflectionSourcePulse && s.toolExecutor != nil {
 		if err := s.toolExecutor.settleReflectiveEvidence(settlements); err != nil {
 			return nil, fmt.Errorf("reflection evidence settlement: %w", err)
 		}
+		outcome.SettlementCommitted = true
 	}
 	return outcome, nil
 }

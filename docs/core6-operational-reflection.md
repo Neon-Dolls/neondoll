@@ -19,6 +19,22 @@ bounded overflow entry. Counts saturate rather than grow without limit. All
 entries and their combined pressure are persisted in the existing per-Doll
 Pulse checkpoint.
 
+Admission also records a bounded FIFO window of 256 evidence identities and
+content fingerprints in that checkpoint. Within this window, replaying an
+admitted experience is a no-op even after its visible record was coalesced,
+absorbed into overflow, displaced, or settled. Conflicting reuse of an
+identity is rejected. The receipt contains no experience text beyond the
+digest, and the window does not grow indefinitely; after a receipt ages out,
+replaying that old identity may contribute again. Evidence admission and its
+receipt are one checkpoint update, so a failed write commits neither.
+
+Every created or updated evidence snapshot receives a revision from one
+durable, monotonically increasing per-Doll sequence. The overflow entry has a
+reserved ID, but each generation and update receives a new revision. Ordinary
+evidence recreated after removal does too. Consequently an exact `(ID,
+revision)` settlement reference never identifies a later snapshot, including
+after restart.
+
 Several low-grade outcomes can therefore contribute to an autonomous wake.
 The normal cooldown, occupancy guard, stochastic admission, and Cognitive
 Budget inhibition remain authoritative. The wake presents facts—not an
@@ -35,6 +51,14 @@ and settlement update the checkpoint transactionally; failed persistence
 restores the prior in-memory snapshot. If evidence is coalesced or updated
 while Reflection is running, settlement of the older presented revision does
 not remove the newer contribution.
+
+There is one settlement owner for each Reflection. Pulse commits explicit
+decisions from a Pulse-originated Reflection after DollMind returns them.
+Direct, Orient-, Plan-, and Intention-associated Reflection commits through
+the existing Pulse evidence recorder before returning. DollMind reports that
+commit in its outcome so Pulse cannot apply it again. In every path the
+decision is validated against the exact presented snapshot and is persisted
+once; a persistence failure is surfaced and leaves the evidence unchanged.
 
 ```text
 observable outcomes / explicit Skill selection records

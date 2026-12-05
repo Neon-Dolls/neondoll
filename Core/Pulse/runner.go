@@ -48,6 +48,8 @@ type Runner struct {
 	lastSpontaneousWakeAt time.Time
 	reflectivePressure    float64
 	reflectiveEvidence    []ReflectiveEvidence
+	reflectiveAdmissions  []ReflectiveAdmission
+	evidenceSequence      uint64
 
 	// Subjects observed by Pulse. Core calls UpdateSubjects to push changes;
 	// evaluate() reads the latest snapshot under the lock.
@@ -66,7 +68,9 @@ type Runner struct {
 	mindEntry MindEntrance
 
 	// CheckpointWriter is called after mutable bookkeeping changes that should
-	// be persisted as a PulseCheckpoint. When non-nil, it is invoked after:
+	// be persisted as a PulseCheckpoint. When non-nil, it is invoked after
+	// wake lifecycle transitions and reflective evidence admission, update, or
+	// settlement. Wake lifecycle calls include:
 	//   1. Wake admission (subjects presented, lastSpontaneousWakeAt updated)
 	//   2. Successful cognition settlement (subjects settled, lastCognitionAt
 	//      updated)
