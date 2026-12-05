@@ -43,3 +43,15 @@ func TestSharedInstructionsAdvertiseSkillAuthoringOnlyWhenAvailable(t *testing.T
 		t.Fatalf("authoring guidance = %q", got)
 	}
 }
+
+func TestSharedInstructionsAdvertiseBoundedSelfOnlyWhenAvailable(t *testing.T) {
+	selfTool := inference.Tool{Name: "core.self__revise", CapabilityID: selfCapability, OperationID: "revise"}
+	if got := SharedInstructions([]inference.Tool{selfTool}); len(got) != 1 || got[0] != SelfGuidance {
+		t.Fatalf("Self guidance = %q", got)
+	}
+	memoryTool := inference.Tool{Name: "core.memory__recall", CapabilityID: memoryCapability, OperationID: "recall"}
+	got := SharedInstructions([]inference.Tool{selfTool, memoryTool})
+	if len(got) != 2 || got[0] != MemoryGuidance || got[1] != SelfGuidance {
+		t.Fatalf("combined guidance = %q", got)
+	}
+}

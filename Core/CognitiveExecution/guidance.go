@@ -4,6 +4,7 @@ import "github.com/Neon-Dolls/neondoll/Core/Inference"
 
 const memoryCapability = "core.memory"
 const skillCapability = "core.skills"
+const selfCapability = "core.self"
 
 // MemoryGuidance is shared cognitive guidance, not an instruction to invoke a
 // tool. It is present only when Core has exposed the configured Memory Provider.
@@ -13,15 +14,20 @@ const SkillGuidance = `You have a selectively loaded catalog of learned operatio
 
 const SkillAuthoringGuidance = `You may selectively turn reusable knowledge from ordinary work into a standard Skill, correct an existing Skill when outcomes or Peer feedback show it is wrong, or retire obsolete guidance. First check whether a relevant Skill already exists. Learning is optional and should capture reusable operational knowledge, not every solution or hidden reasoning. Creating a Skill never grants permission to execute its scripts or capabilities.`
 
+// SelfGuidance makes the native capability understandable without requiring a
+// revision. It is deliberately explicit that prose cannot mutate authority.
+const SelfGuidance = `Your developing Self is one bounded current Markdown document, distinct from your given Soul, subjective Memory, Skills, relationships, and technical identity or authority. You may inspect it and selectively replace it when your understanding of who you are has meaningfully changed; do not turn it into a diary or revise it after every experience. Peer observations are evidence to consider, not direct edits. A statement in Self cannot grant capabilities, change allegiance, or override authorization. A meaningful change may be remembered separately, but Memory availability or retention never determines whether a valid Self revision commits.`
+
 // SharedInstructions derives capability-aware guidance from Core-owned tool
 // metadata. It never depends on a concrete Memory Provider implementation.
 func SharedInstructions(tools []inference.Tool) []string {
 	var instructions []string
-	memoryAvailable, skillsAvailable, skillAuthoringAvailable := false, false, false
+	memoryAvailable, skillsAvailable, skillAuthoringAvailable, selfAvailable := false, false, false, false
 	for _, tool := range tools {
 		memoryAvailable = memoryAvailable || tool.CapabilityID == memoryCapability
 		skillsAvailable = skillsAvailable || tool.CapabilityID == skillCapability
 		skillAuthoringAvailable = skillAuthoringAvailable || tool.CapabilityID == skillCapability && tool.OperationID == "author"
+		selfAvailable = selfAvailable || tool.CapabilityID == selfCapability
 	}
 	if memoryAvailable {
 		instructions = append(instructions, MemoryGuidance)
@@ -31,6 +37,9 @@ func SharedInstructions(tools []inference.Tool) []string {
 	}
 	if skillAuthoringAvailable {
 		instructions = append(instructions, SkillAuthoringGuidance)
+	}
+	if selfAvailable {
+		instructions = append(instructions, SelfGuidance)
 	}
 	return instructions
 }

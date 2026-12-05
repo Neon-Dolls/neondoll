@@ -197,7 +197,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, memoryRecallTool(), memoryRememberTool())
 	}
 	if executor.self != nil {
-		tools = append(tools, selfRevisionTool())
+		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -313,8 +313,13 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 			return executor.rememberMemory(ctx, correlation, call)
 		}
 	}
-	if tool.CapabilityID == selfCapability && tool.OperationID == selfOperationRevise {
-		return executor.reviseSelf(ctx, call)
+	if tool.CapabilityID == selfCapability {
+		switch tool.OperationID {
+		case selfOperationRead:
+			return executor.readSelf(ctx, call)
+		case selfOperationRevise:
+			return executor.reviseSelf(ctx, call)
+		}
 	}
 	if tool.CapabilityID == skillCapability {
 		switch tool.OperationID {
