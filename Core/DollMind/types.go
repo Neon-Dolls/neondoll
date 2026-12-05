@@ -221,7 +221,8 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 		return &Result{Level: LevelReflex}, nil
 	case PathOrient:
 		var err error
-		ctx, _, err = s.ensureCognitionRun(ctx, cognitionObjective(eventType), "")
+		var run *cognitionRunExecution
+		ctx, run, err = s.ensureCognitionRun(ctx, cognitionObjective(eventType), "")
 		if err != nil {
 			return nil, fmt.Errorf("enter cognition run: %w", err)
 		}
@@ -233,6 +234,29 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 		}
 		if !orient.Matters {
 			return &Result{Level: LevelOrient, Orientation: orient}, nil
+		}
+		if orient.NextCognition == "none" {
+			return &Result{Level: LevelOrient, Orientation: orient}, nil
+		}
+		if orient.NextCognition == "reflect" {
+			source := ReflectionSourceDoll
+			if eventType == events.TypePulseSpontaneous {
+				source = ReflectionSourcePulse
+			}
+			signal, signalErr := NewReflectionSignal(source, orient.Reason, input, s.timeProvider())
+			if signalErr != nil {
+				return nil, fmt.Errorf("enter reflection signal: %w", signalErr)
+			}
+			signal.IntentionID = run.intention()
+			signal.Evidence = reflectionEvidenceFromContext(ctx)
+			if len(signal.Evidence) == 0 && s.toolExecutor != nil {
+				signal.Evidence = s.toolExecutor.reflectiveEvidence()
+			}
+			outcome, reflectErr := s.Reflect(ctx, signal)
+			if reflectErr != nil {
+				return nil, fmt.Errorf("enter reflection: %w", reflectErr)
+			}
+			return &Result{Level: LevelReflect, Orientation: orient, Reflection: outcome, Plan: outcome.FuturePlan}, nil
 		}
 		// Event matters — proceed to L2 planning
 		s.log.Info("cognition plan — L2 planning requested",
@@ -264,6 +288,22 @@ func (s *Scheduler) Enter(ctx context.Context, eventType events.Type, input stri
 			}
 			if run := cognitionRunFromContext(ctx); run != nil {
 				signal.IntentionID = run.intention()
+				var available []pulse.ReflectiveEvidence
+				if s.toolExecutor != nil {
+					available = s.toolExecutor.reflectiveEvidence()
+				}
+				wanted := make(map[string]struct{})
+				for _, exchange := range run.snapshotToolExchanges() {
+					wanted[run.id+":"+exchange.Call.ID] = struct{}{}
+				}
+				for _, evidence := range available {
+					if _, ok := wanted[evidence.ID]; ok {
+						signal.Evidence = append(signal.Evidence, evidence)
+					}
+				}
+				if len(signal.Evidence) == 0 {
+					signal.Evidence = available
+				}
 			}
 			outcome, reflectErr := s.Reflect(ctx, signal)
 			if reflectErr != nil {
@@ -462,6 +502,11 @@ func (s *Scheduler) Run(ctx context.Context, level Level, input string) (*Result
 // Errors are surfaced directly; occupancy release is the caller's
 // responsibility.
 func (s *Scheduler) EnterPulseWake(ctx context.Context, wake pulse.PulseWake) error {
+	_, err := s.EnterPulseWakeWithOutcome(ctx, wake)
+	return err
+}
+
+func (s *Scheduler) EnterPulseWakeWithOutcome(ctx context.Context, wake pulse.PulseWake) (pulse.WakeOutcome, error) {
 	input := FormatWakeEvidence(wake)
 	ctx, run, err := s.ensureCognitionRun(
 		ctx,
@@ -469,16 +514,21 @@ func (s *Scheduler) EnterPulseWake(ctx context.Context, wake pulse.PulseWake) er
 		input,
 	)
 	if err != nil {
-		return fmt.Errorf("enter pulse wake: %w", err)
+		return pulse.WakeOutcome{}, fmt.Errorf("enter pulse wake: %w", err)
 	}
 	s.log.Info("pulse cognition run starting", map[string]any{"run_id": run.id})
-	_, err = s.Enter(ctx, events.TypePulseSpontaneous, input)
+	ctx = withReflectionEvidence(ctx, wake.ReflectiveEvidence)
+	result, err := s.Enter(ctx, events.TypePulseSpontaneous, input)
 	if err != nil {
 		s.log.Warn("pulse wake cognition failed",
 			map[string]any{"error": err.Error(), "pressure": wake.Pressure})
-		return fmt.Errorf("enter pulse wake: %w", err)
+		return pulse.WakeOutcome{}, fmt.Errorf("enter pulse wake: %w", err)
 	}
-	return nil
+	outcome := pulse.WakeOutcome{}
+	if result != nil && result.Reflection != nil && !result.Reflection.SettlementCommitted {
+		outcome.EvidenceSettlements = append(outcome.EvidenceSettlements, result.Reflection.Settlements...)
+	}
+	return outcome, nil
 }
 
 func cognitionObjective(eventType events.Type) string {
@@ -512,6 +562,12 @@ func FormatWakeEvidence(wake pulse.PulseWake) string {
 	}
 	if wake.ReflectivePressure > 0 {
 		text += "  Reflective pressure:   " + fmt.Sprintf("%.4f", wake.ReflectivePressure) + "\n"
+	}
+	if len(wake.ReflectiveEvidence) > 0 {
+		text += "  Unprocessed reflective evidence:\n"
+		for _, evidence := range wake.ReflectiveEvidence {
+			text += fmt.Sprintf("    - [%s] %s (%s revision %d, count %d)\n", evidence.Kind, evidence.Summary, evidence.ID, evidence.Revision, evidence.Count)
+		}
 	}
 	if wake.Inhibition.Cooldown > 0 || wake.Inhibition.Budget > 0 {
 		text += "  Inhibition (cooldown/budget): " +

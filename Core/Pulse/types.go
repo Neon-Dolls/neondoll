@@ -2,8 +2,57 @@ package pulse
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+const (
+	MaxReflectiveEvidence         = 32
+	MaxReflectiveEvidenceSummary  = 512
+	MaxReflectiveAdmissionHistory = 256
+)
+
+var (
+	ErrInvalidReflectiveEvidence = errors.New("pulse: invalid reflective evidence")
+	ErrReflectiveEvidenceMissing = errors.New("pulse: reflective evidence not found")
+	ErrReflectiveEvidenceStale   = errors.New("pulse: reflective evidence revision is stale")
+)
+
+// ReflectiveEvidence is bounded operational evidence, not a memory or an
+// interpretation. Pulse retains an exact revision until Reflection explicitly
+// processes or dismisses it.
+type ReflectiveEvidence struct {
+	ID         string    `json:"id"`
+	Kind       string    `json:"kind"`
+	Summary    string    `json:"summary"`
+	OccurredAt time.Time `json:"occurred_at"`
+	Weight     float64   `json:"weight"`
+	Revision   uint64    `json:"revision"`
+	Count      uint64    `json:"count"`
+}
+
+// ReflectiveAdmission is a bounded idempotency receipt. It intentionally
+// retains no experience content beyond a digest needed to detect conflicting
+// identity reuse within the supported admission window.
+type ReflectiveAdmission struct {
+	ID          string `json:"id"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type EvidenceDisposition string
+
+const (
+	EvidenceProcessed EvidenceDisposition = "processed"
+	EvidenceDismissed EvidenceDisposition = "dismissed"
+)
+
+// EvidenceSettlement identifies the exact presented evidence revision that
+// Reflection explicitly processed or deliberately dismissed.
+type EvidenceSettlement struct {
+	ID          string              `json:"id"`
+	Revision    uint64              `json:"revision"`
+	Disposition EvidenceDisposition `json:"disposition"`
+}
 
 // LifecycleStateUnresolved is the explicit lifecycle state value that causes
 // the unfinished activation signal to saturate at 1.0. Core sets this on a
@@ -16,11 +65,12 @@ const LifecycleStateUnresolved = "unresolved"
 // events). LastSpontaneousWakeAt is available for M3+ spontaneous-wake
 // tracking; in M2 it remains zero (no mutation path).
 type PulseSnapshot struct {
-	TickCount             int64     `json:"tick_count"`
-	LastTickAt            time.Time `json:"last_tick_at"`
-	LastCognitionAt       time.Time `json:"last_cognition_at"`
-	LastSpontaneousWakeAt time.Time `json:"last_spontaneous_wake_at"`
-	ReflectivePressure    float64   `json:"reflective_pressure,omitempty"`
+	TickCount             int64                `json:"tick_count"`
+	LastTickAt            time.Time            `json:"last_tick_at"`
+	LastCognitionAt       time.Time            `json:"last_cognition_at"`
+	LastSpontaneousWakeAt time.Time            `json:"last_spontaneous_wake_at"`
+	ReflectivePressure    float64              `json:"reflective_pressure,omitempty"`
+	ReflectiveEvidence    []ReflectiveEvidence `json:"reflective_evidence,omitempty"`
 }
 
 // PulseResult records what one Pulse evaluation produced.
@@ -165,14 +215,27 @@ type RNG interface {
 // PulseWake is produced by the Runner and consumed by DollMind via the
 // MindEntrance interface.
 type PulseWake struct {
-	AdmittedAt         time.Time           `json:"admitted_at"`
-	Pressure           float64             `json:"pressure"`
-	EffectivePressure  float64             `json:"effective_pressure"`
-	ActivationSignals  []float64           `json:"activation_signals"`
-	ReflectivePressure float64             `json:"reflective_pressure,omitempty"`
-	Inhibition         InhibitionBreakdown `json:"inhibition"`
-	Subjects           []SubjectActivation `json:"subjects"`
-	RandomSample       float64             `json:"random_sample"`
+	AdmittedAt         time.Time            `json:"admitted_at"`
+	Pressure           float64              `json:"pressure"`
+	EffectivePressure  float64              `json:"effective_pressure"`
+	ActivationSignals  []float64            `json:"activation_signals"`
+	ReflectivePressure float64              `json:"reflective_pressure,omitempty"`
+	ReflectiveEvidence []ReflectiveEvidence `json:"reflective_evidence,omitempty"`
+	Inhibition         InhibitionBreakdown  `json:"inhibition"`
+	Subjects           []SubjectActivation  `json:"subjects"`
+	RandomSample       float64              `json:"random_sample"`
+}
+
+// WakeOutcome reports only explicit decisions about the exact evidence
+// presented at wake admission. Cognitive completion alone settles nothing.
+type WakeOutcome struct {
+	EvidenceSettlements []EvidenceSettlement
+}
+
+// OutcomeMindEntrance is an optional extension of MindEntrance. Existing
+// entrants remain compatible; production DollMind implements this contract.
+type OutcomeMindEntrance interface {
+	EnterPulseWakeWithOutcome(context.Context, PulseWake) (WakeOutcome, error)
 }
 
 // MindEntrance is the interface Pulse uses to admit a spontaneous cognition

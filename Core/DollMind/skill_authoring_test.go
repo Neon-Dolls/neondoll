@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
+	"github.com/Neon-Dolls/neondoll/Core/Body"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
@@ -138,5 +139,32 @@ func TestSkillAuthoringRespectsActionPolicy(t *testing.T) {
 	}}, findTool(t, executor, "core.skills__author"))
 	if result.Status != inference.ToolResultFailure || result.Error == nil || result.Error.Code != "action_denied" || catalog.Count() != 0 {
 		t.Fatalf("result=%+v count=%d", result, catalog.Count())
+	}
+}
+
+func TestReflectionRecallsExperienceRevisesSkillAndRemembersLearning(t *testing.T) {
+	catalog, _, _ := emptyAuthoringCatalog(t)
+	if _, err := catalog.Author(context.Background(), skill.AuthorRequest{ID: "reflective-method", Description: "A method to improve.", Instructions: []byte("Use the old approach.")}); err != nil {
+		t.Fatal(err)
+	}
+	memoryProvider := &fakeMemoryProvider{}
+	registry := body.NewRegistry()
+	executor := NewToolExecutor(registry, body.NewGuard(registry, allowAllEvaluator{}), actionpolicy.Default(), "skill-doll", WithSkillCatalog(catalog), WithMemoryProvider(memoryProvider))
+	provider := &toolContextProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "recall", Name: "core.memory__recall", Arguments: map[string]any{"query": "outcome of reflective method"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "revise", Name: "core.skills__revise", Arguments: map[string]any{"id": "reflective-method", "expected_revision": float64(1), "description": "A corrected method.", "instructions": "Use the corrected approach.", "provenance": "observable failure reconsidered during reflection"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": "The corrected approach replaced a method that failed observably.", "media_type": "text/plain", "kind": "learning"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "read", Name: "core.skills__read", Arguments: map[string]any{"id": "reflective-method", "revision": float64(2)}}}},
+		{Content: "I revised the method based on its outcome and retained the learning."},
+	}}
+	state := &dollstate.DollState{Identity: dollstate.Identity{DollID: "skill-doll"}}
+	scheduler := New(provider, logger.New(logger.ErrorLevel, io.Discard), &orientMockAPI{state: state}, WithToolExecutor(executor))
+	outcome, err := scheduler.Reflect(context.Background(), reflectionSignal("skill-learning"))
+	if err != nil || outcome.Content == "" || memoryProvider.recalls != 1 || len(memoryProvider.remembered) != 1 {
+		t.Fatalf("outcome=%+v recalls=%d remembered=%d err=%v", outcome, memoryProvider.recalls, len(memoryProvider.remembered), err)
+	}
+	loaded, err := catalog.Load(context.Background(), skill.LoadRequest{Reference: skill.Reference{ID: "reflective-method", Revision: 2}})
+	if err != nil || !strings.Contains(string(loaded.Instructions), "corrected approach") {
+		t.Fatalf("loaded=%+v err=%v", loaded, err)
 	}
 }

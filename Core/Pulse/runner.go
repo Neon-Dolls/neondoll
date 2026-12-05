@@ -47,6 +47,9 @@ type Runner struct {
 	lastCognitionAt       time.Time
 	lastSpontaneousWakeAt time.Time
 	reflectivePressure    float64
+	reflectiveEvidence    []ReflectiveEvidence
+	reflectiveAdmissions  []ReflectiveAdmission
+	evidenceSequence      uint64
 
 	// Subjects observed by Pulse. Core calls UpdateSubjects to push changes;
 	// evaluate() reads the latest snapshot under the lock.
@@ -65,7 +68,9 @@ type Runner struct {
 	mindEntry MindEntrance
 
 	// CheckpointWriter is called after mutable bookkeeping changes that should
-	// be persisted as a PulseCheckpoint. When non-nil, it is invoked after:
+	// be persisted as a PulseCheckpoint. When non-nil, it is invoked after
+	// wake lifecycle transitions and reflective evidence admission, update, or
+	// settlement. Wake lifecycle calls include:
 	//   1. Wake admission (subjects presented, lastSpontaneousWakeAt updated)
 	//   2. Successful cognition settlement (subjects settled, lastCognitionAt
 	//      updated)
@@ -178,6 +183,7 @@ func (r *Runner) Snapshot() PulseSnapshot {
 		LastCognitionAt:       r.lastCognitionAt,
 		LastSpontaneousWakeAt: r.lastSpontaneousWakeAt,
 		ReflectivePressure:    r.reflectivePressure,
+		ReflectiveEvidence:    append([]ReflectiveEvidence(nil), r.reflectiveEvidence...),
 	}
 }
 
@@ -485,6 +491,9 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 		Subjects:           ensureSubjects(opp.Subjects),
 		RandomSample:       sample,
 	}
+	r.mu.Lock()
+	wake.ReflectiveEvidence = append([]ReflectiveEvidence(nil), r.reflectiveEvidence...)
+	r.mu.Unlock()
 
 	// === ADMISSION: mark subjects presented + set lastSpontaneousWakeAt ===
 	// This runs before EnterPulseWake so that the presentation timestamp
@@ -527,7 +536,13 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 	cognCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
-	err := r.mindEntry.EnterPulseWake(cognCtx, wake)
+	var outcome WakeOutcome
+	var err error
+	if entry, ok := r.mindEntry.(OutcomeMindEntrance); ok {
+		outcome, err = entry.EnterPulseWakeWithOutcome(cognCtx, wake)
+	} else {
+		err = r.mindEntry.EnterPulseWake(cognCtx, wake)
+	}
 
 	// === SETTLING: on success only ===
 	// Mark subjects settled and update last_cognition_at using the actual
@@ -536,6 +551,9 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 	// On error/cancellation: presentation from admission remains, but
 	// last_settled_at and last_cognition_at are NOT updated.
 	if err == nil {
+		if validationErr := ValidateEvidenceSettlements(wake.ReflectiveEvidence, outcome.EvidenceSettlements); validationErr != nil {
+			return fmt.Errorf("pulse: invalid reflective evidence settlement: %w", validationErr)
+		}
 		completionTime := r.clock.Now()
 		r.mu.Lock()
 		for _, sa := range wake.Subjects {
@@ -550,6 +568,9 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 			r.lastCognitionAt = completionTime
 		}
 		r.mu.Unlock()
+		if settleErr := r.SettleReflectiveEvidence(outcome.EvidenceSettlements); settleErr != nil {
+			return fmt.Errorf("pulse: settle reflective evidence: %w", settleErr)
+		}
 
 		// Persist checkpoint after successful cognition settlement.
 		// Failure is returned so the caller can observe the durability issue.
@@ -563,6 +584,7 @@ func (r *Runner) admitPulseWake(now time.Time, opp OpportunitySnapshot) error {
 
 	if err != nil {
 		r.log.Error("pulse wake cognition failed", map[string]any{"error": err})
+		return fmt.Errorf("pulse wake cognition: %w", err)
 	}
 	return nil
 }

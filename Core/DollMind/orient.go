@@ -23,16 +23,18 @@ import (
 //
 // Orientation is clean structured data with no embedded model identity.
 type Orientation struct {
-	Summary string `json:"summary"`
-	Matters bool   `json:"matters"`
-	Reason  string `json:"reason"`
+	Summary       string `json:"summary"`
+	Matters       bool   `json:"matters"`
+	Reason        string `json:"reason"`
+	NextCognition string `json:"next_cognition,omitempty"`
 }
 
 // orientationJSON is the strictly parsed JSON shape expected from model output.
 type orientationJSON struct {
-	Summary string `json:"summary"`
-	Matters bool   `json:"matters"`
-	Reason  string `json:"reason"`
+	Summary       string `json:"summary"`
+	Matters       bool   `json:"matters"`
+	Reason        string `json:"reason"`
+	NextCognition string `json:"next_cognition,omitempty"`
 }
 
 // buildOrientPrompt constructs the full orientation context from the
@@ -110,7 +112,7 @@ func buildOrientPrompt(state *dollstate.DollState, eventType events.Type, input 
 	parts = append(parts, eventLine)
 
 	// Task instruction — purpose "orientation"
-	parts = append(parts, `Your task is ORIENTATION: interpret what is happening, decide whether it matters (requires further planning), and explain why. Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"..."}`)
+	parts = append(parts, `Your task is ORIENTATION: interpret what is happening and explain why. Choose "reflect", "plan", or "none" as the appropriate next cognition; reflective pressure is an opportunity, never a command. Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"...","next_cognition":"plan"}`)
 
 	return strings.Join(parts, "\n\n")
 }
@@ -141,11 +143,15 @@ func parseOrientation(raw string) (*Orientation, error) {
 	if parsed.Reason == "" {
 		return nil, fmt.Errorf("orientation missing required field: reason")
 	}
+	if parsed.NextCognition != "" && parsed.NextCognition != "plan" && parsed.NextCognition != "reflect" && parsed.NextCognition != "none" {
+		return nil, fmt.Errorf("orientation has invalid next_cognition %q", parsed.NextCognition)
+	}
 
 	return &Orientation{
-		Summary: parsed.Summary,
-		Matters: parsed.Matters,
-		Reason:  parsed.Reason,
+		Summary:       parsed.Summary,
+		Matters:       parsed.Matters,
+		Reason:        parsed.Reason,
+		NextCognition: parsed.NextCognition,
 	}, nil
 }
 
@@ -195,6 +201,6 @@ func orientInstruction(eventType events.Type, input string) string {
 	} else if eventType != events.TypePulseSpontaneous {
 		parts = append(parts, "Event type: "+string(eventType)+"\nEvent: "+input)
 	}
-	parts = append(parts, `Your task is ORIENTATION: interpret what is happening, decide whether it matters (requires further planning), and explain why. Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"..."}`)
+	parts = append(parts, `Your task is ORIENTATION: interpret what is happening and explain why. Choose whether the appropriate next cognition is "reflect", "plan", or "none", regardless of whether the event is internal or external. Reflection is optional and never a mandatory escalation. Return ONLY valid JSON with no markdown formatting or code blocks around it. Use this exact format: {"summary":"...","matters":true,"reason":"...","next_cognition":"plan"}`)
 	return strings.Join(parts, "\n\n")
 }

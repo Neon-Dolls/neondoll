@@ -439,6 +439,7 @@ func run() int {
 		return 1
 	}
 	cognitionToolExecutor.SetPermissionResolutionNotifier(cognitionLifecycle)
+	cognitionToolExecutor.SetReflectionRequester(cognitionLifecycle)
 	packageService.SetProposalNotifier(cognitionLifecycle)
 	packageService.SetErrorReporter(func(err error) {
 		log.Warn("Package Source background operation failed", map[string]any{"error": err.Error()})
@@ -658,6 +659,9 @@ func run() int {
 			return cpStore.SavePulseCheckpoint(ctx, dollID, data)
 		}
 	}
+	cognitionToolExecutor.SetReflectionRecorder(pulseRunner, func(err error) {
+		log.Warn("reflective evidence persistence failed", map[string]any{"error": err.Error()})
+	})
 	if err := pulseRunner.Start(ctx); err != nil {
 		log.Error("pulse runner start error", map[string]any{"error": err.Error()})
 		return 1

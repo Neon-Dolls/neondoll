@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	skillCapability      = "core.skills"
-	skillOperationList   = "list"
-	skillOperationRead   = "read"
-	skillOperationAuthor = "author"
-	skillOperationRevise = "revise"
-	skillOperationRetire = "retire"
+	skillCapability               = "core.skills"
+	skillOperationList            = "list"
+	skillOperationRead            = "read"
+	skillOperationAuthor          = "author"
+	skillOperationRevise          = "revise"
+	skillOperationRetire          = "retire"
+	skillOperationRecordSelection = "record_selection"
 )
 
 func skillListTool() inference.Tool {

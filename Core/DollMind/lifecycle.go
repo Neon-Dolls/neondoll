@@ -55,6 +55,12 @@ func (l *Lifecycle) EnterPulseWake(ctx context.Context, wake pulse.PulseWake) er
 	return l.scheduler.EnterPulseWake(ctx, wake)
 }
 
+func (l *Lifecycle) EnterPulseWakeWithOutcome(ctx context.Context, wake pulse.PulseWake) (pulse.WakeOutcome, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.scheduler.EnterPulseWakeWithOutcome(ctx, wake)
+}
+
 // EnterReflection admits an independently initiated Reflection through the
 // same process-local cognition serialization used by Pulse and Intentions.
 func (l *Lifecycle) EnterReflection(ctx context.Context, signal ReflectionSignal) (*ReflectionOutcome, error) {
