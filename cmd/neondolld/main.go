@@ -179,12 +179,6 @@ func run() int {
 		defaults := config.Defaults()
 		cfg = &defaults
 	}
-	legacyIdentityResolver, err := config.NewExternalIdentityResolver(cfg.Core)
-	if err != nil {
-		log.Error("external identity resolver setup error", map[string]any{"error": err.Error()})
-		return 1
-	}
-
 	modelResolver, err := config.NewModelResolver(cfg.Inference)
 	if err != nil {
 		log.Error("invalid model configuration", map[string]any{"error": err.Error()})
@@ -251,7 +245,7 @@ func run() int {
 		log.Error("Peer identity service setup error", map[string]any{"error": err.Error()})
 		return 1
 	}
-	externalIdentityResolver, err := externalidentity.NewPeerResolver(peerService, legacyIdentityResolver)
+	externalIdentityResolver, err := externalidentity.NewPeerResolver(peerService)
 	if err != nil {
 		log.Error("Peer identity resolver setup error", map[string]any{"error": err.Error()})
 		return 1
@@ -279,10 +273,7 @@ func run() int {
 		log.Error("external identity reconciliation error", map[string]any{"error": "trusted participant service unavailable"})
 		return 1
 	}
-	configuredSources := make([]session.ParticipantSource, 0, len(cfg.Core.ExternalIdentities))
-	for _, mapping := range cfg.Core.ExternalIdentities {
-		configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: string(mapping.Identity.GatewayInstanceID), Platform: mapping.Identity.Platform, SubjectID: mapping.Identity.SubjectID, PrincipalID: string(mapping.Principal.ID)})
-	}
+	configuredSources := make([]session.ParticipantSource, 0)
 	peerIdentities, err := peerService.Identities(ctx)
 	if err != nil {
 		log.Error("Peer identity reconciliation error", map[string]any{"error": err.Error()})
@@ -502,7 +493,7 @@ func run() int {
 		return 1
 	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(ctx, coreServices, eventStore, permissionStore,
-		externalIdentityResolver, interactionRouter, actionPolicy,
+		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority(dollState.Owner.OwnerID)),
 		runtime.WithPermissionManager(permissionManager), runtime.WithPermissionResolutionHandler(cognitionToolExecutor))
 	if err != nil {
 		log.Error("Gateway runtime setup error", map[string]any{"error": err.Error()})

@@ -28,6 +28,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Gateway"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	ownercontrol "github.com/Neon-Dolls/neondoll/Core/OwnerControl"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -38,6 +39,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/DollNetwork"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 const (
@@ -452,11 +454,11 @@ func runPermissionRestart(ctx context.Context) error {
 	}
 	guard2 := body.NewGuard(registry2, body.NewRuleEvaluator(body.AuthorityRule{Doll: "lifecycle-doll", Body: target2.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
 	executor2 := dollmind.NewToolExecutor(registry2, guard2, policy, "lifecycle-doll", dollmind.WithPermissionRequests(requests2, "owner", time.Hour))
-	resolver, err := externalidentity.NewMemoryResolver(nil)
+	resolver, peerService, err := peerfixture.New(ctx, reopened, "lifecycle-doll")
 	if err != nil {
 		return err
 	}
-	services, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver))
+	services, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
 	}
@@ -465,7 +467,7 @@ func runPermissionRestart(ctx context.Context) error {
 		return err
 	}
 	productionRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver, router, policy,
-		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2))
+		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	if err != nil {
 		return err
 	}
@@ -490,18 +492,20 @@ func runCommunicationRestart(ctx context.Context) error {
 	}
 	defer os.RemoveAll(dir)
 	database := filepath.Join(dir, "core.db")
-	mapping := externalidentity.Mapping{Identity: externalidentity.Identity{GatewayInstanceID: "lifecycle-gateway", Platform: "acceptance", SubjectID: "owner"}, Principal: externalidentity.Principal{ID: "owner", Authority: externalidentity.AuthorityOwner}}
-	resolver, _ := externalidentity.NewMemoryResolver([]externalidentity.Mapping{mapping})
 	store, err := persistence.NewStore(database)
 	if err != nil {
 		return err
 	}
-	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver))
+	resolver, peerService, err := peerfixture.New(ctx, store, "lifecycle-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-lifecycle", Gateway: "lifecycle-gateway", Platform: "acceptance", Subject: "owner"})
+	if err != nil {
+		return err
+	}
+	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
 	}
 	router, _ := services.InteractionRouter(silentInteractionHandler{})
-	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default())
+	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	if err != nil {
 		return err
 	}
@@ -565,13 +569,20 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	defer reopened.Close()
-	resolver2, _ := externalidentity.NewMemoryResolver([]externalidentity.Mapping{mapping})
-	services2, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver2))
+	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll")
+	if err != nil {
+		return err
+	}
+	resolver2, err := externalidentity.NewPeerResolver(peerService2)
+	if err != nil {
+		return err
+	}
+	services2, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver2), coreruntime.WithPeerIdentityService(peerService2))
 	if err != nil {
 		return err
 	}
 	router2, _ := services2.InteractionRouter(silentInteractionHandler{})
-	runtime2, err := coreruntime.NewGatewayRuntime(ctx, services2, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver2, router2, actionpolicy.Default())
+	runtime2, err := coreruntime.NewGatewayRuntime(ctx, services2, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver2, router2, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	if err != nil {
 		return err
 	}

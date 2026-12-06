@@ -186,38 +186,62 @@ func (s *store) RevokePeerBinding(ctx context.Context, dollID, bindingID string,
 	return true, tx.Commit()
 }
 
-func (s *store) RecordPeerEvidence(ctx context.Context, dollID string, evidence peer.TransportEvidence) error {
+func (s *store) RecordPeerEvidence(ctx context.Context, dollID string, evidence peer.TransportEvidence) (peer.TransportEvidence, error) {
 	data, err := json.Marshal(evidence)
 	if err != nil {
-		return err
+		return peer.TransportEvidence{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return peer.TransportEvidence{}, err
 	}
 	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO peer_evidence(doll_id,evidence_id,evidence_json) VALUES(?,?,?)`, dollID, evidence.EvidenceID, data)
 	if err != nil {
-		return err
+		return peer.TransportEvidence{}, err
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return peer.TransportEvidence{}, err
 	}
 	if inserted == 0 {
 		var existingData []byte
 		if err := tx.QueryRowContext(ctx, `SELECT evidence_json FROM peer_evidence WHERE doll_id=? AND evidence_id=?`, dollID, evidence.EvidenceID).Scan(&existingData); err != nil {
-			return err
+			return peer.TransportEvidence{}, err
 		}
 		var existing peer.TransportEvidence
 		if err := json.Unmarshal(existingData, &existing); err != nil {
-			return err
+			return peer.TransportEvidence{}, err
 		}
 		if existing.GatewayInstance != evidence.GatewayInstance || existing.Transport != evidence.Transport || existing.AccountNamespace != evidence.AccountNamespace || existing.AccountSubject != evidence.AccountSubject || existing.DeviceID != evidence.DeviceID || existing.Method != evidence.Method {
-			return peer.ErrBindingConflict
+			return peer.TransportEvidence{}, peer.ErrBindingConflict
 		}
+		if evidence.AuthenticatedAt.After(existing.AuthenticatedAt) {
+			if _, err := tx.ExecContext(ctx, `UPDATE peer_evidence SET evidence_json=?, observed_at=? WHERE doll_id=? AND evidence_id=?`, data, evidence.AuthenticatedAt.Format(time.RFC3339Nano), dollID, evidence.EvidenceID); err != nil {
+				return peer.TransportEvidence{}, err
+			}
+			existing = evidence
+		}
+		evidence = existing
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return peer.TransportEvidence{}, err
+	}
+	return evidence, nil
+}
+
+func (s *store) LoadPeerEvidence(ctx context.Context, dollID, evidenceID string) (peer.TransportEvidence, error) {
+	var data []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT evidence_json FROM peer_evidence WHERE doll_id=? AND evidence_id=?`, dollID, evidenceID).Scan(&data); errors.Is(err, sql.ErrNoRows) {
+		return peer.TransportEvidence{}, peer.ErrIdentityNotFound
+	} else if err != nil {
+		return peer.TransportEvidence{}, err
+	}
+	var value peer.TransportEvidence
+	if err := json.Unmarshal(data, &value); err != nil {
+		return peer.TransportEvidence{}, err
+	}
+	return value, nil
 }
 
 func (s *store) ListPeerEvidence(ctx context.Context, dollID string) ([]peer.TransportEvidence, error) {

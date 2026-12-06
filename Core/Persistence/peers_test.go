@@ -16,106 +16,173 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func openPeerStore(t *testing.T, path string) (persistence.Store, *peer.Service) {
+func open(t *testing.T, path, dollID string) (persistence.Store, *peer.Service) {
 	t.Helper()
 	store, err := persistence.NewStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := dollstate.NewDollState()
-	state.Identity = dollstate.Identity{DollID: "doll-a", CanonicalName: "A"}
-	if err := store.SaveDoll(context.Background(), &state); err != nil {
-		store.Close()
-		t.Fatal(err)
+	if _, err = store.LoadDoll(context.Background(), dollID); err != nil {
+		state := dollstate.NewDollState()
+		state.Identity = dollstate.Identity{DollID: dollID, CanonicalName: dollID}
+		if err = store.SaveDoll(context.Background(), &state); err != nil {
+			t.Fatal(err)
+		}
 	}
-	service, err := peer.NewService(store.(peer.Store), "doll-a")
+	service, err := peer.NewService(store.(peer.Store), dollID)
 	if err != nil {
-		store.Close()
 		t.Fatal(err)
 	}
 	return store, service
 }
-
-func peerIdentity(id string) peer.Identity {
-	return peer.Identity{SchemaVersion: peer.SchemaVersion, ID: peer.ID(id), CreatedAt: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)}
+func identity(id string) peer.Identity {
+	return peer.Identity{SchemaVersion: peer.SchemaVersion, ID: peer.ID(id), CreatedAt: time.Now().UTC()}
 }
-
-func peerBinding(id, peerID, gateway, subject string) peer.Binding {
-	now := time.Now().UTC().Add(-time.Minute)
-	fresh := now.Add(24 * time.Hour)
-	return peer.Binding{SchemaVersion: peer.SchemaVersion, BindingID: id, PeerID: peer.ID(peerID),
-		Claim:        peer.Claim{Namespace: "telegram", Subject: subject},
-		Evidence:     peer.TransportEvidence{EvidenceID: "evidence-" + id, GatewayInstance: gateway, Transport: "gateway", AccountNamespace: "telegram", AccountSubject: subject, Method: "trusted_gateway_account", AuthenticatedAt: now, FreshUntil: &fresh},
-		Verification: peer.Verification{Method: "explicit_binding", Scope: []string{peer.ScopeConversation}, Assurance: peer.AssuranceAccount, VerifiedAt: now, FreshUntil: &fresh, Provenance: "test-ceremony"}}
-}
-
-func observed(gateway, subject string) peer.TransportEvidence {
-	return peer.TransportEvidence{EvidenceID: "observed-" + gateway + "-" + subject, GatewayInstance: gateway, Transport: "gateway", AccountNamespace: "telegram", AccountSubject: subject, Method: "trusted_gateway_account", AuthenticatedAt: time.Now().UTC()}
-}
-
-func TestPeerIdentityBindingsSurviveRestartAndRemainGatewayIsolated(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "core.db")
-	store, service := openPeerStore(t, path)
-	if err := service.Establish(context.Background(), peerIdentity("peer-1"), peerBinding("b1", "peer-1", "gateway-a", "42")); err != nil {
+func observe(t *testing.T, s *peer.Service, gateway, subject string) peer.TransportEvidence {
+	t.Helper()
+	e, err := s.ObserveGateway(context.Background(), gateway, "telegram", subject, time.Now().UTC())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.Bind(context.Background(), peerBinding("b2", "peer-1", "gateway-b", "99")); err != nil {
+	return e
+}
+func establish(t *testing.T, s *peer.Service, id, binding, gateway, subject string) peer.Binding {
+	t.Helper()
+	e := observe(t, s, gateway, subject)
+	b, err := s.Establish(context.Background(), identity(id), peer.BindingRequest{BindingID: binding, PeerID: peer.ID(id), EvidenceID: e.EvidenceID})
+	if err != nil {
 		t.Fatal(err)
+	}
+	return b
+}
+
+func TestTrustedEvidenceDerivedBindingSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := open(t, path, "doll")
+	first := establish(t, service, "peer", "a", "gateway-a", "42")
+	e := observe(t, service, "gateway-b", "99")
+	second, err := service.Bind(context.Background(), peer.BindingRequest{BindingID: "b", PeerID: "peer", EvidenceID: e.EvidenceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.PeerID != second.PeerID || first.Evidence.AccountSubject == second.Evidence.AccountSubject {
+		t.Fatal("bindings did not share stable Peer identity")
 	}
 	store.Close()
-
-	store, service = openPeerStore(t, path)
+	store, service = open(t, path, "doll")
 	defer store.Close()
-	for _, ev := range []peer.TransportEvidence{observed("gateway-a", "42"), observed("gateway-b", "99")} {
-		resolution, err := service.Resolve(context.Background(), ev, peer.ScopeConversation, peer.AssuranceAccount)
-		if err != nil || resolution.Status != peer.ResolutionVerified || resolution.PeerID != "peer-1" {
-			t.Fatalf("resolution = %+v, %v", resolution, err)
+	for _, item := range []struct{ g, s string }{{"gateway-a", "42"}, {"gateway-b", "99"}} {
+		e := observe(t, service, item.g, item.s)
+		r, err := service.Resolve(context.Background(), e, peer.ScopeConversation, peer.AssuranceAccount)
+		if err != nil || r.Status != peer.ResolutionVerified || r.PeerID != "peer" {
+			t.Fatalf("resolution=%+v err=%v", r, err)
 		}
 	}
-	resolution, err := service.Resolve(context.Background(), observed("gateway-other", "42"), peer.ScopeConversation, peer.AssuranceAccount)
-	if err != nil || resolution.Status != peer.ResolutionUnknown {
-		t.Fatalf("cross-gateway resolution = %+v, %v", resolution, err)
+}
+
+func TestBindingRejectsFabricatedEvidenceAndAssuranceAtomically(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+	defer store.Close()
+	_, err := service.Establish(context.Background(), identity("fabricated"), peer.BindingRequest{BindingID: "bad", PeerID: "fabricated", EvidenceID: "invented"})
+	if !errors.Is(err, peer.ErrIdentityNotFound) {
+		t.Fatalf("fabricated evidence: %v", err)
+	}
+	if _, err = service.Identity(context.Background(), "fabricated"); !errors.Is(err, peer.ErrIdentityNotFound) {
+		t.Fatalf("partial identity persisted: %v", err)
+	}
+	e := observe(t, service, "gateway", "42")
+	_, err = service.Establish(context.Background(), identity("elevated"), peer.BindingRequest{BindingID: "elevated", PeerID: "elevated", EvidenceID: e.EvidenceID, RequestedAssurance: peer.AssuranceReverified})
+	if !errors.Is(err, peer.ErrInsufficientAssurance) {
+		t.Fatalf("elevated evidence: %v", err)
 	}
 }
 
-func TestUnknownEvidenceIsDurableButDoesNotCreatePeer(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
+func TestEvidenceRefreshIsMonotonicAndDoesNotRenewBinding(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
 	defer store.Close()
-	ev := observed("gateway-a", "unknown")
-	if err := service.Observe(context.Background(), ev); err != nil {
+	base := time.Now().UTC().Add(-time.Hour)
+	first, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", base)
+	if err != nil {
 		t.Fatal(err)
 	}
-	resolution, err := service.Resolve(context.Background(), ev, peer.ScopeConversation, peer.AssuranceAccount)
-	if err != nil || resolution.Status != peer.ResolutionUnknown || resolution.PeerID != "" {
-		t.Fatalf("resolution=%+v err=%v", resolution, err)
+	binding, err := service.Establish(context.Background(), identity("peer"), peer.BindingRequest{BindingID: "binding", PeerID: "peer", EvidenceID: first.EvidenceID})
+	if err != nil {
+		t.Fatal(err)
 	}
-	identities, _ := service.Identities(context.Background())
-	if len(identities) != 0 {
-		t.Fatalf("unknown created identities: %+v", identities)
+	latest, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", base.Add(30*time.Minute))
+	if err != nil {
+		t.Fatal(err)
 	}
-	evidence, _ := service.Evidence(context.Background())
-	if len(evidence) != 1 || evidence[0].EvidenceID != ev.EvidenceID {
-		t.Fatalf("evidence=%+v", evidence)
+	if !latest.AuthenticatedAt.Equal(base.Add(30 * time.Minute)) {
+		t.Fatalf("latest=%v", latest.AuthenticatedAt)
+	}
+	older, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", base.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !older.AuthenticatedAt.Equal(latest.AuthenticatedAt) {
+		t.Fatalf("older regressed observation: %v", older.AuthenticatedAt)
+	}
+	stored, err := store.(peer.Store).LoadPeerBinding(context.Background(), "doll", "binding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Verification.VerifiedAt.Equal(binding.Verification.VerifiedAt) || !stored.Verification.FreshUntil.Equal(*binding.Verification.FreshUntil) {
+		t.Fatal("ordinary observation renewed binding verification")
 	}
 }
 
-func TestConcurrentBindingConflictDoesNotReassignIdentity(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
+func TestRevocationCannotBeReactivatedByObservation(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
 	defer store.Close()
-	for _, id := range []string{"peer-a", "peer-b"} {
-		if err := service.Create(context.Background(), peerIdentity(id)); err != nil {
+	binding := establish(t, service, "peer", "binding", "gateway", "42")
+	if err := service.Revoke(context.Background(), binding.BindingID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	e := observe(t, service, "gateway", "42")
+	r, err := service.Resolve(context.Background(), e, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || r.Status != peer.ResolutionUnknown {
+		t.Fatalf("resolution=%+v err=%v", r, err)
+	}
+}
+
+func TestGatewayAndDollIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, first := open(t, path, "doll-a")
+	defer store.Close()
+	establish(t, first, "peer", "binding", "gateway-a", "42")
+	_, second := open(t, path, "doll-b")
+	for _, tc := range []struct {
+		s *peer.Service
+		g string
+	}{{first, "gateway-b"}, {second, "gateway-a"}} {
+		e := observe(t, tc.s, tc.g, "42")
+		r, err := tc.s.Resolve(context.Background(), e, peer.ScopeConversation, peer.AssuranceAccount)
+		if err != nil || r.Status != peer.ResolutionUnknown {
+			t.Fatalf("isolation=%+v err=%v", r, err)
+		}
+	}
+}
+
+func TestConcurrentBindingConflict(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+	defer store.Close()
+	for _, id := range []string{"a", "b"} {
+		if err := service.Create(context.Background(), identity(id)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	e := observe(t, service, "gateway", "42")
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
-	for _, id := range []string{"peer-a", "peer-b"} {
+	for _, id := range []string{"a", "b"} {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
 			<-start
-			errs <- service.Bind(context.Background(), peerBinding("binding-"+id, id, "gateway", "same"))
+			_, err := service.Bind(context.Background(), peer.BindingRequest{BindingID: "binding-" + id, PeerID: peer.ID(id), EvidenceID: e.EvidenceID})
+			errs <- err
 		}(id)
 	}
 	close(start)
@@ -134,135 +201,44 @@ func TestConcurrentBindingConflictDoesNotReassignIdentity(t *testing.T) {
 	if success != 1 || conflict != 1 {
 		t.Fatalf("success=%d conflict=%d", success, conflict)
 	}
-	resolution, err := service.Resolve(context.Background(), observed("gateway", "same"), peer.ScopeConversation, peer.AssuranceAccount)
-	if err != nil || resolution.Status != peer.ResolutionVerified {
-		t.Fatalf("resolution=%+v err=%v", resolution, err)
-	}
 }
 
-func TestPeerEstablishmentRollsBackOnBindingPersistenceFailure(t *testing.T) {
+func TestAtomicEstablishmentRollback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "core.db")
-	store, service := openPeerStore(t, path)
+	store, service := open(t, path, "doll")
 	defer store.Close()
+	e := observe(t, service, "gateway", "42")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec(`CREATE TRIGGER reject_peer_binding BEFORE INSERT ON peer_bindings BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+	if _, err = db.Exec(`CREATE TRIGGER reject_binding BEFORE INSERT ON peer_bindings BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err = service.Establish(context.Background(), peerIdentity("peer-fail"), peerBinding("fail", "peer-fail", "gateway", "42")); err == nil {
-		t.Fatal("establishment unexpectedly succeeded")
+	_, err = service.Establish(context.Background(), identity("peer"), peer.BindingRequest{BindingID: "binding", PeerID: "peer", EvidenceID: e.EvidenceID})
+	if err == nil {
+		t.Fatal("unexpected success")
 	}
-	if _, err = service.Identity(context.Background(), "peer-fail"); !errors.Is(err, peer.ErrIdentityNotFound) {
-		t.Fatalf("identity published after rollback: %v", err)
+	if _, err = service.Identity(context.Background(), "peer"); !errors.Is(err, peer.ErrIdentityNotFound) {
+		t.Fatalf("identity survived rollback: %v", err)
 	}
 }
 
-func TestPeerRevocationFreshnessAndScope(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
+func TestCanonicalResolverHasNoFallbackAndIgnoresClaims(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
 	defer store.Close()
-	binding := peerBinding("binding", "peer", "gateway", "42")
-	if err := service.Establish(context.Background(), peerIdentity("peer"), binding); err != nil {
-		t.Fatal(err)
-	}
-	if result, err := service.Resolve(context.Background(), observed("gateway", "42"), "authority", peer.AssuranceAccount); err != nil || result.Status != peer.ResolutionUnknown {
-		t.Fatalf("scope result=%+v err=%v", result, err)
-	}
-	if err := service.Revoke(context.Background(), "binding", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if result, err := service.Resolve(context.Background(), observed("gateway", "42"), peer.ScopeConversation, peer.AssuranceAccount); err != nil || result.Status != peer.ResolutionUnknown {
-		t.Fatalf("revoked result=%+v err=%v", result, err)
-	}
-	legacy, _ := externalidentity.NewMemoryResolver(nil)
-	directory, _ := externalidentity.NewPeerResolver(service, legacy)
-	if _, err := directory.LookupPrincipal(context.Background(), "peer"); !errors.Is(err, externalidentity.ErrUnmapped) {
-		t.Fatalf("revoked Peer remained routable: %v", err)
-	}
-}
-
-func TestStaleBindingDoesNotResolve(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
-	defer store.Close()
-	binding := peerBinding("stale", "peer", "gateway", "42")
-	authenticated := time.Now().UTC().Add(-2 * time.Hour)
-	expired := authenticated.Add(time.Hour)
-	binding.Evidence.AuthenticatedAt, binding.Evidence.FreshUntil = authenticated, &expired
-	binding.Verification.VerifiedAt, binding.Verification.FreshUntil = authenticated, &expired
-	if err := service.Establish(context.Background(), peerIdentity("peer"), binding); err != nil {
-		t.Fatal(err)
-	}
-	result, err := service.Resolve(context.Background(), observed("gateway", "42"), peer.ScopeConversation, peer.AssuranceAccount)
-	if err != nil || result.Status != peer.ResolutionUnknown {
-		t.Fatalf("stale result=%+v err=%v", result, err)
-	}
-}
-
-func TestPeerIdentityIsDollScoped(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "core.db")
-	store, first := openPeerStore(t, path)
-	defer store.Close()
-	secondState := dollstate.NewDollState()
-	secondState.Identity = dollstate.Identity{DollID: "doll-b", CanonicalName: "B"}
-	if err := store.SaveDoll(context.Background(), &secondState); err != nil {
-		t.Fatal(err)
-	}
-	second, err := peer.NewService(store.(peer.Store), "doll-b")
+	resolver, err := externalidentity.NewPeerResolver(service)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Establish(context.Background(), peerIdentity("peer"), peerBinding("a", "peer", "gateway", "42")); err != nil {
-		t.Fatal(err)
+	_, err = resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "unknown"}, Claims: map[string]string{"peer_id": "forged", "role": "primary"}})
+	if !errors.Is(err, externalidentity.ErrUnmapped) {
+		t.Fatalf("unknown resolved: %v", err)
 	}
-	result, err := second.Resolve(context.Background(), observed("gateway", "42"), peer.ScopeConversation, peer.AssuranceAccount)
-	if err != nil || result.Status != peer.ResolutionUnknown {
-		t.Fatalf("cross-Doll resolution=%+v err=%v", result, err)
-	}
-}
-
-func TestDurablePeerResolverPreservesLegacyAuthorityWithoutPromotion(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
-	defer store.Close()
-	if err := service.Establish(context.Background(), peerIdentity("peer"), peerBinding("binding", "peer", "gateway", "42")); err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "owner"}, Principal: externalidentity.Principal{ID: "legacy-owner", Authority: externalidentity.AuthorityOwner}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolver, err := externalidentity.NewPeerResolver(service, legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	principal, err := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}, Claims: map[string]string{"peer_id": "forged", "role": "primary_peer"}})
-	if err != nil || principal.ID != "peer" || principal.Authority != externalidentity.AuthorityPeer {
-		t.Fatalf("peer principal=%+v err=%v", principal, err)
-	}
-	repeated, repeatErr := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}})
-	if repeatErr != nil || repeated != principal {
-		t.Fatalf("repeated principal=%+v err=%v", repeated, repeatErr)
-	}
-	owner, err := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "owner"}})
-	if err != nil || owner.Authority != externalidentity.AuthorityOwner {
-		t.Fatalf("legacy owner=%+v err=%v", owner, err)
-	}
-	if identities, _ := service.Identities(context.Background()); len(identities) != 1 {
-		t.Fatalf("legacy owner promoted to Peer: %+v", identities)
-	}
-}
-
-func TestDurablePeerCannotAliasLegacyOwnerPrincipal(t *testing.T) {
-	store, service := openPeerStore(t, filepath.Join(t.TempDir(), "core.db"))
-	defer store.Close()
-	if err := service.Establish(context.Background(), peerIdentity("same-id"), peerBinding("binding", "same-id", "gateway", "42")); err != nil {
-		t.Fatal(err)
-	}
-	legacy, _ := externalidentity.NewMemoryResolver([]externalidentity.Mapping{{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "owner"}, Principal: externalidentity.Principal{ID: "same-id", Authority: externalidentity.AuthorityOwner}}})
-	resolver, _ := externalidentity.NewPeerResolver(service, legacy)
-	_, err := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}})
-	if !errors.Is(err, externalidentity.ErrInvalidMapping) {
-		t.Fatalf("principal namespace collision was accepted: %v", err)
+	establish(t, service, "peer", "binding", "gateway", "42")
+	p, err := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}, Claims: map[string]string{"peer_id": "other"}})
+	if err != nil || p.ID != "peer" || p.Assurance != peer.AssuranceAccount {
+		t.Fatalf("principal=%+v err=%v", p, err)
 	}
 }

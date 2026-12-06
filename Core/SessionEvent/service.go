@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/google/uuid"
 )
@@ -52,34 +54,40 @@ func (realClock) Now() time.Time { return time.Now() }
 type Service struct {
 	store        Store
 	sessions     session.Service
-	participants session.ParticipantService
+	participants session.TrustedParticipantService
+	routes       externalidentity.PrincipalDirectory
 	transport    Transport
 	clock        Clock
 }
 
-func New(store Store, sessions session.Service, participants session.ParticipantService, transport Transport) (*Service, error) {
-	return NewWithClock(store, sessions, participants, transport, realClock{})
+func New(store Store, sessions session.Service, participants session.ParticipantService, transport Transport, routes externalidentity.PrincipalDirectory) (*Service, error) {
+	return NewWithClock(store, sessions, participants, transport, routes, realClock{})
 }
 
-func NewWithClock(store Store, sessions session.Service, participants session.ParticipantService, transport Transport, clock Clock) (*Service, error) {
-	if store == nil || sessions == nil || participants == nil || transport == nil || clock == nil {
+func NewWithClock(store Store, sessions session.Service, participants session.ParticipantService, transport Transport, routes externalidentity.PrincipalDirectory, clock Clock) (*Service, error) {
+	trusted, ok := participants.(session.TrustedParticipantService)
+	if store == nil || sessions == nil || !ok || transport == nil || routes == nil || clock == nil {
 		return nil, ErrTransportUnavailable
 	}
-	return &Service{store: store, sessions: sessions, participants: participants, transport: transport, clock: clock}, nil
+	return &Service{store: store, sessions: sessions, participants: trusted, transport: transport, routes: routes, clock: clock}, nil
 }
 
 func (s *Service) Emit(ctx context.Context, event Event, targetPrincipalID string) (*Delivery, error) {
-	return s.emit(ctx, event, targetPrincipalID, "")
+	return s.emit(ctx, event, targetPrincipalID, "", nil)
+}
+
+func (s *Service) EmitToRoute(ctx context.Context, event Event, targetPrincipalID string, route *session.ParticipantSource) (*Delivery, error) {
+	return s.emit(ctx, event, targetPrincipalID, "", route)
 }
 
 func (s *Service) EmitPermission(ctx context.Context, event Event, targetPrincipalID, requestID string) (*Delivery, error) {
 	if strings.TrimSpace(requestID) == "" || event.Type != TypePermissionRequested || event.Correlation.RequestID != requestID {
 		return nil, ErrInvalidEvent
 	}
-	return s.emit(ctx, event, targetPrincipalID, requestID)
+	return s.emit(ctx, event, targetPrincipalID, requestID, nil)
 }
 
-func (s *Service) emit(ctx context.Context, event Event, targetPrincipalID, requestID string) (*Delivery, error) {
+func (s *Service) emit(ctx context.Context, event Event, targetPrincipalID, requestID string, route *session.ParticipantSource) (*Delivery, error) {
 	if err := event.Validate(); err != nil {
 		return nil, err
 	}
@@ -88,18 +96,13 @@ func (s *Service) emit(ctx context.Context, event Event, targetPrincipalID, requ
 		return nil, ErrSessionUnavailable
 	}
 	if targetPrincipalID != "" {
-		eligible := false
-		bindings, listErr := s.participants.ListParticipants(ctx, event.SessionID)
-		if listErr != nil {
-			return nil, listErr
+		var routeErr error
+		if route == nil {
+			route, routeErr = s.selectRoute(ctx, event.SessionID, resolved.Owner, targetPrincipalID)
+		} else {
+			routeErr = s.validateRoute(ctx, resolved.Owner, targetPrincipalID, *route)
 		}
-		for _, binding := range bindings {
-			if binding.PrincipalID == targetPrincipalID {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
+		if routeErr != nil {
 			return nil, ErrRecipientUnavailable
 		}
 	}
@@ -108,7 +111,7 @@ func (s *Service) emit(ctx context.Context, event Event, targetPrincipalID, requ
 		event.ID = uuid.NewString()
 	}
 	delivery := &Delivery{ID: uuid.NewString(), Event: event, TargetPrincipalID: targetPrincipalID, Owner: resolved.Owner,
-		Status: DeliveryPending, CreatedAt: now, UpdatedAt: now}
+		Route: route, Status: DeliveryPending, CreatedAt: now, UpdatedAt: now}
 	var createErr error
 	if requestID == "" {
 		createErr = s.store.CreateDelivery(ctx, delivery)
@@ -167,18 +170,7 @@ func (s *Service) attempt(ctx context.Context, delivery *Delivery) (*Delivery, e
 		return updated, ErrSessionUnavailable
 	}
 	if delivery.TargetPrincipalID != "" {
-		bindings, listErr := s.participants.ListParticipants(ctx, delivery.Event.SessionID)
-		if listErr != nil {
-			return s.recordAttempt(ctx, delivery, listErr, false)
-		}
-		eligible := false
-		for _, binding := range bindings {
-			if binding.PrincipalID == delivery.TargetPrincipalID {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
+		if delivery.Route == nil || s.validateRoute(ctx, delivery.Owner, delivery.TargetPrincipalID, *delivery.Route) != nil {
 			return s.recordAttempt(ctx, delivery, ErrRecipientUnavailable, true)
 		}
 	}
@@ -190,6 +182,45 @@ func (s *Service) attempt(ctx context.Context, delivery *Delivery) (*Delivery, e
 		return nil, err
 	}
 	return updated, nil
+}
+
+func (s *Service) selectRoute(ctx context.Context, sessionID session.ID, owner session.Owner, principalID string) (*session.ParticipantSource, error) {
+	sources, err := s.participants.ListParticipantSources(ctx, sessionID, principalID)
+	if err != nil {
+		return nil, err
+	}
+	for index := range sources {
+		if s.validateRoute(ctx, owner, principalID, sources[index]) == nil {
+			route := sources[index]
+			return &route, nil
+		}
+	}
+	return nil, ErrRecipientUnavailable
+}
+
+func (s *Service) validateRoute(ctx context.Context, owner session.Owner, principalID string, route session.ParticipantSource) error {
+	if owner.Kind != session.OwnerGateway || route.GatewayInstanceID != owner.InstanceID || route.PrincipalID != principalID {
+		return ErrRecipientUnavailable
+	}
+	sources, err := s.participants.ListParticipantSources(ctx, route.SessionID, principalID)
+	if err != nil {
+		return ErrRecipientUnavailable
+	}
+	found := false
+	for _, current := range sources {
+		if current == route {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ErrRecipientUnavailable
+	}
+	identity := externalidentity.Identity{GatewayInstanceID: externalidentity.GatewayInstanceID(route.GatewayInstanceID), Platform: route.Platform, SubjectID: route.SubjectID}
+	if err := s.routes.ValidateRoute(ctx, identity, externalidentity.PrincipalID(principalID), peer.ScopeConversation, peer.AssuranceAccount); err != nil {
+		return ErrRecipientUnavailable
+	}
+	return nil
 }
 
 func (s *Service) recordAttempt(ctx context.Context, delivery *Delivery, attemptErr error, terminal bool) (*Delivery, error) {

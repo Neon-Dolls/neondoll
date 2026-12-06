@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// Store is the durable, Doll-scoped persistence boundary for recognized Peer
-// identities. Identity state is canonical Core state, not Memory Provider data.
 type Store interface {
 	CreatePeerIdentity(context.Context, string, Identity) error
 	CreatePeerIdentityWithBinding(context.Context, string, Identity, Binding) error
@@ -19,32 +17,24 @@ type Store interface {
 	ListPeerBindings(context.Context, string, ID) ([]Binding, error)
 	ResolvePeerBinding(context.Context, string, TransportEvidence) (Binding, error)
 	RevokePeerBinding(context.Context, string, string, time.Time) (bool, error)
-	RecordPeerEvidence(context.Context, string, TransportEvidence) error
+	RecordPeerEvidence(context.Context, string, TransportEvidence) (TransportEvidence, error)
+	LoadPeerEvidence(context.Context, string, string) (TransportEvidence, error)
 	ListPeerEvidence(context.Context, string) ([]TransportEvidence, error)
 }
 
-// Observe durably records evidence established by a trusted boundary. It does
-// not recognize a Peer or create a relationship.
-func (s *Service) Observe(ctx context.Context, evidence TransportEvidence) error {
-	if s == nil || validateEvidence(evidence) != nil {
-		return ErrInvalidIdentity
-	}
-	return s.store.RecordPeerEvidence(ctx, s.dollID, evidence)
-}
-
-func (s *Service) Evidence(ctx context.Context) ([]TransportEvidence, error) {
-	if s == nil {
-		return nil, ErrInvalidIdentity
-	}
-	return s.store.ListPeerEvidence(ctx, s.dollID)
-}
-
-// Service activates the portable identity contracts for one Doll. It owns no
-// relationship or authority state and does not infer identities from claims.
 type Service struct {
 	store  Store
 	dollID string
 	clock  func() time.Time
+}
+
+type BindingRequest struct {
+	BindingID          string
+	PeerID             ID
+	EvidenceID         string
+	DisplayName        string
+	Scope              []string
+	RequestedAssurance Assurance
 }
 
 func NewService(store Store, dollID string) (*Service, error) {
@@ -61,20 +51,89 @@ func (s *Service) Create(ctx context.Context, identity Identity) error {
 	return s.store.CreatePeerIdentity(ctx, s.dollID, identity)
 }
 
-// Establish atomically publishes a new identity and its first verified
-// binding. A failed write cannot expose either half of the operation.
-func (s *Service) Establish(ctx context.Context, identity Identity, binding Binding) error {
-	if s == nil || identity.Validate() != nil || binding.Validate() != nil || identity.ID != binding.PeerID {
-		return ErrInvalidIdentity
+// ObserveGateway is called only from authenticated Gateway ingress. It creates
+// a stable evidence reference and refreshes only the latest account-level
+// authentication observation; it never changes a Binding or its assurance.
+func (s *Service) ObserveGateway(ctx context.Context, gateway, platform, subject string, at time.Time) (TransportEvidence, error) {
+	if s == nil || strings.TrimSpace(gateway) == "" || strings.TrimSpace(platform) == "" || strings.TrimSpace(subject) == "" || at.IsZero() {
+		return TransportEvidence{}, ErrInvalidIdentity
 	}
-	return s.store.CreatePeerIdentityWithBinding(ctx, s.dollID, identity, binding)
+	at = at.UTC()
+	fresh := at.Add(DefaultAccountEvidenceTTL)
+	evidence := TransportEvidence{EvidenceID: GatewayEvidenceID(gateway, platform, subject), GatewayInstance: strings.TrimSpace(gateway), Transport: "gateway", AccountNamespace: strings.TrimSpace(platform), AccountSubject: strings.TrimSpace(subject), Method: EvidenceMethodGatewayAccount, AuthenticatedAt: at, FreshUntil: &fresh}
+	return s.store.RecordPeerEvidence(ctx, s.dollID, evidence)
 }
 
-func (s *Service) Bind(ctx context.Context, binding Binding) error {
-	if s == nil || binding.Validate() != nil {
-		return ErrInvalidIdentity
+func (s *Service) Evidence(ctx context.Context) ([]TransportEvidence, error) {
+	if s == nil {
+		return nil, ErrInvalidIdentity
 	}
-	return s.store.CreatePeerBinding(ctx, s.dollID, binding)
+	return s.store.ListPeerEvidence(ctx, s.dollID)
+}
+
+// Establish atomically publishes a new identity and a Binding derived from a
+// previously observed trusted evidence record.
+func (s *Service) Establish(ctx context.Context, identity Identity, request BindingRequest) (Binding, error) {
+	if s == nil || identity.Validate() != nil || identity.ID != request.PeerID {
+		return Binding{}, ErrInvalidIdentity
+	}
+	binding, err := s.bindingFromEvidence(ctx, request)
+	if err != nil {
+		return Binding{}, err
+	}
+	if err = s.store.CreatePeerIdentityWithBinding(ctx, s.dollID, identity, binding); err != nil {
+		return Binding{}, err
+	}
+	return binding, nil
+}
+
+func (s *Service) Bind(ctx context.Context, request BindingRequest) (Binding, error) {
+	if s == nil {
+		return Binding{}, ErrInvalidIdentity
+	}
+	binding, err := s.bindingFromEvidence(ctx, request)
+	if err != nil {
+		return Binding{}, err
+	}
+	if err = s.store.CreatePeerBinding(ctx, s.dollID, binding); err != nil {
+		return Binding{}, err
+	}
+	return binding, nil
+}
+
+func (s *Service) bindingFromEvidence(ctx context.Context, request BindingRequest) (Binding, error) {
+	if strings.TrimSpace(request.BindingID) == "" || !validID(request.PeerID) || strings.TrimSpace(request.EvidenceID) == "" {
+		return Binding{}, ErrInvalidIdentity
+	}
+	evidence, err := s.store.LoadPeerEvidence(ctx, s.dollID, request.EvidenceID)
+	if err != nil {
+		return Binding{}, err
+	}
+	now := s.clock()
+	if evidence.Method != EvidenceMethodGatewayAccount || evidence.AuthenticatedAt.After(now) || evidence.FreshUntil == nil || !evidence.FreshUntil.After(now) {
+		return Binding{}, ErrInsufficientAssurance
+	}
+	requested := request.RequestedAssurance
+	if requested == "" {
+		requested = AssuranceAccount
+	}
+	if requested != AssuranceAccount {
+		return Binding{}, ErrInsufficientAssurance
+	}
+	scope := request.Scope
+	if len(scope) == 0 {
+		scope = []string{ScopeConversation}
+	}
+	if len(scope) != 1 || scope[0] != ScopeConversation {
+		return Binding{}, ErrInsufficientAssurance
+	}
+	binding := Binding{SchemaVersion: SchemaVersion, BindingID: strings.TrimSpace(request.BindingID), PeerID: request.PeerID,
+		Claim: Claim{Namespace: evidence.AccountNamespace, Subject: evidence.AccountSubject, DisplayName: strings.TrimSpace(request.DisplayName)}, Evidence: evidence,
+		Verification: Verification{Method: VerificationMethodRecognition, Scope: scope, Assurance: AssuranceAccount, VerifiedAt: now, FreshUntil: evidence.FreshUntil, Provenance: "observed-evidence:" + evidence.EvidenceID}}
+	if err := binding.Validate(); err != nil {
+		return Binding{}, err
+	}
+	return binding, nil
 }
 
 func (s *Service) Revoke(ctx context.Context, bindingID string, at time.Time) error {
@@ -97,14 +156,12 @@ func (s *Service) Identity(ctx context.Context, id ID) (Identity, error) {
 	}
 	return s.store.LoadPeerIdentity(ctx, s.dollID, id)
 }
-
 func (s *Service) Identities(ctx context.Context) ([]Identity, error) {
 	if s == nil {
 		return nil, ErrInvalidIdentity
 	}
 	return s.store.ListPeerIdentities(ctx, s.dollID)
 }
-
 func (s *Service) Bindings(ctx context.Context, id ID) ([]Binding, error) {
 	if s == nil || !validID(id) {
 		return nil, ErrInvalidIdentity
@@ -112,8 +169,6 @@ func (s *Service) Bindings(ctx context.Context, id ID) ([]Binding, error) {
 	return s.store.ListPeerBindings(ctx, s.dollID, id)
 }
 
-// Resolve recognizes only exact authenticated transport evidence. Payload
-// claims are intentionally absent from this API.
 func (s *Service) Resolve(ctx context.Context, evidence TransportEvidence, scope string, assurance Assurance) (Resolution, error) {
 	if s == nil || validateEvidence(evidence) != nil || strings.TrimSpace(scope) == "" {
 		return Resolution{}, ErrInvalidIdentity
@@ -125,8 +180,7 @@ func (s *Service) Resolve(ctx context.Context, evidence TransportEvidence, scope
 	if err != nil {
 		return Resolution{}, err
 	}
-	now := s.clock()
-	if !binding.AuthorizesEvidence(now, scope, assurance) {
+	if !binding.AuthorizesEvidence(s.clock(), scope, assurance) {
 		return Resolution{Status: ResolutionUnknown, Evidence: evidence}, nil
 	}
 	return Resolution{Status: ResolutionVerified, PeerID: binding.PeerID, Evidence: binding.Evidence, Binding: &binding}, nil

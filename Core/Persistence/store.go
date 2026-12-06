@@ -415,6 +415,13 @@ func createSchema(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("interaction_session_event_deliveries table: %v", err)
 	}
+	if exists, inspectErr := columnExists(db, "interaction_session_event_deliveries", "route_json"); inspectErr != nil {
+		return inspectErr
+	} else if !exists {
+		if _, alterErr := db.Exec(`ALTER TABLE interaction_session_event_deliveries ADD COLUMN route_json TEXT NOT NULL DEFAULT ''`); alterErr != nil {
+			return alterErr
+		}
+	}
 
 	// Core 5 permission requests are Core-owned durable decisions. Continuation
 	// state is stored on the same record; it is not a second action registry.

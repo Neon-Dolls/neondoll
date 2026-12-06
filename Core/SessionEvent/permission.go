@@ -18,16 +18,33 @@ type PermissionBridge struct {
 	participants session.ParticipantService
 	delivery     *Service
 	resolution   permissionrequest.ResolutionHandler
+	authority    PermissionDecisionAuthority
 }
 
-func NewPermissionBridge(requests *permissionrequest.Manager, principals externalidentity.PrincipalResolver, sessions session.Service, participants session.ParticipantService, delivery *Service, resolution ...permissionrequest.ResolutionHandler) (*PermissionBridge, error) {
-	if requests == nil || principals == nil || sessions == nil || participants == nil || delivery == nil {
+type PermissionDecisionAuthority interface {
+	AuthorizePermissionDecision(context.Context, string) error
+}
+
+// TransitionalOwnerAuthority preserves the existing configured DollState
+// permission issuer until M7.3/M8 replace it with Primary Peer authority
+// reconciliation. It grants no identity and fails closed when unset.
+type TransitionalOwnerAuthority string
+
+func (a TransitionalOwnerAuthority) AuthorizePermissionDecision(_ context.Context, peerID string) error {
+	if string(a) == "" || peerID != string(a) {
+		return permissionrequest.ErrUnauthorized
+	}
+	return nil
+}
+
+func NewPermissionBridge(requests *permissionrequest.Manager, principals externalidentity.PrincipalResolver, authority PermissionDecisionAuthority, sessions session.Service, participants session.ParticipantService, delivery *Service, resolution ...permissionrequest.ResolutionHandler) (*PermissionBridge, error) {
+	if requests == nil || principals == nil || authority == nil || sessions == nil || participants == nil || delivery == nil {
 		return nil, ErrInvalidEvent
 	}
 	if len(resolution) > 1 {
 		return nil, ErrInvalidEvent
 	}
-	bridge := &PermissionBridge{requests: requests, principals: principals, sessions: sessions, participants: participants, delivery: delivery}
+	bridge := &PermissionBridge{requests: requests, principals: principals, authority: authority, sessions: sessions, participants: participants, delivery: delivery}
 	if len(resolution) == 1 {
 		bridge.resolution = resolution[0]
 	}
@@ -54,7 +71,7 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 		return nil, loadErr
 	}
 	principal, err := b.principals.LookupPrincipal(ctx, externalidentity.PrincipalID(request.OwnerID))
-	if err != nil || principal.Authority != externalidentity.AuthorityOwner {
+	if err != nil || b.authority.AuthorizePermissionDecision(ctx, string(principal.ID)) != nil {
 		return nil, permissionrequest.ErrUnauthorized
 	}
 	bindings, err := b.participants.ListParticipantSessions(ctx, request.OwnerID)
@@ -101,7 +118,7 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 // from executing the action twice.
 func (b *PermissionBridge) Decide(ctx context.Context, sessionID session.ID, acting externalidentity.Principal, payload PermissionDecidedPayload) (*permissionrequest.Request, error) {
 	configured, err := b.principals.LookupPrincipal(ctx, acting.ID)
-	if err != nil || configured != acting || configured.Authority != externalidentity.AuthorityOwner {
+	if err != nil || configured.ID != acting.ID || b.authority.AuthorizePermissionDecision(ctx, string(acting.ID)) != nil {
 		return nil, permissionrequest.ErrUnauthorized
 	}
 	bindings, err := b.participants.ListParticipants(ctx, sessionID)

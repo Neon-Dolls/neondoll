@@ -83,7 +83,7 @@ func TestTelegramInvalidArtifactFailsStartup(t *testing.T) {
 	defer driver.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = newTelegramFixture(ctx, driver, telegramFixtureOptions{handler: silentInteractionHandler{}, mappings: ownerMappings()})
+	_, err = newTelegramFixture(ctx, driver, telegramFixtureOptions{handler: silentInteractionHandler{}, bindings: ownerBindings()})
 	if err == nil {
 		t.Fatal("invalid WASM artifact initialized")
 	}

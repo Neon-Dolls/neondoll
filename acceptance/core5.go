@@ -29,6 +29,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 const (
@@ -131,11 +132,11 @@ func runConversation(ctx context.Context) error {
 	if err = store.SaveDoll(ctx, &state); err != nil {
 		return err
 	}
-	resolver, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{{Identity: externalidentity.Identity{GatewayInstanceID: "acceptance-gateway", Platform: "acceptance", SubjectID: "owner-42"}, Principal: externalidentity.Principal{ID: "owner", Authority: externalidentity.AuthorityOwner}}})
+	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42"})
 	if err != nil {
 		return err
 	}
-	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver))
+	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
 	}
@@ -145,7 +146,7 @@ func runConversation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default())
+	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	if err != nil {
 		return err
 	}
@@ -272,11 +273,11 @@ func runAutonomousCommunication(ctx context.Context) error {
 		return err
 	}
 	defer store.Close()
-	resolver, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{{Identity: externalidentity.Identity{GatewayInstanceID: "acceptance-gateway", Platform: "acceptance", SubjectID: "owner-42"}, Principal: externalidentity.Principal{ID: "owner", Authority: externalidentity.AuthorityOwner}}})
+	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42"})
 	if err != nil {
 		return err
 	}
-	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver))
+	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
 	}
@@ -284,7 +285,7 @@ func runAutonomousCommunication(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default())
+	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	if err != nil {
 		return err
 	}

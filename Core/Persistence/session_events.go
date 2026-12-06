@@ -15,7 +15,7 @@ import (
 var _ sessionevent.Store = (*store)(nil)
 
 const deliveryColumns = `delivery_id, event_id, session_id, target_principal_id, owner_kind, owner_instance_id,
-	event_json, status, error, created_at, updated_at`
+	event_json, route_json, status, error, created_at, updated_at`
 
 func (s *store) CreateDelivery(ctx context.Context, delivery *sessionevent.Delivery) error {
 	return insertDelivery(ctx, s.db, delivery)
@@ -47,9 +47,16 @@ func insertDelivery(ctx context.Context, executor contextExecer, delivery *sessi
 	if err != nil {
 		return fmt.Errorf("encode session event: %w", err)
 	}
+	var routeJSON []byte
+	if delivery.Route != nil {
+		routeJSON, err = json.Marshal(delivery.Route)
+		if err != nil {
+			return err
+		}
+	}
 	_, err = executor.ExecContext(ctx, `INSERT INTO interaction_session_event_deliveries (`+deliveryColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, delivery.ID, delivery.Event.ID, delivery.Event.SessionID,
-		delivery.TargetPrincipalID, delivery.Owner.Kind, delivery.Owner.InstanceID, string(eventJSON), delivery.Status,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, delivery.ID, delivery.Event.ID, delivery.Event.SessionID,
+		delivery.TargetPrincipalID, delivery.Owner.Kind, delivery.Owner.InstanceID, string(eventJSON), string(routeJSON), delivery.Status,
 		delivery.Error, formatTime(delivery.CreatedAt), formatTime(delivery.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("create session event delivery: %w", err)
@@ -115,9 +122,9 @@ func (s *store) ListPendingDeliveries(ctx context.Context) ([]*sessionevent.Deli
 
 func scanDelivery(row rowScanner) (*sessionevent.Delivery, error) {
 	var delivery sessionevent.Delivery
-	var eventID, sessionID, eventJSON, createdAt, updatedAt string
+	var eventID, sessionID, eventJSON, routeJSON, createdAt, updatedAt string
 	err := row.Scan(&delivery.ID, &eventID, &sessionID, &delivery.TargetPrincipalID, &delivery.Owner.Kind,
-		&delivery.Owner.InstanceID, &eventJSON, &delivery.Status, &delivery.Error, &createdAt, &updatedAt)
+		&delivery.Owner.InstanceID, &eventJSON, &routeJSON, &delivery.Status, &delivery.Error, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, sessionevent.ErrInvalidEvent
 	}
@@ -129,6 +136,13 @@ func scanDelivery(row rowScanner) (*sessionevent.Delivery, error) {
 	}
 	if delivery.Event.ID != eventID || string(delivery.Event.SessionID) != sessionID {
 		return nil, sessionevent.ErrInvalidEvent
+	}
+	if routeJSON != "" {
+		var route session.ParticipantSource
+		if err := json.Unmarshal([]byte(routeJSON), &route); err != nil {
+			return nil, err
+		}
+		delivery.Route = &route
 	}
 	delivery.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {

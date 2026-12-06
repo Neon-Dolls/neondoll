@@ -26,22 +26,35 @@ Payload claims, display names, asserted Peer IDs, and asserted roles are never
 consulted during resolution. Account authentication proves control of the
 account boundary, not physical human authorship.
 
-## Core 5 compatibility boundary
+## Deliberate breaking identity transition
 
-Production resolution first consults durable Peer bindings, then the immutable
-Core 5 external-identity configuration. The fallback keeps existing Gateway
-routes, Session participants, communication discovery, Owner permission
-decisions, and continuations working. A fallback principal remains a legacy
-principal: it is not copied into Peer identity state and does not establish
-Primary Peer allegiance.
+Production has one identity namespace and one resolution path: durable Peer
+identities and their verified bindings. The Core 5 configured-principal map,
+its authority-bearing principal roles, and fallback resolution were removed.
+There are no legacy deployments to migrate, so unknown or invalid bindings
+fail as unknown instead of resolving through a second source.
 
-Peer IDs may not alias configured legacy principal IDs during this transition;
-such a collision fails closed instead of inheriting or downgrading the legacy
-principal's authority. M7.4 will define explicit migration and provenance.
+Session `Owner` remains routing terminology. OwnerControl authentication
+remains infrastructure administration. Neither creates a Peer identity or
+Primary allegiance. Until M7.3/M8 replace the legacy permission issuer, the
+permission-decision bridge uses an explicit, fail-closed transitional Owner ID
+comparison. That boundary grants no identity and ordinary Peer recognition
+does not satisfy it.
 
-Likewise, Session `Owner` remains routing terminology. OwnerControl
-authentication remains infrastructure administration. Neither creates a Peer
-identity or Primary allegiance. M7.4 owns the explicit legacy migration.
+Gateway protocol payloads are unchanged. Gateways must continue to provide an
+authenticated instance, platform, and subject tuple. Deployments must establish
+durable bindings through trusted Core evidence; the removed
+`external_identity_mappings` configuration is no longer accepted. Bodies need
+no protocol update.
+
+Repeated authenticated observations update only the latest account-level
+evidence timestamp. They cannot raise assurance, extend a binding's verification
+expiry, or reactivate a revoked binding.
+
+Communication stores the exact external route used by each queued delivery.
+Discovery, initial dispatch, and retry all require that exact Gateway/platform/
+subject tuple to remain actively bound to the intended Peer. Revocation can
+therefore stop a future retry without redirecting it to a different recipient.
 
 ## Authenticated actor and logical Primary Peer
 
@@ -79,7 +92,10 @@ technical authority.
   expose the cognitive recognition operation.
 - Core 6 supports individual Primary Peer representation only.
 - Revoked external tuples are intentionally not reassigned in M7.1.
-- Verification freshness is evaluated at resolution time. Refresh and
-  re-verification ceremonies belong to later operational identity work.
+- Ordinary Gateway observations refresh account evidence, but explicit
+  re-recognition/re-verification is required to refresh a binding.
+- The M7.1 binding operation is an internal service boundary; until M7.2 adds a
+  cognitive recognition operation, deployments need trusted composition code
+  to turn observed evidence into a binding.
 - DollCard v2 archive import/export is deferred; imported verification data
   will require destination-side trust validation.

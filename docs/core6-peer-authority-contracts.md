@@ -100,16 +100,16 @@ conditions, not authority prohibitions.
 | `DollState.Owner`, `owner/owner.md` | portable distinguished relationship and prose | candidate Primary Peer plus preserved legacy prose; requires explicit re-verification before establishment |
 | `OwnerControl` local Unix boundary / `local-admin` | infrastructure administrator and credential holder | remains an installation administrator; never automatically a Peer or Primary Peer |
 | `PermissionRequest.OwnerID`, `AuthenticatedOwner` | authenticated decision actor in the Core 5 permission lifecycle | legacy authorization issuer; later migration resolves it to a verified Peer without changing M1.2 production behavior |
-| `ExternalIdentity.AuthorityOwner` | configured external principal authority classification | legacy identity binding input; not itself a Primary Peer relationship event |
+| removed configured external principal roles | former identity/authority conflation | deliberately removed in M7.1; durable Peer recognition grants no authority |
 | `Session.Owner` | Body/Gateway transport instance | remains transport ownership; never a human Peer relationship |
 | `ActionPolicy` Owner/Primary-Peer wording | action-wide Core 5 production policy | unchanged until a later migration consumes verified Peer authority history |
 | Body Guard authority | per-Body execution authorization | remains an independent execution boundary |
 | deployment, secrets, host credentials | infrastructure control | no interpersonal relationship is inferred |
 
-Compatibility is additive in M1.2. No existing JSON field, database schema, API,
-or configuration key is renamed. A future migration must preserve stable legacy
-issuer references and history, report unverifiable bindings, and must not infer
-Primary Peer status from deployment ownership.
+M7.1 deliberately breaks the unused configured-principal identity API and
+configuration. The remaining transitional permission issuer is explicit and
+fail-closed until M7.3/M8; deployment ownership still cannot infer Primary Peer
+status.
 
 ## Open questions
 

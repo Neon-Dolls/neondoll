@@ -36,6 +36,11 @@ type GatewayRuntimeOption func(*gatewayRuntimeOptions)
 type gatewayRuntimeOptions struct {
 	permissions *permissionrequest.Manager
 	resolution  permissionrequest.ResolutionHandler
+	authority   sessionevent.PermissionDecisionAuthority
+}
+
+func WithPermissionDecisionAuthority(authority sessionevent.PermissionDecisionAuthority) GatewayRuntimeOption {
+	return func(options *gatewayRuntimeOptions) { options.authority = authority }
 }
 
 func WithPermissionManager(manager *permissionrequest.Manager) GatewayRuntimeOption {
@@ -51,7 +56,7 @@ func NewGatewayRuntime(
 	services *Services,
 	eventStore sessionevent.Store,
 	permissionStore permissionrequest.Store,
-	principals externalidentity.PrincipalResolver,
+	principals externalidentity.PrincipalDirectory,
 	router interaction.SessionRouter,
 	policy actionpolicy.Policy,
 	options ...GatewayRuntimeOption,
@@ -64,7 +69,7 @@ func NewGatewayRuntime(
 		return nil, errors.New("runtime: Session participant service unavailable")
 	}
 	host := gateway.NewHost()
-	events, err := sessionevent.New(eventStore, services.Sessions(), participants, host)
+	events, err := sessionevent.New(eventStore, services.Sessions(), participants, host, principals)
 	if err != nil {
 		return nil, err
 	}
@@ -78,11 +83,14 @@ func NewGatewayRuntime(
 	if permissions == nil {
 		permissions = permissionrequest.New(permissionStore, policy)
 	}
+	if configured.authority == nil {
+		configured.authority = sessionevent.TransitionalOwnerAuthority("")
+	}
 	var bridge *sessionevent.PermissionBridge
 	if configured.resolution != nil {
-		bridge, err = sessionevent.NewPermissionBridge(permissions, principals, services.Sessions(), participants, events, configured.resolution)
+		bridge, err = sessionevent.NewPermissionBridge(permissions, principals, configured.authority, services.Sessions(), participants, events, configured.resolution)
 	} else {
-		bridge, err = sessionevent.NewPermissionBridge(permissions, principals, services.Sessions(), participants, events)
+		bridge, err = sessionevent.NewPermissionBridge(permissions, principals, configured.authority, services.Sessions(), participants, events)
 	}
 	if err != nil {
 		return nil, err

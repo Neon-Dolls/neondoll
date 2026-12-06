@@ -38,6 +38,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 const (
@@ -222,14 +223,14 @@ type telegramFixture struct {
 	runtime    *coreruntime.GatewayRuntime
 	extensions *extension.Manager
 	api        *telegramAPI
-	resolver   *externalidentity.MemoryResolver
+	resolver   *externalidentity.PeerResolver
 }
 type telegramFixtureOptions struct {
 	handler    interaction.SessionHandler
 	policy     actionpolicy.Policy
 	resolution permissionrequest.ResolutionHandler
 	requests   *permissionrequest.Manager
-	mappings   []externalidentity.Mapping
+	bindings   []peerfixture.Binding
 }
 
 func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options telegramFixtureOptions) (*telegramFixture, error) {
@@ -258,12 +259,12 @@ func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options tel
 	if err = store.SaveDoll(ctx, &state); err != nil {
 		return fail(err)
 	}
-	resolver, err := externalidentity.NewMemoryResolver(options.mappings)
+	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", options.bindings...)
 	if err != nil {
 		return fail(err)
 	}
 	f.resolver = resolver
-	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver))
+	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return fail(err)
 	}
@@ -283,6 +284,7 @@ func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options tel
 	if options.resolution != nil {
 		runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionResolutionHandler(options.resolution))
 	}
+	runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
 	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, policy, runtimeOptions...)
 	if err != nil {
 		return fail(err)
@@ -339,8 +341,8 @@ func (f *telegramFixture) Close() {
 		_ = os.RemoveAll(f.root)
 	}
 }
-func ownerMappings() []externalidentity.Mapping {
-	return []externalidentity.Mapping{{Identity: externalidentity.Identity{GatewayInstanceID: "telegram-acceptance", Platform: "telegram", SubjectID: "9"}, Principal: externalidentity.Principal{ID: "owner", Authority: externalidentity.AuthorityOwner}}}
+func ownerBindings() []peerfixture.Binding {
+	return []peerfixture.Binding{{PeerID: "owner", BindingID: "owner-telegram", Gateway: "telegram-acceptance", Platform: "telegram", Subject: "9"}}
 }
 func waitFor(ctx context.Context, description string, condition func() bool) error {
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -400,17 +402,17 @@ func withTelegramInteractionFixture(ctx context.Context, driver *TelegramDriver,
 		return err
 	}
 	_ = artifactPath
-	return newCustomTelegramFixture(ctx, driver, ownerMappings(), actionpolicy.Default(), nil, nil, func(store persistence.Store) interaction.SessionHandler {
+	return newCustomTelegramFixture(ctx, driver, ownerBindings(), actionpolicy.Default(), nil, nil, func(store persistence.Store) interaction.SessionHandler {
 		return interaction.New(store, provider, logger.New(logger.ErrorLevel, io.Discard), interaction.WithModelConfiguration(acceptanceModel()))
 	}, run)
 }
 
-func newCustomTelegramFixture(ctx context.Context, driver *TelegramDriver, mappings []externalidentity.Mapping, policy actionpolicy.Policy, requests *permissionrequest.Manager, resolution permissionrequest.ResolutionHandler, handlerFactory func(persistence.Store) interaction.SessionHandler, run func(*telegramFixture) error) error {
+func newCustomTelegramFixture(ctx context.Context, driver *TelegramDriver, bindings []peerfixture.Binding, policy actionpolicy.Policy, requests *permissionrequest.Manager, resolution permissionrequest.ResolutionHandler, handlerFactory func(persistence.Store) interaction.SessionHandler, run func(*telegramFixture) error) error {
 	// newTelegramFixture owns Store construction; this small bootstrap handler
 	// is replaced by a Store-aware router by recreating the composition here.
 	// Use a forwarding handler whose target is installed before polling starts.
 	forward := &forwardInteractionHandler{}
-	f, err := newTelegramFixture(ctx, driver, telegramFixtureOptions{handler: forward, policy: policy, requests: requests, resolution: resolution, mappings: mappings})
+	f, err := newTelegramFixture(ctx, driver, telegramFixtureOptions{handler: forward, policy: policy, requests: requests, resolution: resolution, bindings: bindings})
 	if err != nil {
 		return err
 	}
@@ -429,7 +431,7 @@ func (f *forwardInteractionHandler) HandleInteraction(ctx context.Context, s *se
 }
 
 func runTelegramOutbound(ctx context.Context, driver *TelegramDriver) error {
-	return newCustomTelegramFixture(ctx, driver, ownerMappings(), actionpolicy.Default(), nil, nil, func(persistence.Store) interaction.SessionHandler { return silentInteractionHandler{} }, func(f *telegramFixture) error {
+	return newCustomTelegramFixture(ctx, driver, ownerBindings(), actionpolicy.Default(), nil, nil, func(persistence.Store) interaction.SessionHandler { return silentInteractionHandler{} }, func(f *telegramFixture) error {
 		f.api.Add(telegramUpdate{UpdateID: 50, MessageID: 1, SenderID: 9, ChatID: 8, Text: "establish trusted route"})
 		if err := waitFor(ctx, "trusted Telegram Session", func() bool { active, _ := f.services.Sessions().ListActive(ctx, nil); return len(active) == 1 }); err != nil {
 			return err
@@ -496,7 +498,7 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 	if err != nil {
 		return err
 	}
-	return newCustomTelegramFixture(ctx, driver, ownerMappings(), policy, nil, proxy, func(persistence.Store) interaction.SessionHandler { return silentInteractionHandler{} }, func(f *telegramFixture) error {
+	return newCustomTelegramFixture(ctx, driver, ownerBindings(), policy, nil, proxy, func(persistence.Store) interaction.SessionHandler { return silentInteractionHandler{} }, func(f *telegramFixture) error {
 		// The runtime-created manager uses the same policy and durable Store.
 		requests := f.runtime.PermissionRequests()
 		registry := body.NewRegistry()

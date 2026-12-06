@@ -3,6 +3,8 @@
 package peer
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +12,13 @@ import (
 )
 
 const SchemaVersion = 1
+
+const (
+	ScopeConversation             = "conversation"
+	EvidenceMethodGatewayAccount  = "trusted_gateway_account"
+	VerificationMethodRecognition = "core_peer_recognition"
+	DefaultAccountEvidenceTTL     = 24 * time.Hour
+)
 
 type ID string
 
@@ -22,7 +31,10 @@ var (
 	ErrInsufficientAssurance = errors.New("peer: insufficient assurance")
 )
 
-const ScopeConversation = "conversation"
+func GatewayEvidenceID(gateway, platform, subject string) string {
+	digest := sha256.Sum256([]byte(strings.Join([]string{strings.TrimSpace(gateway), strings.TrimSpace(platform), strings.TrimSpace(subject)}, "\x00")))
+	return "gateway-account:" + hex.EncodeToString(digest[:])
+}
 
 // Identity is a stable Core-level identity. It is independent of accounts,
 // transports, sessions, Gateway instances, and Body connections.
