@@ -111,6 +111,12 @@ func (s *Service) SendText(ctx context.Context, request SendTextRequest) (Result
 	if recipient == "" || text == "" {
 		return Result{}, ErrInvalidRequest
 	}
+	if _, err := s.directory.LookupPrincipal(ctx, externalidentity.PrincipalID(recipient)); err != nil {
+		if errors.Is(err, externalidentity.ErrUnmapped) {
+			return Result{}, ErrUnknownRecipient
+		}
+		return Result{}, err
+	}
 	bindings, err := s.participants.ListParticipantSessions(ctx, recipient)
 	if err != nil {
 		return Result{}, err

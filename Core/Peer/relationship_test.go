@@ -75,3 +75,23 @@ func TestOrdinaryRelationshipsRemainIndependent(t *testing.T) {
 		t.Fatalf("unknown primary: %v", err)
 	}
 }
+
+type testCollectiveRepresentation struct{}
+
+func (testCollectiveRepresentation) AuthorizesPrimaryActor(actor, logical ID, _ PrimaryEventType) bool {
+	return actor == "representative" && logical == "collective"
+}
+
+func TestPrimaryActorAndLogicalIdentityAreDistinctContractRoles(t *testing.T) {
+	event := primaryEvent("establish", PrimaryEstablish, testTime, "collective")
+	event.ActorPeerID = "representative"
+	if err := event.Validate(); err == nil {
+		t.Fatal("individual model accepted an unrelated representative")
+	}
+	if err := event.ValidateRepresentation(testCollectiveRepresentation{}); err != nil {
+		t.Fatalf("explicit representation resolver rejected event: %v", err)
+	}
+	if err := event.ValidateRepresentation(nil); err == nil {
+		t.Fatal("missing representation resolver accepted event")
+	}
+}

@@ -15,10 +15,14 @@ type ID string
 
 var (
 	ErrInvalidIdentity       = errors.New("peer: invalid identity")
+	ErrIdentityNotFound      = errors.New("peer: identity not found")
+	ErrBindingConflict       = errors.New("peer: binding conflict")
 	ErrInvalidRelationship   = errors.New("peer: invalid relationship")
 	ErrInvalidDecision       = errors.New("peer: invalid authority decision")
 	ErrInsufficientAssurance = errors.New("peer: insufficient assurance")
 )
+
+const ScopeConversation = "conversation"
 
 // Identity is a stable Core-level identity. It is independent of accounts,
 // transports, sessions, Gateway instances, and Body connections.

@@ -22,6 +22,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/DollMind"
 	"github.com/Neon-Dolls/neondoll/Core/Enrollment"
 	"github.com/Neon-Dolls/neondoll/Core/Extension"
+	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
 	"github.com/Neon-Dolls/neondoll/Core/Invitation"
@@ -30,6 +31,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/OwnerControl"
 	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	packagesourcelocal "github.com/Neon-Dolls/neondoll/Core/PackageSource/Local"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -177,7 +179,7 @@ func run() int {
 		defaults := config.Defaults()
 		cfg = &defaults
 	}
-	externalIdentityResolver, err := config.NewExternalIdentityResolver(cfg.Core)
+	legacyIdentityResolver, err := config.NewExternalIdentityResolver(cfg.Core)
 	if err != nil {
 		log.Error("external identity resolver setup error", map[string]any{"error": err.Error()})
 		return 1
@@ -235,6 +237,25 @@ func run() int {
 	}
 	defer store.Close()
 	log.Info("persistence opened", map[string]any{"path": dbPath})
+	dollID := cfg.Core.Profile
+	if dollID == "" {
+		dollID = "default"
+	}
+	peerStore, ok := store.(peer.Store)
+	if !ok {
+		log.Error("store does not implement Peer identity Store")
+		return 1
+	}
+	peerService, err := peer.NewService(peerStore, dollID)
+	if err != nil {
+		log.Error("Peer identity service setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	externalIdentityResolver, err := externalidentity.NewPeerResolver(peerService, legacyIdentityResolver)
+	if err != nil {
+		log.Error("Peer identity resolver setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
 
 	// Create the base context for all services.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -248,7 +269,7 @@ func run() int {
 		log.Error("store does not implement Interaction Session Store")
 		return 1
 	}
-	coreServices, err := runtime.NewServices(ctx, sessionStore, runtime.WithExternalIdentityResolver(externalIdentityResolver))
+	coreServices, err := runtime.NewServices(ctx, sessionStore, runtime.WithExternalIdentityResolver(externalIdentityResolver), runtime.WithPeerIdentityService(peerService))
 	if err != nil {
 		log.Error("Core runtime services setup error", map[string]any{"error": err.Error()})
 		return 1
@@ -261,6 +282,24 @@ func run() int {
 	configuredSources := make([]session.ParticipantSource, 0, len(cfg.Core.ExternalIdentities))
 	for _, mapping := range cfg.Core.ExternalIdentities {
 		configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: string(mapping.Identity.GatewayInstanceID), Platform: mapping.Identity.Platform, SubjectID: mapping.Identity.SubjectID, PrincipalID: string(mapping.Principal.ID)})
+	}
+	peerIdentities, err := peerService.Identities(ctx)
+	if err != nil {
+		log.Error("Peer identity reconciliation error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	for _, identity := range peerIdentities {
+		bindings, bindingErr := peerService.Bindings(ctx, identity.ID)
+		if bindingErr != nil {
+			log.Error("Peer identity reconciliation error", map[string]any{"peer_id": identity.ID, "error": bindingErr.Error()})
+			return 1
+		}
+		for _, binding := range bindings {
+			if !binding.AuthorizesEvidence(time.Now().UTC(), peer.ScopeConversation, peer.AssuranceAccount) {
+				continue
+			}
+			configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: binding.Evidence.GatewayInstance, Platform: binding.Evidence.AccountNamespace, SubjectID: binding.Evidence.AccountSubject, PrincipalID: string(identity.ID)})
+		}
 	}
 	if err = trustedParticipants.ReconcileParticipantSources(ctx, configuredSources); err != nil {
 		log.Error("external identity reconciliation error", map[string]any{"error": err.Error()})
@@ -326,10 +365,6 @@ func run() int {
 		"local_id": string(body.LocalBodyID),
 		"count":    bodyRegistry.Count(),
 	})
-	dollID := cfg.Core.Profile
-	if dollID == "" {
-		dollID = "default"
-	}
 	dollState, err := loadProductionDoll(ctx, store, dollID)
 	if err != nil {
 		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
