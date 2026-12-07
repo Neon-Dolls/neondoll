@@ -7,6 +7,7 @@ import (
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 )
 
@@ -16,6 +17,17 @@ import (
 type Services struct {
 	sessions           *session.Manager
 	externalIdentities externalidentity.Resolver
+	peers              *peer.Service
+}
+
+func WithPeerIdentityService(service *peer.Service) ServicesOption {
+	return func(services *Services) error {
+		if service == nil {
+			return errors.New("runtime services: nil Peer identity service")
+		}
+		services.peers = service
+		return nil
+	}
 }
 
 type ServicesOption func(*Services) error
@@ -57,6 +69,11 @@ func NewServices(ctx context.Context, sessionStore session.Store, options ...Ser
 // future Gateway host should depend on this interface, not on SQLite or the
 // concrete session Manager.
 func (s *Services) Sessions() session.Service { return s.sessions }
+
+// Peers exposes the canonical operational Peer identity boundary for future
+// relationship and allegiance composition. It does not expose legacy Owner
+// authority as Peer state.
+func (s *Services) Peers() *peer.Service { return s.peers }
 
 // InteractionRouter binds a session-aware interaction handler to the running
 // Core's session authority. Authenticated Body/Gateway ingress supplies the

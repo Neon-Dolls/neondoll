@@ -3,13 +3,16 @@ package interaction_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 type principalHandler struct {
@@ -29,27 +32,20 @@ func (h *principalHandler) HandleInteraction(ctx context.Context, _ *session.Int
 	return &response, nil
 }
 
-func gatewayResolver(t *testing.T) *externalidentity.MemoryResolver {
+func createGatewayIngress(t *testing.T, gateway string) (*interaction.GatewayIngress, session.ID, *principalHandler, session.Service) {
 	t.Helper()
-	resolver, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{
-		{
-			Identity:  externalidentity.Identity{GatewayInstanceID: "gateway-one", Platform: "telegram", SubjectID: "owner-42"},
-			Principal: externalidentity.Principal{ID: "owner-zero", Authority: externalidentity.AuthorityOwner},
-		},
-		{
-			Identity:  externalidentity.Identity{GatewayInstanceID: "gateway-one", Platform: "telegram", SubjectID: "member-7"},
-			Principal: externalidentity.Principal{ID: "member-seven", Authority: externalidentity.AuthorityParticipant},
-		},
-	})
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return resolver
-}
-
-func createGatewayIngress(t *testing.T, gateway string) (*interaction.GatewayIngress, session.ID, *principalHandler, session.Service) {
-	t.Helper()
-	sessions := openRouterSessions(t)
+	t.Cleanup(func() { store.Close() })
+	resolver, _, err := peerfixture.New(context.Background(), store, "doll",
+		peerfixture.Binding{PeerID: "owner-zero", BindingID: "owner", Gateway: "gateway-one", Platform: "telegram", Subject: "owner-42"},
+		peerfixture.Binding{PeerID: "member-seven", BindingID: "member", Gateway: "gateway-one", Platform: "telegram", Subject: "member-7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.New(store.(session.Store))
 	created, err := sessions.Create(context.Background(), session.CreateRequest{
 		Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: gateway}, ExternalConversationRef: "chat",
 	})
@@ -61,7 +57,7 @@ func createGatewayIngress(t *testing.T, gateway string) (*interaction.GatewayIng
 	if err != nil {
 		t.Fatal(err)
 	}
-	ingress, err := interaction.NewGatewayIngress(externalidentity.GatewayInstanceID(gateway), gatewayResolver(t), sessions.(session.ParticipantService), router)
+	ingress, err := interaction.NewGatewayIngress(externalidentity.GatewayInstanceID(gateway), resolver, sessions, router)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,12 +76,12 @@ func sendGatewayText(t *testing.T, ingress *interaction.GatewayIngress, sessionI
 	return err
 }
 
-func TestGatewayIngressResolvesConfiguredOwnerAndPreservesTextRouting(t *testing.T) {
+func TestGatewayIngressResolvesDurablePeerAndPreservesTextRouting(t *testing.T) {
 	ingress, sessionID, handler, sessions := createGatewayIngress(t, "gateway-one")
 	if err := sendGatewayText(t, ingress, sessionID, "owner-42", nil); err != nil {
 		t.Fatal(err)
 	}
-	if !handler.mapped || handler.principal.ID != "owner-zero" || handler.principal.Authority != externalidentity.AuthorityOwner {
+	if !handler.mapped || handler.principal.ID != "owner-zero" {
 		t.Fatalf("resolved principal = %#v, mapped=%v", handler.principal, handler.mapped)
 	}
 	if handler.text != "legacy text remains intact" {
@@ -140,7 +136,7 @@ func TestGatewayIngressIgnoresForgedPrincipalClaims(t *testing.T) {
 	if err := sendGatewayText(t, ingress, sessionID, "member-7", claims); err != nil {
 		t.Fatal(err)
 	}
-	if !handler.mapped || handler.principal.ID != "member-seven" || handler.principal.Authority != externalidentity.AuthorityParticipant {
+	if !handler.mapped || handler.principal.ID != "member-seven" {
 		t.Fatalf("forged claims changed principal: %#v", handler.principal)
 	}
 }

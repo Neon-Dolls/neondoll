@@ -157,6 +157,13 @@ func (m *Manager) ReconcileParticipantSources(ctx context.Context, sources []Par
 	return m.store.ReconcileSessionParticipantSources(ctx, sources)
 }
 
+func (m *Manager) ListParticipantSources(ctx context.Context, sessionID ID, principalID string) ([]ParticipantSource, error) {
+	if m == nil || sessionID == "" || strings.TrimSpace(principalID) == "" {
+		return nil, ErrInvalidRequest
+	}
+	return m.store.ListSessionParticipantSources(ctx, sessionID, strings.TrimSpace(principalID))
+}
+
 func (m *Manager) ListParticipants(ctx context.Context, sessionID ID) ([]*ParticipantBinding, error) {
 	if strings.TrimSpace(string(sessionID)) == "" {
 		return nil, ErrInvalidRequest

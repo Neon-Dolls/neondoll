@@ -20,7 +20,6 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	contextbuilder "github.com/Neon-Dolls/neondoll/Core/ContextBuilder"
 	"github.com/Neon-Dolls/neondoll/Core/Extension"
-	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
@@ -30,6 +29,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 // TestTelegramGatewayProductionInteractionPath runs only when supplied the
@@ -86,14 +86,11 @@ func TestTelegramGatewayProductionInteractionPath(t *testing.T) {
 	if err = store.SaveDoll(context.Background(), &state); err != nil {
 		t.Fatal(err)
 	}
-	resolver, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{{
-		Identity:  externalidentity.Identity{GatewayInstanceID: "telegram-e2e", Platform: "telegram", SubjectID: "9"},
-		Principal: externalidentity.Principal{ID: "owner", Authority: externalidentity.AuthorityOwner},
-	}})
+	resolver, peerService, err := peerfixture.New(context.Background(), store, "test-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "telegram-e2e", Platform: "telegram", Subject: "9", Protected: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := runtime.NewServices(context.Background(), store.(session.Store), runtime.WithExternalIdentityResolver(resolver))
+	services, err := runtime.NewServices(context.Background(), store.(session.Store), runtime.WithExternalIdentityResolver(resolver), runtime.WithPeerIdentityService(peerService))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +103,11 @@ func TestTelegramGatewayProductionInteractionPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default())
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}

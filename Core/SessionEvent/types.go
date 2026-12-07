@@ -108,14 +108,15 @@ type ErrorPayload struct {
 }
 
 type Delivery struct {
-	ID                string         `json:"delivery_id"`
-	Event             Event          `json:"event"`
-	TargetPrincipalID string         `json:"target_principal_id,omitempty"`
-	Owner             session.Owner  `json:"owner"`
-	Status            DeliveryStatus `json:"status"`
-	Error             string         `json:"error,omitempty"`
-	CreatedAt         time.Time      `json:"created_at"`
-	UpdatedAt         time.Time      `json:"updated_at"`
+	ID                string                     `json:"delivery_id"`
+	Event             Event                      `json:"event"`
+	TargetPrincipalID string                     `json:"target_principal_id,omitempty"`
+	Owner             session.Owner              `json:"owner"`
+	Route             *session.ParticipantSource `json:"route,omitempty"`
+	Status            DeliveryStatus             `json:"status"`
+	Error             string                     `json:"error,omitempty"`
+	CreatedAt         time.Time                  `json:"created_at"`
+	UpdatedAt         time.Time                  `json:"updated_at"`
 }
 
 // PermissionPresentation durably binds a permission request to the exact

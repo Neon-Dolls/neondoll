@@ -149,6 +149,25 @@ func (s *store) ListPrincipalSessions(ctx context.Context, principalID string) (
 		WHERE principal_id = ? ORDER BY joined_at, session_id`, principalID)
 }
 
+func (s *store) ListSessionParticipantSources(ctx context.Context, sessionID session.ID, principalID string) ([]session.ParticipantSource, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT session_id,gateway_instance_id,platform,subject_id,principal_id
+		FROM interaction_session_participant_sources WHERE session_id=? AND principal_id=?
+		ORDER BY gateway_instance_id,platform,subject_id`, sessionID, principalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []session.ParticipantSource
+	for rows.Next() {
+		var source session.ParticipantSource
+		if err := rows.Scan(&source.SessionID, &source.GatewayInstanceID, &source.Platform, &source.SubjectID, &source.PrincipalID); err != nil {
+			return nil, err
+		}
+		result = append(result, source)
+	}
+	return result, rows.Err()
+}
+
 func (s *store) listParticipants(ctx context.Context, query string, argument any) ([]*session.ParticipantBinding, error) {
 	rows, err := s.db.QueryContext(ctx, query, argument)
 	if err != nil {

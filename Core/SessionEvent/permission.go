@@ -5,29 +5,78 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 )
 
 type PermissionBridge struct {
 	requests     *permissionrequest.Manager
-	principals   externalidentity.PrincipalResolver
+	principals   externalidentity.PrincipalDirectory
 	sessions     session.Service
 	participants session.ParticipantService
 	delivery     *Service
 	resolution   permissionrequest.ResolutionHandler
+	authority    PermissionDecisionAuthority
 }
 
-func NewPermissionBridge(requests *permissionrequest.Manager, principals externalidentity.PrincipalResolver, sessions session.Service, participants session.ParticipantService, delivery *Service, resolution ...permissionrequest.ResolutionHandler) (*PermissionBridge, error) {
-	if requests == nil || principals == nil || sessions == nil || participants == nil || delivery == nil {
+type PermissionDecisionAuthority interface {
+	AuthorizePermissionDecision(context.Context, externalidentity.Principal) error
+}
+
+// TransitionalOwnerAuthority preserves the existing configured DollState
+// permission issuer until M7.3/M8 replace it with Primary Peer authority
+// reconciliation. It grants no identity and fails closed when unset.
+type TransitionalOwnerAuthority struct {
+	peerID   externalidentity.PrincipalID
+	bindings map[string]struct{}
+}
+
+type ProtectedIdentityRegistry interface {
+	ProtectedBindings(context.Context, peer.ID) ([]peer.Binding, error)
+}
+
+// NewTransitionalOwnerAuthority enables the temporary bridge only for
+// explicitly protected identity associations already present at composition
+// time. An absent trusted association produces a disabled, fail-closed bridge.
+func NewTransitionalOwnerAuthority(ctx context.Context, peerID string, registry ProtectedIdentityRegistry) (TransitionalOwnerAuthority, error) {
+	authority := TransitionalOwnerAuthority{peerID: externalidentity.PrincipalID(peerID), bindings: make(map[string]struct{})}
+	if peerID == "" || registry == nil {
+		return authority, nil
+	}
+	bindings, err := registry.ProtectedBindings(ctx, peer.ID(peerID))
+	if err != nil {
+		return TransitionalOwnerAuthority{}, err
+	}
+	now := time.Now().UTC()
+	for _, binding := range bindings {
+		if binding.PeerID == peer.ID(peerID) && binding.Verification.Method == peer.VerificationMethodProtected &&
+			binding.AuthorizesAssociation(now, peer.ScopeConversation, peer.AssuranceAccount) {
+			authority.bindings[binding.BindingID] = struct{}{}
+		}
+	}
+	return authority, nil
+}
+
+func (a TransitionalOwnerAuthority) AuthorizePermissionDecision(_ context.Context, principal externalidentity.Principal) error {
+	_, trusted := a.bindings[principal.BindingID]
+	if a.peerID == "" || principal.ID != a.peerID || !trusted {
+		return permissionrequest.ErrUnauthorized
+	}
+	return nil
+}
+
+func NewPermissionBridge(requests *permissionrequest.Manager, principals externalidentity.PrincipalDirectory, authority PermissionDecisionAuthority, sessions session.Service, participants session.ParticipantService, delivery *Service, resolution ...permissionrequest.ResolutionHandler) (*PermissionBridge, error) {
+	if requests == nil || principals == nil || authority == nil || sessions == nil || participants == nil || delivery == nil {
 		return nil, ErrInvalidEvent
 	}
 	if len(resolution) > 1 {
 		return nil, ErrInvalidEvent
 	}
-	bridge := &PermissionBridge{requests: requests, principals: principals, sessions: sessions, participants: participants, delivery: delivery}
+	bridge := &PermissionBridge{requests: requests, principals: principals, authority: authority, sessions: sessions, participants: participants, delivery: delivery}
 	if len(resolution) == 1 {
 		bridge.resolution = resolution[0]
 	}
@@ -54,7 +103,7 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 		return nil, loadErr
 	}
 	principal, err := b.principals.LookupPrincipal(ctx, externalidentity.PrincipalID(request.OwnerID))
-	if err != nil || principal.Authority != externalidentity.AuthorityOwner {
+	if err != nil || b.authority.AuthorizePermissionDecision(ctx, principal) != nil {
 		return nil, permissionrequest.ErrUnauthorized
 	}
 	bindings, err := b.participants.ListParticipantSessions(ctx, request.OwnerID)
@@ -100,8 +149,7 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 // handler; claim semantics in PermissionRequest prevent repeated decisions
 // from executing the action twice.
 func (b *PermissionBridge) Decide(ctx context.Context, sessionID session.ID, acting externalidentity.Principal, payload PermissionDecidedPayload) (*permissionrequest.Request, error) {
-	configured, err := b.principals.LookupPrincipal(ctx, acting.ID)
-	if err != nil || configured != acting || configured.Authority != externalidentity.AuthorityOwner {
+	if err := b.principals.ValidatePrincipal(ctx, acting, peer.ScopeConversation, peer.AssuranceAccount); err != nil || b.authority.AuthorizePermissionDecision(ctx, acting) != nil {
 		return nil, permissionrequest.ErrUnauthorized
 	}
 	bindings, err := b.participants.ListParticipants(ctx, sessionID)

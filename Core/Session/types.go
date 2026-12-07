@@ -96,6 +96,7 @@ type TrustedParticipantService interface {
 	ParticipantService
 	BindResolvedParticipant(context.Context, ID, ParticipantSource) (*ParticipantBinding, error)
 	ReconcileParticipantSources(context.Context, []ParticipantSource) error
+	ListParticipantSources(context.Context, ID, string) ([]ParticipantSource, error)
 }
 
 // ParticipantService is the durable participant-membership boundary used by
@@ -130,4 +131,5 @@ type Store interface {
 	ListPrincipalSessions(context.Context, string) ([]*ParticipantBinding, error)
 	BindResolvedSessionParticipant(context.Context, ID, ParticipantSource, time.Time) (*ParticipantBinding, error)
 	ReconcileSessionParticipantSources(context.Context, []ParticipantSource) error
+	ListSessionParticipantSources(context.Context, ID, string) ([]ParticipantSource, error)
 }

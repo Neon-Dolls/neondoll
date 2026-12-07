@@ -170,6 +170,46 @@ func createSchema(db *sql.DB) error {
 		return fmt.Errorf("pulse_checkpoints table: %v", err)
 	}
 
+	// Core 6 M7.1: canonical, Doll-scoped Peer identities, verified external
+	// bindings and Core-observed authentication evidence. These records are
+	// independent of legacy Owner state and of the selected Memory Provider.
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS peer_identities (
+			doll_id TEXT NOT NULL,
+			peer_id TEXT NOT NULL,
+			identity_json TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT (datetime('now')),
+			PRIMARY KEY (doll_id, peer_id),
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
+		CREATE TABLE IF NOT EXISTS peer_bindings (
+			doll_id TEXT NOT NULL,
+			binding_id TEXT NOT NULL,
+			peer_id TEXT NOT NULL,
+			gateway_instance TEXT NOT NULL,
+			transport TEXT NOT NULL,
+			account_namespace TEXT NOT NULL,
+			account_subject TEXT NOT NULL,
+			binding_json TEXT NOT NULL,
+			revoked_at TEXT,
+			PRIMARY KEY (doll_id, binding_id),
+			UNIQUE (doll_id, gateway_instance, transport, account_namespace, account_subject),
+			FOREIGN KEY (doll_id, peer_id) REFERENCES peer_identities(doll_id, peer_id)
+		);
+		CREATE INDEX IF NOT EXISTS peer_bindings_peer ON peer_bindings(doll_id, peer_id);
+		CREATE TABLE IF NOT EXISTS peer_evidence (
+			doll_id TEXT NOT NULL,
+			evidence_id TEXT NOT NULL,
+			evidence_json TEXT NOT NULL,
+			observed_at TEXT NOT NULL DEFAULT (datetime('now')),
+			PRIMARY KEY (doll_id, evidence_id),
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
+	`)
+	if err != nil {
+		return fmt.Errorf("peer identity tables: %v", err)
+	}
+
 	// Core 4 M1: Network state table — Core-local persistent bookkeeping
 	// for Doll Network identity, peer identity, and Body membership.
 	_, err = db.Exec(`
@@ -374,6 +414,13 @@ func createSchema(db *sql.DB) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("interaction_session_event_deliveries table: %v", err)
+	}
+	if exists, inspectErr := columnExists(db, "interaction_session_event_deliveries", "route_json"); inspectErr != nil {
+		return inspectErr
+	} else if !exists {
+		if _, alterErr := db.Exec(`ALTER TABLE interaction_session_event_deliveries ADD COLUMN route_json TEXT NOT NULL DEFAULT ''`); alterErr != nil {
+			return alterErr
+		}
 	}
 
 	// Core 5 permission requests are Core-owned durable decisions. Continuation

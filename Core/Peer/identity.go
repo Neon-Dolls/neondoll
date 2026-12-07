@@ -3,6 +3,8 @@
 package peer
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,14 +13,30 @@ import (
 
 const SchemaVersion = 1
 
+const (
+	ScopeConversation             = "conversation"
+	EvidenceMethodGatewayAccount  = "trusted_gateway_account"
+	VerificationMethodRecognition = "core_peer_recognition"
+	VerificationMethodProtected   = "core_protected_identity_recognition"
+	DefaultAccountEvidenceTTL     = 24 * time.Hour
+)
+
 type ID string
 
 var (
 	ErrInvalidIdentity       = errors.New("peer: invalid identity")
+	ErrIdentityNotFound      = errors.New("peer: identity not found")
+	ErrBindingConflict       = errors.New("peer: binding conflict")
 	ErrInvalidRelationship   = errors.New("peer: invalid relationship")
 	ErrInvalidDecision       = errors.New("peer: invalid authority decision")
 	ErrInsufficientAssurance = errors.New("peer: insufficient assurance")
+	ErrProtectedIdentity     = errors.New("peer: protected identity")
 )
+
+func GatewayEvidenceID(gateway, platform, subject string) string {
+	digest := sha256.Sum256([]byte(strings.Join([]string{strings.TrimSpace(gateway), strings.TrimSpace(platform), strings.TrimSpace(subject)}, "\x00")))
+	return "gateway-account:" + hex.EncodeToString(digest[:])
+}
 
 // Identity is a stable Core-level identity. It is independent of accounts,
 // transports, sessions, Gateway instances, and Body connections.
@@ -126,15 +144,20 @@ func (b Binding) Validate() error {
 	return nil
 }
 
-// AuthorizesEvidence reports whether a valid, unrevoked binding is fresh,
-// scoped, and strong enough for an operation. It does not authorize the
-// operation itself.
-func (b Binding) AuthorizesEvidence(at time.Time, scope string, required Assurance) bool {
+// AuthorizesAssociation reports whether the durable identity association is
+// active, scoped, and sufficiently verified. Authentication observation
+// freshness is deliberately evaluated separately.
+func (b Binding) AuthorizesAssociation(at time.Time, scope string, required Assurance) bool {
 	if b.Validate() != nil || at.IsZero() || strings.TrimSpace(scope) == "" || required.rank() < 0 || b.RevokedAt != nil && !b.RevokedAt.After(at) ||
-		b.Evidence.AuthenticatedAt.After(at) || b.Verification.VerifiedAt.After(at) ||
-		b.Evidence.FreshUntil != nil && !b.Evidence.FreshUntil.After(at) || b.Verification.FreshUntil != nil && !b.Verification.FreshUntil.After(at) ||
-		b.Verification.Assurance.rank() < required.rank() {
+		b.Verification.VerifiedAt.After(at) || b.Verification.Assurance.rank() < required.rank() {
 		return false
+	}
+	if b.Verification.FreshUntil != nil && !b.Verification.FreshUntil.After(at) {
+		// Expired stronger verification falls back to the durable account
+		// association; it cannot satisfy the stronger assurance anymore.
+		if b.Verification.Assurance.rank() <= AssuranceAccount.rank() || required.rank() > AssuranceAccount.rank() {
+			return false
+		}
 	}
 	for _, candidate := range b.Verification.Scope {
 		if candidate == scope {
@@ -142,6 +165,31 @@ func (b Binding) AuthorizesEvidence(at time.Time, scope string, required Assuran
 		}
 	}
 	return false
+}
+
+// AuthorizesEvidence additionally requires a current trusted authentication
+// observation for the exact external identity. A routine Gateway observation
+// has account assurance and therefore cannot renew or satisfy reverified
+// assurance.
+func (b Binding) AuthorizesEvidence(evidence TransportEvidence, at time.Time, scope string, required Assurance) bool {
+	if !b.AuthorizesAssociation(at, scope, required) || validateEvidence(evidence) != nil ||
+		evidence.AuthenticatedAt.After(at) || evidence.FreshUntil == nil || !evidence.FreshUntil.After(at) ||
+		evidenceAssurance(evidence).rank() < required.rank() {
+		return false
+	}
+	return evidence.EvidenceID == b.Evidence.EvidenceID &&
+		evidence.GatewayInstance == b.Evidence.GatewayInstance && evidence.Transport == b.Evidence.Transport &&
+		evidence.AccountNamespace == b.Evidence.AccountNamespace && evidence.AccountSubject == b.Evidence.AccountSubject &&
+		evidence.DeviceID == b.Evidence.DeviceID
+}
+
+func evidenceAssurance(evidence TransportEvidence) Assurance {
+	switch evidence.Method {
+	case EvidenceMethodGatewayAccount:
+		return AssuranceAccount
+	default:
+		return AssuranceNone
+	}
 }
 
 type ResolutionStatus string

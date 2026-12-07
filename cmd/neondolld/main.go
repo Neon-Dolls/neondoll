@@ -22,6 +22,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/DollMind"
 	"github.com/Neon-Dolls/neondoll/Core/Enrollment"
 	"github.com/Neon-Dolls/neondoll/Core/Extension"
+	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
 	"github.com/Neon-Dolls/neondoll/Core/Invitation"
@@ -30,6 +31,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/OwnerControl"
 	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
 	packagesourcelocal "github.com/Neon-Dolls/neondoll/Core/PackageSource/Local"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -177,12 +179,6 @@ func run() int {
 		defaults := config.Defaults()
 		cfg = &defaults
 	}
-	externalIdentityResolver, err := config.NewExternalIdentityResolver(cfg.Core)
-	if err != nil {
-		log.Error("external identity resolver setup error", map[string]any{"error": err.Error()})
-		return 1
-	}
-
 	modelResolver, err := config.NewModelResolver(cfg.Inference)
 	if err != nil {
 		log.Error("invalid model configuration", map[string]any{"error": err.Error()})
@@ -235,10 +231,37 @@ func run() int {
 	}
 	defer store.Close()
 	log.Info("persistence opened", map[string]any{"path": dbPath})
-
-	// Create the base context for all services.
+	dollID := cfg.Core.Profile
+	if dollID == "" {
+		dollID = "default"
+	}
+	// Create the base context before reconstructing Doll-scoped identity state.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	dollState, err := loadProductionDoll(ctx, store, dollID)
+	if err != nil {
+		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
+		return 1
+	}
+	peerStore, ok := store.(peer.Store)
+	if !ok {
+		log.Error("store does not implement Peer identity Store")
+		return 1
+	}
+	peerOptions := []peer.ServiceOption{}
+	if strings.TrimSpace(dollState.Owner.OwnerID) != "" {
+		peerOptions = append(peerOptions, peer.WithProtectedIdentity(peer.ID(dollState.Owner.OwnerID)))
+	}
+	peerService, err := peer.NewService(peerStore, dollID, peerOptions...)
+	if err != nil {
+		log.Error("Peer identity service setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	externalIdentityResolver, err := externalidentity.NewPeerResolver(peerService)
+	if err != nil {
+		log.Error("Peer identity resolver setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
 
 	// Construct process-local Core services over the daemon's existing durable
 	// store. The session service owns no transport or model context and remains
@@ -248,7 +271,7 @@ func run() int {
 		log.Error("store does not implement Interaction Session Store")
 		return 1
 	}
-	coreServices, err := runtime.NewServices(ctx, sessionStore, runtime.WithExternalIdentityResolver(externalIdentityResolver))
+	coreServices, err := runtime.NewServices(ctx, sessionStore, runtime.WithExternalIdentityResolver(externalIdentityResolver), runtime.WithPeerIdentityService(peerService))
 	if err != nil {
 		log.Error("Core runtime services setup error", map[string]any{"error": err.Error()})
 		return 1
@@ -258,9 +281,24 @@ func run() int {
 		log.Error("external identity reconciliation error", map[string]any{"error": "trusted participant service unavailable"})
 		return 1
 	}
-	configuredSources := make([]session.ParticipantSource, 0, len(cfg.Core.ExternalIdentities))
-	for _, mapping := range cfg.Core.ExternalIdentities {
-		configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: string(mapping.Identity.GatewayInstanceID), Platform: mapping.Identity.Platform, SubjectID: mapping.Identity.SubjectID, PrincipalID: string(mapping.Principal.ID)})
+	configuredSources := make([]session.ParticipantSource, 0)
+	peerIdentities, err := peerService.Identities(ctx)
+	if err != nil {
+		log.Error("Peer identity reconciliation error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	for _, identity := range peerIdentities {
+		bindings, bindingErr := peerService.Bindings(ctx, identity.ID)
+		if bindingErr != nil {
+			log.Error("Peer identity reconciliation error", map[string]any{"peer_id": identity.ID, "error": bindingErr.Error()})
+			return 1
+		}
+		for _, binding := range bindings {
+			if !binding.AuthorizesAssociation(time.Now().UTC(), peer.ScopeConversation, peer.AssuranceAccount) {
+				continue
+			}
+			configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: binding.Evidence.GatewayInstance, Platform: binding.Evidence.AccountNamespace, SubjectID: binding.Evidence.AccountSubject, PrincipalID: string(identity.ID)})
+		}
 	}
 	if err = trustedParticipants.ReconcileParticipantSources(ctx, configuredSources); err != nil {
 		log.Error("external identity reconciliation error", map[string]any{"error": err.Error()})
@@ -326,15 +364,6 @@ func run() int {
 		"local_id": string(body.LocalBodyID),
 		"count":    bodyRegistry.Count(),
 	})
-	dollID := cfg.Core.Profile
-	if dollID == "" {
-		dollID = "default"
-	}
-	dollState, err := loadProductionDoll(ctx, store, dollID)
-	if err != nil {
-		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
-		return 1
-	}
 	memoryProvider, err := memoryruntime.OpenActive(ctx, cfg.Memory, dollState.Identity.DollID, memoryruntime.Options{SecretsRoot: cfg.Paths.SecretsDir, DataRoot: cfg.Paths.DataDir})
 	if err != nil {
 		log.Error("Memory Provider startup error", map[string]any{"error": err.Error()})
@@ -466,8 +495,13 @@ func run() int {
 		log.Error("store does not implement Session Event Store")
 		return 1
 	}
+	transitionalAuthority, err := sessionevent.NewTransitionalOwnerAuthority(ctx, dollState.Owner.OwnerID, peerService)
+	if err != nil && strings.TrimSpace(dollState.Owner.OwnerID) != "" {
+		log.Error("transitional permission authority setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(ctx, coreServices, eventStore, permissionStore,
-		externalIdentityResolver, interactionRouter, actionPolicy,
+		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(transitionalAuthority),
 		runtime.WithPermissionManager(permissionManager), runtime.WithPermissionResolutionHandler(cognitionToolExecutor))
 	if err != nil {
 		log.Error("Gateway runtime setup error", map[string]any{"error": err.Error()})

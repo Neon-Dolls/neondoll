@@ -78,7 +78,7 @@ func TestCommunicationPeerDiscoveryThenSendUsesTrustedPrincipal(t *testing.T) {
 	policy := &permissionPolicy{decision: actionpolicy.DecisionAllow}
 	executor := NewToolExecutor(body.NewRegistry(), body.NewGuard(body.NewRegistry(), &recordingAuthority{}), policy, "doll")
 	sender := &communicationSender{
-		peers:  []communication.Peer{{PrincipalID: "owner-1", Authority: "owner", ActiveGatewayRoute: true, EligibleSessionCount: 1}},
+		peers:  []communication.Peer{{PrincipalID: "owner-1", ActiveGatewayRoute: true, EligibleSessionCount: 1}},
 		result: communication.Result{DeliveryID: "delivery-discovered", Status: sessionevent.DeliveryAccepted},
 	}
 	executor.SetCommunicationSender(sender)
@@ -160,7 +160,7 @@ func TestPulseCanDiscoverPeerThenCommunicateThroughSharedExecution(t *testing.T)
 	policy := &permissionPolicy{decision: actionpolicy.DecisionAllow}
 	executor := NewToolExecutor(body.NewRegistry(), body.NewGuard(body.NewRegistry(), &recordingAuthority{}), policy, "doll")
 	sender := &communicationSender{
-		peers:  []communication.Peer{{PrincipalID: "owner-1", Authority: "owner", ActiveGatewayRoute: true}},
+		peers:  []communication.Peer{{PrincipalID: "owner-1", ActiveGatewayRoute: true}},
 		result: communication.Result{DeliveryID: "pulse-discovered-delivery", Status: sessionevent.DeliveryAccepted},
 	}
 	executor.SetCommunicationSender(sender)

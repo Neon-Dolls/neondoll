@@ -56,17 +56,12 @@ selects the most recently observed active Gateway Session in which that
 principal is a participant. Equal timestamps use Session ID ordering. The
 selected Session is revalidated by SessionEvent delivery.
 
-External identity mappings are immutable runtime configuration. At daemon
-startup Core reconciles persisted binding provenance with that configuration.
-Removed mappings lose their derived binding; reassigned mappings lose the old
-principal binding and grant the new principal nothing until trusted ingress is
-observed. Another valid identity for the same principal, and unrelated
-participants in a multi-party Session, remain intact. Communication trusts the
-reconciled binding and does not repeat external authentication on each send.
-Participant rows created before provenance support are removed from outbound
-targeting during the first reconciliation because their mapping origin cannot
-be proven. Their Sessions and conversation references remain intact; the next
-trusted inbound event restores the binding.
+Core 6 uses only durable verified Peer bindings. Trusted ingress records the
+authenticated Gateway/platform/subject observation, while explicit recognition
+binds that observation to a stable Peer ID. Communication validates the exact
+Session participant route against its current binding during discovery,
+dispatch, and retry. A revoked or expired route is not advertised and is never
+silently redirected to another external recipient.
 
 The action passes through the existing action-wide policy before routing.
 `deny` is terminal and `require_approval` creates the existing durable

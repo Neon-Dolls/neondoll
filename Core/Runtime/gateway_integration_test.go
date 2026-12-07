@@ -15,12 +15,14 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Gateway"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Runtime"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 // telegramPR4Event matches contract.GatewayEventEnvelope in
@@ -121,7 +123,8 @@ type gatewayFixture struct {
 	store    persistence.Store
 	services *runtime.Services
 	runtime  *runtime.GatewayRuntime
-	resolver *externalidentity.MemoryResolver
+	resolver *externalidentity.PeerResolver
+	peers    *peer.Service
 	handler  *gatewayInteractionHandler
 	router   interaction.SessionRouter
 	session  *session.InteractionSession
@@ -136,14 +139,13 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	resolver, err := externalidentity.NewMemoryResolver([]externalidentity.Mapping{
-		{Identity: externalidentity.Identity{GatewayInstanceID: "gateway-main", Platform: "test", SubjectID: "owner-external"}, Principal: externalidentity.Principal{ID: "owner-core", Authority: externalidentity.AuthorityOwner}},
-		{Identity: externalidentity.Identity{GatewayInstanceID: "gateway-main", Platform: "telegram", SubjectID: "12345"}, Principal: externalidentity.Principal{ID: "owner-core", Authority: externalidentity.AuthorityOwner}},
-	})
+	resolver, peerService, err := peerfixture.New(context.Background(), store, "doll",
+		peerfixture.Binding{PeerID: "owner-core", BindingID: "test-owner", Gateway: "gateway-main", Platform: "test", Subject: "owner-external", Protected: true},
+		peerfixture.Binding{PeerID: "owner-core", BindingID: "telegram-owner", Gateway: "gateway-main", Platform: "telegram", Subject: "12345", Protected: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := runtime.NewServices(context.Background(), store.(session.Store), runtime.WithExternalIdentityResolver(resolver))
+	services, err := runtime.NewServices(context.Background(), store.(session.Store), runtime.WithExternalIdentityResolver(resolver), runtime.WithPeerIdentityService(peerService))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,8 +154,12 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store),
-		store.(permissionrequest.Store), resolver, router, actionpolicy.Default())
+		store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +170,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &gatewayFixture{store: store, services: services, runtime: gatewayRuntime, resolver: resolver,
+	return &gatewayFixture{store: store, services: services, runtime: gatewayRuntime, resolver: resolver, peers: peerService,
 		handler: handler, router: router, session: created, database: database}
 }
 
@@ -185,7 +191,7 @@ func (f *gatewayFixture) admitOwner(t *testing.T, adapter *hostedAdapter) {
 	if err != nil || response.CorrelationID != event.ID {
 		t.Fatalf("legacy response=%#v error=%v", response, err)
 	}
-	if f.handler.principal.ID != "owner-core" || f.handler.principal.Authority != externalidentity.AuthorityOwner {
+	if f.handler.principal.ID != "owner-core" {
 		t.Fatalf("resolved principal = %#v", f.handler.principal)
 	}
 }
@@ -411,14 +417,18 @@ func TestGatewayUnavailabilityAndRestartReplayDurableDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	services, err := runtime.NewServices(context.Background(), f.store.(session.Store), runtime.WithExternalIdentityResolver(f.resolver))
+	services, err := runtime.NewServices(context.Background(), f.store.(session.Store), runtime.WithExternalIdentityResolver(f.resolver), runtime.WithPeerIdentityService(f.services.Peers()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler := &gatewayInteractionHandler{}
 	router, _ := services.InteractionRouter(handler)
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := runtime.NewGatewayRuntime(context.Background(), services, f.store.(sessionevent.Store),
-		f.store.(permissionrequest.Store), f.resolver, router, actionpolicy.Default())
+		f.store.(permissionrequest.Store), f.resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,9 +469,13 @@ func TestGatewayRuntimeResumesReadyPermissionContinuationOnRestart(t *testing.T)
 		t.Fatal(err)
 	}
 	recorder := &permissionResolutionRecorder{}
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := runtime.NewGatewayRuntime(context.Background(), f.services, f.store.(sessionevent.Store),
 		f.store.(permissionrequest.Store), f.resolver, f.router, actionpolicy.Default(),
-		runtime.WithPermissionManager(manager), runtime.WithPermissionResolutionHandler(recorder))
+		runtime.WithPermissionManager(manager), runtime.WithPermissionResolutionHandler(recorder), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}

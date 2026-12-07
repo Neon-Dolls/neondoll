@@ -47,6 +47,24 @@ type PrimaryEvent struct {
 }
 
 func (e PrimaryEvent) Validate() error {
+	return e.ValidateRepresentation(IndividualPrimaryRepresentation{})
+}
+
+// PrimaryRepresentation validates whether an authenticated actor may act for
+// a logical Primary Peer. Core 6 ships only the individual rule. Keeping this
+// decision explicit prevents actor equality from becoming a universal data
+// model assumption while rejecting unsupported representatives by default.
+type PrimaryRepresentation interface {
+	AuthorizesPrimaryActor(actor, logical ID, eventType PrimaryEventType) bool
+}
+
+type IndividualPrimaryRepresentation struct{}
+
+func (IndividualPrimaryRepresentation) AuthorizesPrimaryActor(actor, logical ID, _ PrimaryEventType) bool {
+	return actor == logical
+}
+
+func (e PrimaryEvent) ValidateRepresentation(representation PrimaryRepresentation) error {
 	if e.SchemaVersion != SchemaVersion || strings.TrimSpace(e.EventID) == "" || e.At.IsZero() ||
 		strings.TrimSpace(e.TieBreaker) == "" || !validID(e.PeerID) || strings.TrimSpace(e.Provenance) == "" || e.Assurance.rank() < 0 {
 		return ErrInvalidRelationship
@@ -59,12 +77,12 @@ func (e PrimaryEvent) Validate() error {
 	}
 	switch e.Type {
 	case PrimaryEstablish:
-		if e.ActorKind != ActorPeer || e.ActorPeerID != e.PeerID || e.TargetPeerID != "" {
+		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
 		}
 		return RequireAssurance(e.Assurance, OperationPrimaryPeerChange)
 	case PrimaryAffirm:
-		if e.ActorKind != ActorPeer || e.ActorPeerID != e.PeerID || e.TargetPeerID != "" {
+		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
 		}
 	case PrimaryReleaseRequest:
@@ -72,12 +90,12 @@ func (e PrimaryEvent) Validate() error {
 			return ErrInvalidRelationship
 		}
 	case PrimaryReleaseGrant:
-		if e.ActorKind != ActorPeer || e.ActorPeerID != e.PeerID || e.TargetPeerID != "" {
+		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
 		}
 		return RequireAssurance(e.Assurance, OperationPrimaryPeerChange)
 	case PrimaryTransfer:
-		if e.ActorKind != ActorPeer || e.ActorPeerID != e.PeerID || !validID(e.TargetPeerID) || e.TargetPeerID == e.PeerID {
+		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || !validID(e.TargetPeerID) || e.TargetPeerID == e.PeerID {
 			return ErrInvalidRelationship
 		}
 		return RequireAssurance(e.Assurance, OperationPrimaryPeerChange)

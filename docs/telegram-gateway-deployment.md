@@ -35,25 +35,15 @@ Gateway does not rebuild `neondolld`.
    unset TELEGRAM_BOT_TOKEN
    ```
 
-4. Add the installation and the trusted sender mapping to `config.json`. Use
-   the SHA-256 printed in step 1 and the numeric Telegram user ID reported by
-   Telegram, not a username or a role claim from a message.
+4. Add the installation to `config.json`. Core no longer accepts configured
+   external-identity mappings. A trusted inbound Telegram account observation
+   can subsequently be recognized through the durable Peer binding service;
+   until then the authenticated sender remains an unknown participant.
 
    ```json
    {
      "core": {
-       "profile": "my-doll",
-       "external_identity_mappings": [{
-         "identity": {
-           "gateway_instance_id": "telegram-main",
-           "platform": "telegram",
-           "subject_id": "123456789"
-         },
-         "principal": {
-           "principal_id": "owner",
-           "authority": "owner"
-         }
-       }]
+      "profile": "my-doll"
      },
      "paths": {
        "state_dir": "/var/lib/neondoll/state",
