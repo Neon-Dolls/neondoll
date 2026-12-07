@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
@@ -103,12 +105,15 @@ func (i *GatewayIngress) HandleVerifiedInteraction(ctx context.Context, sessionI
 	if strings.TrimSpace(sender.Platform) == "" || strings.TrimSpace(sender.SubjectID) == "" || event == nil {
 		return nil, ErrInvalidRoute
 	}
-	principal, err := i.resolver.Resolve(ctx, externalidentity.PresentedIdentity{
+	presented := externalidentity.PresentedIdentity{
 		Identity: externalidentity.Identity{GatewayInstanceID: i.gateway, Platform: sender.Platform, SubjectID: sender.SubjectID},
 		Claims:   sender.Claims,
-	})
+	}
+	principal, evidence, err := resolveObservation(ctx, i.resolver, presented)
+	ctx = withPeerAttribution(ctx, PeerAttribution{EvidenceID: evidence.EvidenceID, AuthenticatedAt: evidence.AuthenticatedAt})
 	if err == nil {
 		ctx = withResolvedPrincipal(ctx, principal)
+		ctx = withPeerAttribution(ctx, PeerAttribution{PeerID: string(principal.ID), EvidenceID: evidence.EvidenceID, BindingID: principal.BindingID, AuthenticatedAt: evidence.AuthenticatedAt})
 	} else if !errors.Is(err, externalidentity.ErrUnmapped) {
 		return nil, err
 	}
@@ -121,6 +126,32 @@ func (i *GatewayIngress) HandleVerifiedInteraction(ctx context.Context, sessionI
 		}
 	}
 	return i.router.RouteInteraction(ctx, request)
+}
+
+func resolveObservation(ctx context.Context, resolver externalidentity.Resolver, presented externalidentity.PresentedIdentity) (externalidentity.Principal, peer.TransportEvidence, error) {
+	if observing, ok := resolver.(externalidentity.ObservationResolver); ok {
+		return observing.ResolveObservation(ctx, presented)
+	}
+	principal, err := resolver.Resolve(ctx, presented)
+	return principal, principal.Authentication, err
+}
+
+type PeerAttribution struct {
+	PeerID          string
+	EvidenceID      string
+	BindingID       string
+	AuthenticatedAt time.Time
+}
+
+type peerAttributionKey struct{}
+
+func withPeerAttribution(ctx context.Context, attribution PeerAttribution) context.Context {
+	return context.WithValue(ctx, peerAttributionKey{}, attribution)
+}
+
+func CurrentPeerAttribution(ctx context.Context) (PeerAttribution, bool) {
+	value, ok := ctx.Value(peerAttributionKey{}).(PeerAttribution)
+	return value, ok && value.EvidenceID != ""
 }
 
 type resolvedPrincipalKey struct{}

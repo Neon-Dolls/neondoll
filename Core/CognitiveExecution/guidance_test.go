@@ -55,3 +55,10 @@ func TestSharedInstructionsAdvertiseBoundedSelfOnlyWhenAvailable(t *testing.T) {
 		t.Fatalf("combined guidance = %q", got)
 	}
 }
+
+func TestSharedInstructionsAdvertiseAutonomousRelationshipsOnlyWhenAvailable(t *testing.T) {
+	tool := inference.Tool{Name: "core.peers__recognize", CapabilityID: peerCapability, OperationID: "recognize"}
+	if got := SharedInstructions([]inference.Tool{tool}); len(got) != 1 || got[0] != PeerGuidance {
+		t.Fatalf("Peer guidance = %q", got)
+	}
+}

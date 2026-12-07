@@ -20,13 +20,30 @@ type Store interface {
 	RecordPeerEvidence(context.Context, string, TransportEvidence) (TransportEvidence, error)
 	LoadPeerEvidence(context.Context, string, string) (TransportEvidence, error)
 	ListPeerEvidence(context.Context, string) ([]TransportEvidence, error)
+	RecognizePeer(context.Context, string, Identity, Binding, Relationship, *RelationshipDescription) error
+	EstablishPeerRelationship(context.Context, string, Relationship, *RelationshipDescription) error
+	LoadPeerRelationship(context.Context, string, ID) (Relationship, *RelationshipDescription, error)
+	ListPeerRelationships(context.Context, string, int, int) ([]Relationship, error)
+	ReplacePeerRelationshipDescription(context.Context, string, ID, uint64, RelationshipDescription) (bool, error)
+	EndPeerRelationship(context.Context, string, ID, uint64, time.Time) (bool, error)
 }
 
 type Service struct {
-	store     Store
-	dollID    string
-	clock     func() time.Time
-	protected map[ID]struct{}
+	store                 Store
+	dollID                string
+	clock                 func() time.Time
+	protected             map[ID]struct{}
+	maxRelationshipTokens int
+}
+
+func WithRelationshipMaxTokens(max int) ServiceOption {
+	return func(service *Service) error {
+		if max <= 0 {
+			return ErrInvalidRelationship
+		}
+		service.maxRelationshipTokens = max
+		return nil
+	}
 }
 
 type ServiceOption func(*Service) error
@@ -65,11 +82,25 @@ type BindingRequest struct {
 	RequestedAssurance Assurance
 }
 
+type RecognitionRequest struct {
+	EvidenceID         string
+	DisplayName        string
+	InitialDescription string
+	Provenance         string
+}
+
+type RelationshipRevisionRequest struct {
+	PeerID           ID
+	ExpectedRevision uint64
+	Content          string
+	Provenance       string
+}
+
 func NewService(store Store, dollID string, options ...ServiceOption) (*Service, error) {
 	if store == nil || strings.TrimSpace(dollID) == "" {
 		return nil, ErrInvalidIdentity
 	}
-	service := &Service{store: store, dollID: strings.TrimSpace(dollID), clock: func() time.Time { return time.Now().UTC() }, protected: make(map[ID]struct{})}
+	service := &Service{store: store, dollID: strings.TrimSpace(dollID), clock: func() time.Time { return time.Now().UTC() }, protected: make(map[ID]struct{}), maxRelationshipTokens: DefaultRelationshipMaxTokens}
 	for _, option := range options {
 		if option != nil {
 			if err := option(service); err != nil {
@@ -301,6 +332,10 @@ func (s *Service) Resolve(ctx context.Context, evidence TransportEvidence, scope
 	return Resolution{Status: ResolutionVerified, PeerID: binding.PeerID, Evidence: observed, Binding: &binding}, nil
 }
 
+// Recognize is the ordinary Doll-authored recognition boundary. Core allocates
+// identity and binding identifiers and derives the association exclusively
+// from a current trusted observation. It never accepts caller-selected Peer or
+// assurance identities.
 func validateEvidence(e TransportEvidence) error {
 	if strings.TrimSpace(e.EvidenceID) == "" || strings.TrimSpace(e.Transport) == "" || strings.TrimSpace(e.Method) == "" || e.AuthenticatedAt.IsZero() {
 		return ErrInvalidIdentity

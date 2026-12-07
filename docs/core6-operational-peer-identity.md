@@ -104,17 +104,17 @@ Serialized assertions never become trusted merely because they were imported.
 
 ## Reuse by later milestones
 
-M7.2 can list Core-observed evidence, create a stable identity, and establish a
-verified binding through the runtime Peer service. It must keep relationship
-descriptions separate and Doll-authored. M7.3 can use the same stable Peer IDs,
+M7.2 now uses Core-observed evidence to allocate a stable identity and establish
+a verified binding through the runtime Peer service. Relationship descriptions
+remain separate, bounded, and Doll-authored. M7.3 can use the same stable Peer IDs,
 assurance checks, and explicit actor-resolution boundary for allegiance. M8
 will reconcile authority; ordinary recognition in this milestone grants no
 technical authority.
 
 ## Current limitations
 
-- Binding establishment is an internal production service boundary; M7.2 will
-  expose the cognitive recognition operation.
+- Ordinary binding establishment is exposed only through M7.2's cognitive
+  recognition operation; protected establishment remains internal.
 - Core 6 supports individual Primary Peer representation only.
 - Revoked external tuples are intentionally not reassigned in M7.1.
 - Ordinary Gateway observations refresh current account authentication without
@@ -123,8 +123,5 @@ technical authority.
 - Transitional permission authority is limited to protected bindings known at
   daemon composition time. Adding another protected binding requires runtime
   reconstruction; M7.3/M8 remove this temporary boundary.
-- The M7.1 binding operation is an internal service boundary; until M7.2 adds a
-  cognitive recognition operation, deployments need trusted composition code
-  to turn observed evidence into a binding.
 - DollCard v2 archive import/export is deferred; imported verification data
   will require destination-side trust validation.

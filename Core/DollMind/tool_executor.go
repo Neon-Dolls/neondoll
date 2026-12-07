@@ -18,6 +18,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Memory"
 	"github.com/Neon-Dolls/neondoll/Core/PackageSource"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
@@ -43,6 +44,7 @@ type ToolExecutor struct {
 	communication       communication.Sender
 	memory              memory.Provider
 	self                *selfstate.Manager
+	peers               *peer.Service
 	skills              skill.Catalog
 	packageSources      packageSourceService
 	recoveryMu          sync.Mutex
@@ -93,6 +95,12 @@ func WithMemoryProvider(provider memory.Provider) ToolExecutorOption {
 // operation through the existing authorized cognitive tool path.
 func WithSelfManager(manager *selfstate.Manager) ToolExecutorOption {
 	return func(executor *ToolExecutor) { executor.self = manager }
+}
+
+// WithPeerRelationships exposes canonical Peer recognition and Doll-authored
+// relationship operations through cognition. It confers no authority.
+func WithPeerRelationships(service *peer.Service) ToolExecutorOption {
+	return func(executor *ToolExecutor) { executor.peers = service }
 }
 
 // WithSkillCatalog exposes compact discovery and selective instruction loading
@@ -169,7 +177,7 @@ func NewToolExecutor(registry *body.Registry, guard *body.Guard, actionPolicy ac
 // Tools projects each currently available semantic capability/operation once.
 // Body selection stays internal; provider-visible names never encode identity.
 func (executor *ToolExecutor) Tools() []inference.Tool {
-	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.skills == nil && executor.packageSources == nil && executor.reflectionRequester == nil {
+	if executor.registry == nil && executor.communication == nil && executor.memory == nil && executor.self == nil && executor.peers == nil && executor.skills == nil && executor.packageSources == nil && executor.reflectionRequester == nil {
 		return nil
 	}
 	var bodies []body.Body
@@ -198,6 +206,9 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 	}
 	if executor.self != nil {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
+	}
+	if executor.peers != nil {
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -239,7 +250,7 @@ func (executor *ToolExecutor) recordReflectiveOutcome(correlation cognitiveexecu
 	if correlation.Purpose == inference.PurposeReflect {
 		return
 	}
-	if result.Status == inference.ToolResultSuccess && ((tool.CapabilityID == skillCapability && (tool.OperationID == skillOperationList || tool.OperationID == skillOperationRead || tool.OperationID == skillOperationRecordSelection)) || (tool.CapabilityID == memoryCapability && tool.OperationID == memoryOperationRecall) || tool.CapabilityID == cognitionCapability) {
+	if result.Status == inference.ToolResultSuccess && ((tool.CapabilityID == skillCapability && (tool.OperationID == skillOperationList || tool.OperationID == skillOperationRead || tool.OperationID == skillOperationRecordSelection)) || (tool.CapabilityID == memoryCapability && tool.OperationID == memoryOperationRecall) || (tool.CapabilityID == peerCapability && (tool.OperationID == peerOperationList || tool.OperationID == peerOperationRead)) || tool.CapabilityID == cognitionCapability) {
 		return
 	}
 	identity := correlation.CognitiveRunID
@@ -320,6 +331,9 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		case selfOperationRevise:
 			return executor.reviseSelf(ctx, call)
 		}
+	}
+	if tool.CapabilityID == peerCapability {
+		return executor.executePeerTool(ctx, correlation, call, tool.OperationID)
 	}
 	if tool.CapabilityID == skillCapability {
 		switch tool.OperationID {

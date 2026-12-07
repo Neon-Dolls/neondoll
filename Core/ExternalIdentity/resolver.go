@@ -44,6 +44,13 @@ type Resolver interface {
 	Resolve(context.Context, PresentedIdentity) (Principal, error)
 }
 
+// ObservationResolver returns the exact Core-observed authentication evidence
+// even when no canonical Peer association exists. Trusted Gateway ingress uses
+// this reference to let cognition choose ordinary recognition.
+type ObservationResolver interface {
+	ResolveObservation(context.Context, PresentedIdentity) (Principal, peer.TransportEvidence, error)
+}
+
 type PrincipalResolver interface {
 	Resolver
 	LookupPrincipal(context.Context, PrincipalID) (Principal, error)

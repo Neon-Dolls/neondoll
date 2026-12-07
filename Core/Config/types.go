@@ -12,6 +12,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Memory"
 	packagesource "github.com/Neon-Dolls/neondoll/Core/PackageSource"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 )
@@ -41,12 +42,17 @@ type Config struct {
 	Extensions     []ExtensionManifest         `json:"extensions,omitempty"`
 	Memory         memory.Configuration        `json:"memory,omitempty"`
 	Self           SelfConfig                  `json:"self,omitempty"`
+	Peers          PeerConfig                  `json:"peers,omitempty"`
 	Skills         skill.Configuration         `json:"skills,omitempty"`
 	PackageSources packagesource.Configuration `json:"package_sources,omitempty"`
 }
 
 type SelfConfig struct {
 	MaxTokens int `json:"max_tokens"`
+}
+
+type PeerConfig struct {
+	RelationshipMaxTokens int `json:"relationship_max_tokens"`
 }
 
 type ExtensionArtifact struct {
@@ -193,6 +199,7 @@ func Defaults() Config {
 			Enabled: false,
 		},
 		Self:   SelfConfig{MaxTokens: selfstate.DefaultMaxTokens},
+		Peers:  PeerConfig{RelationshipMaxTokens: peer.DefaultRelationshipMaxTokens},
 		Skills: skill.DefaultConfiguration(), PackageSources: packagesource.DefaultConfiguration(),
 	}
 }
@@ -218,6 +225,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Self.MaxTokens <= 0 {
 		return nil, fmt.Errorf("config self: max_tokens must be positive")
+	}
+	if cfg.Peers.RelationshipMaxTokens <= 0 {
+		return nil, fmt.Errorf("config peers: relationship_max_tokens must be positive")
 	}
 	if err := cfg.Skills.Validate(); err != nil {
 		return nil, fmt.Errorf("config skills: %w", err)

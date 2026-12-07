@@ -16,17 +16,20 @@ import (
 )
 
 type principalHandler struct {
-	mu        sync.Mutex
-	principal externalidentity.Principal
-	mapped    bool
-	text      string
+	mu          sync.Mutex
+	principal   externalidentity.Principal
+	mapped      bool
+	text        string
+	attribution interaction.PeerAttribution
+	attributed  bool
 }
 
 func (h *principalHandler) HandleInteraction(ctx context.Context, _ *session.InteractionSession, event *events.Event) (*events.Event, error) {
 	principal, mapped := interaction.ResolvedPrincipal(ctx)
+	attribution, attributed := interaction.CurrentPeerAttribution(ctx)
 	payload, _ := event.Payload.(events.MessagePayload)
 	h.mu.Lock()
-	h.principal, h.mapped, h.text = principal, mapped, payload.Text
+	h.principal, h.mapped, h.text, h.attribution, h.attributed = principal, mapped, payload.Text, attribution, attributed
 	h.mu.Unlock()
 	response := events.NewResponse(event.ID, event.DollID, "routed")
 	return &response, nil
@@ -100,6 +103,9 @@ func TestGatewayIngressLeavesUnknownSenderUnmapped(t *testing.T) {
 	}
 	if handler.mapped || handler.principal != (externalidentity.Principal{}) {
 		t.Fatalf("unknown sender gained principal: %#v, mapped=%v", handler.principal, handler.mapped)
+	}
+	if !handler.attributed || handler.attribution.EvidenceID == "" || handler.attribution.PeerID != "" {
+		t.Fatalf("unknown sender attribution = %#v, present=%v", handler.attribution, handler.attributed)
 	}
 	bindings, err := sessions.(session.ParticipantService).ListParticipants(context.Background(), sessionID)
 	if err != nil || len(bindings) != 0 {

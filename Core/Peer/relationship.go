@@ -8,9 +8,13 @@ import (
 )
 
 type Relationship struct {
-	PeerID       ID        `json:"peer_id"`
-	RecognizedAt time.Time `json:"recognized_at"`
+	PeerID       ID         `json:"peer_id"`
+	RecognizedAt time.Time  `json:"recognized_at"`
+	EndedAt      *time.Time `json:"ended_at,omitempty"`
+	Provenance   string     `json:"provenance,omitempty"`
 }
+
+func (r Relationship) Active() bool { return r.EndedAt == nil }
 
 type PrimaryEventType string
 

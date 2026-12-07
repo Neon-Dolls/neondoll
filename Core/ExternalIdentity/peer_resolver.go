@@ -52,22 +52,29 @@ func NewPeerResolver(peers PeerRegistry, options ...PeerResolverOption) (*PeerRe
 }
 
 func (r *PeerResolver) Resolve(ctx context.Context, presented PresentedIdentity) (Principal, error) {
+	principal, _, err := r.ResolveObservation(ctx, presented)
+	return principal, err
+}
+
+func (r *PeerResolver) ResolveObservation(ctx context.Context, presented PresentedIdentity) (Principal, peer.TransportEvidence, error) {
 	identity, err := validatedIdentity(presented.Identity)
 	if err != nil {
-		return Principal{}, err
+		return Principal{}, peer.TransportEvidence{}, err
 	}
 	evidence, err := r.peers.ObserveGateway(ctx, string(identity.GatewayInstanceID), identity.Platform, identity.SubjectID, r.clock())
 	if err != nil {
-		return Principal{}, err
+		return Principal{}, peer.TransportEvidence{}, err
 	}
 	resolution, err := r.peers.Resolve(ctx, evidence, peer.ScopeConversation, peer.AssuranceAccount)
 	if err != nil {
-		return Principal{}, err
+		return Principal{}, evidence, err
 	}
 	if resolution.Status != peer.ResolutionVerified {
-		return Principal{}, ErrUnmapped
+		return Principal{}, evidence, ErrUnmapped
 	}
-	return Principal{ID: PrincipalID(resolution.PeerID), BindingID: resolution.Binding.BindingID, Assurance: resolution.Binding.Verification.Assurance, Authentication: resolution.Evidence}, nil
+	// This inbound authentication is account-level even when the durable
+	// association has historical stronger verification.
+	return Principal{ID: PrincipalID(resolution.PeerID), BindingID: resolution.Binding.BindingID, Assurance: peer.AssuranceAccount, Authentication: resolution.Evidence}, evidence, nil
 }
 
 func (r *PeerResolver) LookupPrincipal(ctx context.Context, id PrincipalID) (Principal, error) {
