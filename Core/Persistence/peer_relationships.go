@@ -16,25 +16,25 @@ func (s *store) RecognizePeer(ctx context.Context, dollID string, identity peer.
 	if strings.TrimSpace(dollID) == "" || identity.Validate() != nil || binding.Validate() != nil || binding.PeerID != identity.ID || relationship.PeerID != identity.ID {
 		return peer.ErrInvalidRelationship
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	write, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer write.rollback(context.Background())
 	identityJSON, _ := json.Marshal(identity)
-	if _, err = tx.ExecContext(ctx, `INSERT INTO peer_identities(doll_id,peer_id,identity_json) VALUES(?,?,?)`, dollID, identity.ID, identityJSON); err != nil {
+	if _, err = write.conn.ExecContext(ctx, `INSERT INTO peer_identities(doll_id,peer_id,identity_json) VALUES(?,?,?)`, dollID, identity.ID, identityJSON); err != nil {
 		return mapPeerWriteError(err)
 	}
-	if err = insertPeerBinding(ctx, tx, dollID, binding); err != nil {
+	if err = insertPeerBinding(ctx, write.conn, dollID, binding); err != nil {
 		return err
 	}
-	if err = insertPeerRelationship(ctx, tx, dollID, relationship, description); err != nil {
+	if err = insertPeerRelationship(ctx, write.conn, dollID, relationship, description); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return write.commit(ctx)
 }
 
-func insertPeerRelationship(ctx context.Context, tx *sql.Tx, dollID string, relationship peer.Relationship, description *peer.RelationshipDescription) error {
+func insertPeerRelationship(ctx context.Context, tx peerSQLExecutor, dollID string, relationship peer.Relationship, description *peer.RelationshipDescription) error {
 	if relationship.StateRevision != 1 {
 		return peer.ErrInvalidRelationship
 	}
@@ -157,11 +157,11 @@ func decodeRelationship(relationshipJSON, descriptionJSON []byte) (peer.Relation
 func (s *store) ListPeerRelationships(ctx context.Context, dollID string, query peer.RelationshipQuery) ([]peer.RelationshipSummary, error) {
 	pattern := "%" + strings.ToLower(strings.TrimSpace(query.Text)) + "%"
 	rows, err := s.db.QueryContext(ctx, `SELECT r.relationship_json,r.description_revision,r.state_revision,
-		COALESCE((SELECT MIN(json_extract(b.binding_json,'$.claim.display_name')) FROM peer_bindings b
-		WHERE b.doll_id=r.doll_id AND b.peer_id=r.peer_id AND trim(COALESCE(json_extract(b.binding_json,'$.claim.display_name'),''))<>''),'')
+		substr(COALESCE((SELECT MIN(json_extract(b.binding_json,'$.claim.display_name')) FROM peer_bindings b
+		WHERE b.doll_id=r.doll_id AND b.peer_id=r.peer_id AND trim(COALESCE(json_extract(b.binding_json,'$.claim.display_name'),''))<>''),''),1,?)
 		FROM peer_relationships r WHERE r.doll_id=? AND (? OR r.ended_at IS NULL) AND
 		(?='' OR lower(r.peer_id) LIKE ? OR EXISTS (SELECT 1 FROM peer_bindings b WHERE b.doll_id=r.doll_id AND b.peer_id=r.peer_id AND lower(COALESCE(json_extract(b.binding_json,'$.claim.display_name'),'')) LIKE ?))
-		ORDER BY r.peer_id LIMIT ? OFFSET ?`, dollID, query.IncludeEnded, strings.TrimSpace(query.Text), pattern, pattern, query.Limit, query.Offset)
+		ORDER BY r.peer_id LIMIT ? OFFSET ?`, peer.MaxRelationshipDisplayLabelRunes, dollID, query.IncludeEnded, strings.TrimSpace(query.Text), pattern, pattern, query.Limit, query.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -224,14 +224,21 @@ func (s *store) ReplacePeerRelationshipDescription(ctx context.Context, dollID s
 }
 
 func (s *store) EndPeerRelationship(ctx context.Context, dollID string, id peer.ID, expected uint64, at time.Time) (peer.Relationship, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	write, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return peer.Relationship{}, false, err
 	}
-	defer tx.Rollback()
+	defer write.rollback(context.Background())
+	var primaryID string
+	if stateErr := write.conn.QueryRowContext(ctx, `SELECT COALESCE(json_extract(state_json,'$.peer_id'),'') FROM peer_primary_state WHERE doll_id=?`, dollID).Scan(&primaryID); stateErr != nil && !errors.Is(stateErr, sql.ErrNoRows) {
+		return peer.Relationship{}, false, stateErr
+	}
+	if peer.ID(primaryID) == id {
+		return peer.Relationship{}, false, peer.ErrPrimaryRelationship
+	}
 	var data []byte
 	var stateRevision uint64
-	if err = tx.QueryRowContext(ctx, `SELECT relationship_json,state_revision FROM peer_relationships WHERE doll_id=? AND peer_id=? AND ended_at IS NULL`, dollID, id).Scan(&data, &stateRevision); errors.Is(err, sql.ErrNoRows) {
+	if err = write.conn.QueryRowContext(ctx, `SELECT relationship_json,state_revision FROM peer_relationships WHERE doll_id=? AND peer_id=? AND ended_at IS NULL`, dollID, id).Scan(&data, &stateRevision); errors.Is(err, sql.ErrNoRows) {
 		return peer.Relationship{}, false, peer.ErrRelationshipNotFound
 	} else if err != nil {
 		return peer.Relationship{}, false, err
@@ -246,7 +253,7 @@ func (s *store) EndPeerRelationship(ctx context.Context, dollID string, id peer.
 	relationship.EndedAt = &at
 	relationship.StateRevision = stateRevision + 1
 	data, _ = json.Marshal(relationship)
-	result, err := tx.ExecContext(ctx, `UPDATE peer_relationships SET relationship_json=?,state_revision=?,ended_at=? WHERE doll_id=? AND peer_id=? AND ended_at IS NULL AND state_revision=?`, data, relationship.StateRevision, at.Format(time.RFC3339Nano), dollID, id, expected)
+	result, err := write.conn.ExecContext(ctx, `UPDATE peer_relationships SET relationship_json=?,state_revision=?,ended_at=? WHERE doll_id=? AND peer_id=? AND ended_at IS NULL AND state_revision=?`, data, relationship.StateRevision, at.Format(time.RFC3339Nano), dollID, id, expected)
 	if err != nil {
 		return peer.Relationship{}, false, err
 	}
@@ -254,7 +261,7 @@ func (s *store) EndPeerRelationship(ctx context.Context, dollID string, id peer.
 	if changed != 1 {
 		return peer.Relationship{}, false, nil
 	}
-	if err = tx.Commit(); err != nil {
+	if err = write.commit(ctx); err != nil {
 		return peer.Relationship{}, false, err
 	}
 	return relationship, true, nil
