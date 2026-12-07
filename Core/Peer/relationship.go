@@ -8,13 +8,27 @@ import (
 )
 
 type Relationship struct {
-	PeerID       ID         `json:"peer_id"`
-	RecognizedAt time.Time  `json:"recognized_at"`
-	EndedAt      *time.Time `json:"ended_at,omitempty"`
-	Provenance   string     `json:"provenance,omitempty"`
+	PeerID        ID         `json:"peer_id"`
+	StateRevision uint64     `json:"state_revision"`
+	RecognizedAt  time.Time  `json:"recognized_at"`
+	EndedAt       *time.Time `json:"ended_at,omitempty"`
+	Provenance    string     `json:"provenance,omitempty"`
 }
 
 func (r Relationship) Active() bool { return r.EndedAt == nil }
+
+type RelationshipQuery struct {
+	Offset       int
+	Limit        int
+	Text         string
+	IncludeEnded bool
+}
+
+type RelationshipSummary struct {
+	Relationship        Relationship
+	DisplayLabel        string
+	DescriptionRevision uint64
+}
 
 type PrimaryEventType string
 
@@ -176,7 +190,7 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 func ValidateRelationships(relationships []Relationship, primary PrimaryState) error {
 	seen := map[ID]bool{}
 	for _, relationship := range relationships {
-		if !validID(relationship.PeerID) || relationship.RecognizedAt.IsZero() || seen[relationship.PeerID] {
+		if !validID(relationship.PeerID) || relationship.StateRevision == 0 || relationship.RecognizedAt.IsZero() || seen[relationship.PeerID] {
 			return ErrInvalidRelationship
 		}
 		seen[relationship.PeerID] = true

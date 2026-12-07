@@ -51,7 +51,7 @@ func MigrateLegacyOwner(owner LegacyOwner, at time.Time, assurance Assurance) (L
 	}
 	return LegacyOwnerMigration{
 		Peer:            Identity{SchemaVersion: SchemaVersion, ID: id, CreatedAt: at},
-		Relationship:    Relationship{PeerID: id, RecognizedAt: at},
+		Relationship:    Relationship{PeerID: id, StateRevision: 1, RecognizedAt: at},
 		PrimaryEvent:    event,
 		LegacyProse:     owner.Content,
 		ProseProvenance: "core5:owner/owner.md",

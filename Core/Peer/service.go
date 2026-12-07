@@ -16,16 +16,17 @@ type Store interface {
 	LoadPeerBinding(context.Context, string, string) (Binding, error)
 	ListPeerBindings(context.Context, string, ID) ([]Binding, error)
 	ResolvePeerBinding(context.Context, string, TransportEvidence) (Binding, error)
+	LoadPeerBindingAssociation(context.Context, string, TransportEvidence) (Binding, error)
 	RevokePeerBinding(context.Context, string, string, time.Time) (bool, error)
 	RecordPeerEvidence(context.Context, string, TransportEvidence) (TransportEvidence, error)
 	LoadPeerEvidence(context.Context, string, string) (TransportEvidence, error)
 	ListPeerEvidence(context.Context, string) ([]TransportEvidence, error)
 	RecognizePeer(context.Context, string, Identity, Binding, Relationship, *RelationshipDescription) error
-	EstablishPeerRelationship(context.Context, string, Relationship, *RelationshipDescription) error
+	EstablishPeerRelationship(context.Context, string, Relationship, *RelationshipDescription, uint64) (Relationship, *RelationshipDescription, bool, error)
 	LoadPeerRelationship(context.Context, string, ID) (Relationship, *RelationshipDescription, error)
-	ListPeerRelationships(context.Context, string, int, int) ([]Relationship, error)
-	ReplacePeerRelationshipDescription(context.Context, string, ID, uint64, RelationshipDescription) (bool, error)
-	EndPeerRelationship(context.Context, string, ID, uint64, time.Time) (bool, error)
+	ListPeerRelationships(context.Context, string, RelationshipQuery) ([]RelationshipSummary, error)
+	ReplacePeerRelationshipDescription(context.Context, string, ID, uint64, RelationshipDescription) (Relationship, RelationshipDescription, bool, error)
+	EndPeerRelationship(context.Context, string, ID, uint64, time.Time) (Relationship, bool, error)
 }
 
 type Service struct {
@@ -83,17 +84,19 @@ type BindingRequest struct {
 }
 
 type RecognitionRequest struct {
-	EvidenceID         string
-	DisplayName        string
-	InitialDescription string
-	Provenance         string
+	EvidenceID            string
+	PeerID                ID
+	ExpectedStateRevision *uint64
+	DisplayName           string
+	InitialDescription    string
+	Provenance            string
 }
 
 type RelationshipRevisionRequest struct {
-	PeerID           ID
-	ExpectedRevision uint64
-	Content          string
-	Provenance       string
+	PeerID                ID
+	ExpectedStateRevision uint64
+	Content               string
+	Provenance            string
 }
 
 func NewService(store Store, dollID string, options ...ServiceOption) (*Service, error) {

@@ -15,13 +15,30 @@ and Reflection. Unknown authenticated Interaction context contains a bounded
 opaque evidence reference, never caller-asserted assurance or identity fields.
 Recognized participants contribute only their stable Peer reference and current
 Doll-authored relationship description. The catalog is paged (at most 100 per
-call); descriptions are loaded selectively.
+call); descriptions are loaded selectively. Listing supports bounded text
+filtering by stable Peer ID or binding display label and can explicitly include
+ended relationships. When several labels exist, Core returns the
+lexicographically smallest non-empty label. Labels are unverified discovery
+aids, never identity equivalence or authority.
+
+`recognize` has two mutually exclusive paths. `evidence_id` recognizes the
+current authenticated external identity through the canonical M7.1 resolution
+boundary. `peer_id` establishes or reestablishes a relationship with an
+existing Doll-scoped canonical identity without changing bindings,
+authentication freshness, assurance, authority, or allegiance. The latter
+requires the current relationship `state_revision`; it remains available when
+all communication routes are revoked or offline.
 
 Relationship prose is a complete current Markdown-like document authored only
 through Doll cognition. Its default budget is 1,000 estimated tokens and is
 configured with `peers.relationship_max_tokens`. The estimate is one token per
-four Unicode code points, so provider tokenization may differ. Revisions use an
-expected numeric revision and atomic compare-and-swap; invalid, stale,
+four Unicode code points, so provider tokenization may differ. A monotonic
+relationship `state_revision` advances on initial establishment, prose
+replacement, ending, and reestablishment. Description revision is separate.
+Every lifecycle mutation uses the expected state revision in an atomic
+compare-and-swap, preventing an old operation from crossing an end/reestablish
+ABA cycle. Idempotently recognizing an already active relationship does not
+advance state. Invalid, stale,
 cancelled, oversized, or failed writes preserve the prior value. Core retains
 only the active description, not an unbounded revision history.
 
@@ -30,6 +47,14 @@ memories, and authority records. Re-recognition of the same active account
 reuses that identity. Protected transitional authority identities cannot be
 ended or claimed through these ordinary operations. M7.3 will replace that
 temporary protection with operational Primary allegiance.
+
+Gateway ingress installs a context-scoped trusted attribution object for the
+authorized Interaction. When recognition uses that exact evidence reference,
+Core canonically resolves the new binding, registers the Peer through the
+existing trusted Session participant service, and refreshes subsequent
+inference context in the same tool loop. Recognizing any other evidence cannot
+replace the current participant attribution. No new observation or global
+mutable participant context is created.
 
 ## Boundaries and limitations
 

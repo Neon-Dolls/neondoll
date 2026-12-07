@@ -130,6 +130,11 @@ func (s *store) ResolvePeerBinding(ctx context.Context, dollID string, evidence 
 		dollID, evidence.GatewayInstance, evidence.Transport, evidence.AccountNamespace, evidence.AccountSubject))
 }
 
+func (s *store) LoadPeerBindingAssociation(ctx context.Context, dollID string, evidence peer.TransportEvidence) (peer.Binding, error) {
+	return scanPeerBinding(s.db.QueryRowContext(ctx, `SELECT binding_json, revoked_at FROM peer_bindings WHERE doll_id=? AND gateway_instance=? AND transport=? AND account_namespace=? AND account_subject=?`,
+		dollID, evidence.GatewayInstance, evidence.Transport, evidence.AccountNamespace, evidence.AccountSubject))
+}
+
 type peerRowScanner interface{ Scan(...any) error }
 
 func scanPeerBinding(row peerRowScanner) (peer.Binding, error) {

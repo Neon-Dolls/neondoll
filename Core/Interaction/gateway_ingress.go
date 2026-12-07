@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Peer"
@@ -110,20 +109,21 @@ func (i *GatewayIngress) HandleVerifiedInteraction(ctx context.Context, sessionI
 		Claims:   sender.Claims,
 	}
 	principal, evidence, err := resolveObservation(ctx, i.resolver, presented)
-	ctx = withPeerAttribution(ctx, PeerAttribution{EvidenceID: evidence.EvidenceID, AuthenticatedAt: evidence.AuthenticatedAt})
+	attribution := peer.NewInteractionAttribution(evidence)
+	ctx = peer.WithInteractionAttribution(ctx, attribution)
 	if err == nil {
 		ctx = withResolvedPrincipal(ctx, principal)
-		ctx = withPeerAttribution(ctx, PeerAttribution{PeerID: string(principal.ID), EvidenceID: evidence.EvidenceID, BindingID: principal.BindingID, AuthenticatedAt: evidence.AuthenticatedAt})
+		attribution.SetInitialRecognized(peer.ID(principal.ID), principal.BindingID)
 	} else if !errors.Is(err, externalidentity.ErrUnmapped) {
 		return nil, err
 	}
 	owner := session.Owner{Kind: session.OwnerGateway, InstanceID: string(i.gateway)}
 	request := RouteRequest{SessionID: sessionID, Owner: owner, Event: event}
-	if err == nil {
-		request.onAuthorized = func(ctx context.Context, resolved *session.InteractionSession) error {
-			_, bindErr := i.participants.BindResolvedParticipant(ctx, resolved.ID, session.ParticipantSource{SessionID: resolved.ID, GatewayInstanceID: string(i.gateway), Platform: sender.Platform, SubjectID: sender.SubjectID, PrincipalID: string(principal.ID)})
+	request.onAuthorized = func(ctx context.Context, resolved *session.InteractionSession) error {
+		return attribution.AuthorizeRegistration(ctx, func(ctx context.Context, id peer.ID) error {
+			_, bindErr := i.participants.BindResolvedParticipant(ctx, resolved.ID, session.ParticipantSource{SessionID: resolved.ID, GatewayInstanceID: string(i.gateway), Platform: sender.Platform, SubjectID: sender.SubjectID, PrincipalID: string(id)})
 			return bindErr
-		}
+		})
 	}
 	return i.router.RouteInteraction(ctx, request)
 }
@@ -136,22 +136,15 @@ func resolveObservation(ctx context.Context, resolver externalidentity.Resolver,
 	return principal, principal.Authentication, err
 }
 
-type PeerAttribution struct {
-	PeerID          string
-	EvidenceID      string
-	BindingID       string
-	AuthenticatedAt time.Time
-}
-
-type peerAttributionKey struct{}
-
-func withPeerAttribution(ctx context.Context, attribution PeerAttribution) context.Context {
-	return context.WithValue(ctx, peerAttributionKey{}, attribution)
-}
+type PeerAttribution = peer.InteractionAttributionSnapshot
 
 func CurrentPeerAttribution(ctx context.Context) (PeerAttribution, bool) {
-	value, ok := ctx.Value(peerAttributionKey{}).(PeerAttribution)
-	return value, ok && value.EvidenceID != ""
+	attribution, ok := peer.InteractionAttributionFromContext(ctx)
+	if !ok {
+		return PeerAttribution{}, false
+	}
+	value := attribution.Snapshot()
+	return value, value.EvidenceID != ""
 }
 
 type resolvedPrincipalKey struct{}
