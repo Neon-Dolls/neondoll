@@ -129,8 +129,9 @@ func withResolvedPrincipal(ctx context.Context, principal externalidentity.Princ
 	return context.WithValue(ctx, resolvedPrincipalKey{}, principal)
 }
 
-// ResolvedPrincipal returns the Core-configured principal attached by trusted
-// Gateway ingress. An unmapped sender returns ok=false and has no authority.
+// ResolvedPrincipal returns the durable Peer and exact authenticated binding
+// attached by trusted Gateway ingress. An unmapped sender returns ok=false and
+// has no authority.
 func ResolvedPrincipal(ctx context.Context) (principal externalidentity.Principal, ok bool) {
 	principal, ok = ctx.Value(resolvedPrincipalKey{}).(externalidentity.Principal)
 	return principal, ok

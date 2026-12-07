@@ -13,7 +13,7 @@ func testBinding(id, gateway string, assurance Assurance) Binding {
 	return Binding{
 		SchemaVersion: 1, BindingID: "binding-" + gateway, PeerID: ID(id),
 		Claim:        Claim{Namespace: "telegram", Subject: "42", DisplayName: "claimed name"},
-		Evidence:     TransportEvidence{EvidenceID: "evidence-" + gateway, GatewayInstance: gateway, Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: "gateway_account", AuthenticatedAt: testTime, FreshUntil: &fresh},
+		Evidence:     TransportEvidence{EvidenceID: "evidence-" + gateway, GatewayInstance: gateway, Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: EvidenceMethodGatewayAccount, AuthenticatedAt: testTime, FreshUntil: &fresh},
 		Verification: Verification{Method: "configured_binding", Scope: []string{"conversation", "authority"}, Assurance: assurance, VerifiedAt: testTime, FreshUntil: &fresh, Provenance: "core-config"},
 	}
 }
@@ -56,13 +56,13 @@ func TestUnknownAndVerifiedResolutionRemainDistinct(t *testing.T) {
 
 func TestAssuranceScopeAndFreshness(t *testing.T) {
 	binding := testBinding("peer-zero", "gateway", AssuranceAccount)
-	if !binding.AuthorizesEvidence(testTime.Add(time.Minute), "conversation", AssuranceAccount) {
+	if !binding.AuthorizesEvidence(binding.Evidence, testTime.Add(time.Minute), "conversation", AssuranceAccount) {
 		t.Fatal("fresh routine binding rejected")
 	}
-	if binding.AuthorizesEvidence(testTime.Add(time.Minute), "authority", AssuranceReverified) {
+	if binding.AuthorizesEvidence(binding.Evidence, testTime.Add(time.Minute), "authority", AssuranceReverified) {
 		t.Fatal("account evidence accepted for sensitive authority")
 	}
-	if binding.AuthorizesEvidence(testTime.Add(2*time.Hour), "conversation", AssuranceAccount) {
+	if binding.AuthorizesEvidence(binding.Evidence, testTime.Add(2*time.Hour), "conversation", AssuranceAccount) {
 		t.Fatal("stale evidence accepted")
 	}
 	if err := RequireAssurance(AssuranceAccount, OperationPrimaryPeerChange); !errors.Is(err, ErrInsufficientAssurance) {
@@ -70,5 +70,29 @@ func TestAssuranceScopeAndFreshness(t *testing.T) {
 	}
 	if err := RequireAssurance(AssuranceReverified, OperationCredentialChange); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDurableAssociationDoesNotInheritAuthenticationExpiry(t *testing.T) {
+	binding := testBinding("peer-zero", "gateway", AssuranceAccount)
+	binding.Verification.FreshUntil = nil
+	if !binding.AuthorizesAssociation(testTime.Add(48*time.Hour), "conversation", AssuranceAccount) {
+		t.Fatal("durable account association expired with authentication observation")
+	}
+	if binding.AuthorizesEvidence(binding.Evidence, testTime.Add(48*time.Hour), "conversation", AssuranceAccount) {
+		t.Fatal("stale authentication observation authenticated a current actor")
+	}
+}
+
+func TestOrdinaryObservationCannotSatisfyStrongerAssurance(t *testing.T) {
+	binding := testBinding("peer-zero", "gateway", AssuranceReverified)
+	if binding.AuthorizesEvidence(binding.Evidence, testTime.Add(time.Minute), "authority", AssuranceReverified) {
+		t.Fatal("ordinary account observation renewed reverified assurance")
+	}
+	if binding.AuthorizesAssociation(testTime.Add(2*time.Hour), "authority", AssuranceReverified) {
+		t.Fatal("expired stronger verification remained effective")
+	}
+	if !binding.AuthorizesAssociation(testTime.Add(2*time.Hour), "conversation", AssuranceAccount) {
+		t.Fatal("expired stronger verification destroyed durable account association")
 	}
 }

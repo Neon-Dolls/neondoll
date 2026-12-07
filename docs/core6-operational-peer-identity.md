@@ -14,8 +14,21 @@ ownership, Gateway accounts, Body identities, and local administration.
 Trusted Gateway ingress supplies an authenticated Gateway instance plus the
 platform/account tuple established by that adapter. Core records that tuple as
 transport evidence. Evidence alone remains unknown. An explicit verified
-binding associates it with a stable Peer ID; only an exact, active, fresh, and
-appropriately scoped binding resolves as a recognized Peer.
+binding durably associates it with a stable Peer ID. Inbound actor resolution
+requires both that active association and a separate, current Core-observed
+authentication record for the exact account.
+
+These lifetimes are independent:
+
+- ordinary recognition is a durable account association until revocation;
+- authentication observations have a bounded freshness window and establish
+  who controls an inbound account now;
+- stronger verification has its own scope and optional expiry. Ordinary
+  account traffic cannot establish or renew it.
+
+Directory lookup and outbound route validation use the durable association and
+never manufacture an authentication observation. A recognized account remains
+an outbound destination even if it has not recently sent a message.
 
 Bindings are unique by Doll and exact Gateway/transport/account tuple. A
 conflicting binding is rejected rather than silently reassigning the account.
@@ -37,9 +50,12 @@ fail as unknown instead of resolving through a second source.
 Session `Owner` remains routing terminology. OwnerControl authentication
 remains infrastructure administration. Neither creates a Peer identity or
 Primary allegiance. Until M7.3/M8 replace the legacy permission issuer, the
-permission-decision bridge uses an explicit, fail-closed transitional Owner ID
-comparison. That boundary grants no identity and ordinary Peer recognition
-does not satisfy it.
+permission-decision bridge uses an explicitly protected identity association.
+The legacy Owner ID is reserved when the Peer service is composed: ordinary
+identity establishment and binding cannot claim or extend it. A trusted setup
+path marks its allowed bindings, and an absent protected association leaves the
+bridge disabled. M7.3 replaces this temporary reservation with allegiance;
+M8 replaces its authorization decision.
 
 Gateway protocol payloads are unchanged. Gateways must continue to provide an
 authenticated instance, platform, and subject tuple. Deployments must establish
@@ -51,10 +67,19 @@ Repeated authenticated observations update only the latest account-level
 evidence timestamp. They cannot raise assurance, extend a binding's verification
 expiry, or reactivate a revoked binding.
 
+Permission decisions carry the exact binding attributed by trusted ingress.
+Core revalidates that binding, its current canonical authentication evidence,
+scope, assurance, revocation state, Gateway and Session immediately before the
+decision is committed. A different valid binding for the same Peer cannot
+rescue an invalid acting binding.
+
 Communication stores the exact external route used by each queued delivery.
 Discovery, initial dispatch, and retry all require that exact Gateway/platform/
 subject tuple to remain actively bound to the intended Peer. Revocation can
 therefore stop a future retry without redirecting it to a different recipient.
+An explicit delivery route must also name the delivery event's exact Session;
+a valid route from another Session under the same Gateway is rejected both on
+initial emission and retry.
 
 ## Authenticated actor and logical Primary Peer
 
@@ -92,8 +117,12 @@ technical authority.
   expose the cognitive recognition operation.
 - Core 6 supports individual Primary Peer representation only.
 - Revoked external tuples are intentionally not reassigned in M7.1.
-- Ordinary Gateway observations refresh account evidence, but explicit
-  re-recognition/re-verification is required to refresh a binding.
+- Ordinary Gateway observations refresh current account authentication without
+  changing the durable association. Explicit ceremonies remain necessary for
+  stronger assurance.
+- Transitional permission authority is limited to protected bindings known at
+  daemon composition time. Adding another protected binding requires runtime
+  reconstruction; M7.3/M8 remove this temporary boundary.
 - The M7.1 binding operation is an internal service boundary; until M7.2 adds a
   cognitive recognition operation, deployments need trusted composition code
   to turn observed evidence into a binding.

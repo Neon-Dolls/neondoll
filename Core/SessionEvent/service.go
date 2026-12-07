@@ -100,7 +100,7 @@ func (s *Service) emit(ctx context.Context, event Event, targetPrincipalID, requ
 		if route == nil {
 			route, routeErr = s.selectRoute(ctx, event.SessionID, resolved.Owner, targetPrincipalID)
 		} else {
-			routeErr = s.validateRoute(ctx, resolved.Owner, targetPrincipalID, *route)
+			routeErr = s.validateRoute(ctx, event.SessionID, resolved.Owner, targetPrincipalID, *route)
 		}
 		if routeErr != nil {
 			return nil, ErrRecipientUnavailable
@@ -170,7 +170,7 @@ func (s *Service) attempt(ctx context.Context, delivery *Delivery) (*Delivery, e
 		return updated, ErrSessionUnavailable
 	}
 	if delivery.TargetPrincipalID != "" {
-		if delivery.Route == nil || s.validateRoute(ctx, delivery.Owner, delivery.TargetPrincipalID, *delivery.Route) != nil {
+		if delivery.Route == nil || s.validateRoute(ctx, delivery.Event.SessionID, delivery.Owner, delivery.TargetPrincipalID, *delivery.Route) != nil {
 			return s.recordAttempt(ctx, delivery, ErrRecipientUnavailable, true)
 		}
 	}
@@ -190,7 +190,7 @@ func (s *Service) selectRoute(ctx context.Context, sessionID session.ID, owner s
 		return nil, err
 	}
 	for index := range sources {
-		if s.validateRoute(ctx, owner, principalID, sources[index]) == nil {
+		if s.validateRoute(ctx, sessionID, owner, principalID, sources[index]) == nil {
 			route := sources[index]
 			return &route, nil
 		}
@@ -198,8 +198,8 @@ func (s *Service) selectRoute(ctx context.Context, sessionID session.ID, owner s
 	return nil, ErrRecipientUnavailable
 }
 
-func (s *Service) validateRoute(ctx context.Context, owner session.Owner, principalID string, route session.ParticipantSource) error {
-	if owner.Kind != session.OwnerGateway || route.GatewayInstanceID != owner.InstanceID || route.PrincipalID != principalID {
+func (s *Service) validateRoute(ctx context.Context, sessionID session.ID, owner session.Owner, principalID string, route session.ParticipantSource) error {
+	if route.SessionID != sessionID || owner.Kind != session.OwnerGateway || route.GatewayInstanceID != owner.InstanceID || route.PrincipalID != principalID {
 		return ErrRecipientUnavailable
 	}
 	sources, err := s.participants.ListParticipantSources(ctx, route.SessionID, principalID)

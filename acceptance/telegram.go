@@ -284,7 +284,11 @@ func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options tel
 	if options.resolution != nil {
 		runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionResolutionHandler(options.resolution))
 	}
-	runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return fail(err)
+	}
+	runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionDecisionAuthority(authority))
 	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, policy, runtimeOptions...)
 	if err != nil {
 		return fail(err)
@@ -342,7 +346,7 @@ func (f *telegramFixture) Close() {
 	}
 }
 func ownerBindings() []peerfixture.Binding {
-	return []peerfixture.Binding{{PeerID: "owner", BindingID: "owner-telegram", Gateway: "telegram-acceptance", Platform: "telegram", Subject: "9"}}
+	return []peerfixture.Binding{{PeerID: "owner", BindingID: "owner-telegram", Gateway: "telegram-acceptance", Platform: "telegram", Subject: "9", Protected: true}}
 }
 func waitFor(ctx context.Context, description string, condition func() bool) error {
 	ticker := time.NewTicker(20 * time.Millisecond)

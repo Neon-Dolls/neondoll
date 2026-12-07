@@ -466,8 +466,9 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	disabledAuthority, _ := sessionevent.NewTransitionalOwnerAuthority(ctx, "", nil)
 	productionRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver, router, policy,
-		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(disabledAuthority))
 	if err != nil {
 		return err
 	}
@@ -496,7 +497,7 @@ func runCommunicationRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	resolver, peerService, err := peerfixture.New(ctx, store, "lifecycle-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-lifecycle", Gateway: "lifecycle-gateway", Platform: "acceptance", Subject: "owner"})
+	resolver, peerService, err := peerfixture.New(ctx, store, "lifecycle-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-lifecycle", Gateway: "lifecycle-gateway", Platform: "acceptance", Subject: "owner", Protected: true})
 	if err != nil {
 		return err
 	}
@@ -505,7 +506,11 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router, _ := services.InteractionRouter(silentInteractionHandler{})
-	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return err
+	}
+	gatewayRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		return err
 	}
@@ -569,7 +574,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	defer reopened.Close()
-	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll")
+	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll", peer.WithProtectedIdentity("owner"))
 	if err != nil {
 		return err
 	}
@@ -582,7 +587,11 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router2, _ := services2.InteractionRouter(silentInteractionHandler{})
-	runtime2, err := coreruntime.NewGatewayRuntime(ctx, services2, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver2, router2, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority2, err := peerfixture.TransitionalAuthority(ctx, peerService2, "owner")
+	if err != nil {
+		return err
+	}
+	runtime2, err := coreruntime.NewGatewayRuntime(ctx, services2, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver2, router2, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(authority2))
 	if err != nil {
 		return err
 	}

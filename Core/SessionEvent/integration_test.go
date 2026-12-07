@@ -11,6 +11,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
@@ -118,6 +119,7 @@ type eventFixture struct {
 	store        persistence.Store
 	sessions     *session.Manager
 	resolver     *externalidentity.PeerResolver
+	peers        *peer.Service
 	requests     *permissionrequest.Manager
 	delivery     *sessionevent.Service
 	bridge       *sessionevent.PermissionBridge
@@ -147,8 +149,9 @@ func newEventFixtureWithResolution(t *testing.T, resolution permissionrequest.Re
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver, _, err := peerfixture.New(context.Background(), store, "doll",
-		peerfixture.Binding{PeerID: "owner-zero", BindingID: "owner", Gateway: "gateway-one", Platform: "telegram", Subject: "owner-42"},
+	resolver, peerService, err := peerfixture.New(context.Background(), store, "doll",
+		peerfixture.Binding{PeerID: "owner-zero", BindingID: "owner", Gateway: "gateway-one", Platform: "telegram", Subject: "owner-42", Protected: true},
+		peerfixture.Binding{PeerID: "owner-zero", BindingID: "owner-backup", Gateway: "gateway-one", Platform: "telegram", Subject: "owner-99", Protected: true},
 		peerfixture.Binding{PeerID: "member-seven", BindingID: "member", Gateway: "gateway-one", Platform: "telegram", Subject: "member-7"},
 		peerfixture.Binding{PeerID: "other-owner", BindingID: "other", Gateway: "gateway-two", Platform: "telegram", Subject: "owner-42"})
 	if err != nil {
@@ -161,11 +164,15 @@ func newEventFixtureWithResolution(t *testing.T, resolution permissionrequest.Re
 	}
 	clock := &testClock{now: time.Now().UTC()}
 	requests := permissionrequest.NewWithClock(store.(permissionrequest.Store), actionpolicy.Default(), clock)
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner-zero")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var bridge *sessionevent.PermissionBridge
 	if resolution != nil {
-		bridge, err = sessionevent.NewPermissionBridge(requests, resolver, sessionevent.TransitionalOwnerAuthority("owner-zero"), sessions, sessions, delivery, resolution)
+		bridge, err = sessionevent.NewPermissionBridge(requests, resolver, authority, sessions, sessions, delivery, resolution)
 	} else {
-		bridge, err = sessionevent.NewPermissionBridge(requests, resolver, sessionevent.TransitionalOwnerAuthority("owner-zero"), sessions, sessions, delivery)
+		bridge, err = sessionevent.NewPermissionBridge(requests, resolver, authority, sessions, sessions, delivery)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +185,7 @@ func newEventFixtureWithResolution(t *testing.T, resolution permissionrequest.Re
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &eventFixture{store: store, sessions: sessions, resolver: resolver, requests: requests, delivery: delivery,
+	return &eventFixture{store: store, sessions: sessions, resolver: resolver, peers: peerService, requests: requests, delivery: delivery,
 		bridge: bridge, ingress: ingress, transport: transport, clock: clock, session: created, databasePath: databasePath}
 }
 
@@ -309,6 +316,77 @@ func TestPermissionDecisionIsolationAndClosedSession(t *testing.T) {
 	}
 	if _, err := f.ingress.HandleSessionEvent(context.Background(), interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "owner-42"}, decision); !errors.Is(err, interaction.ErrClosedSession) {
 		t.Fatalf("closed session decision error = %v", err)
+	}
+}
+
+func TestPermissionDecisionValidatesExactActingBinding(t *testing.T) {
+	f := newEventFixture(t)
+	f.admitOwner(t)
+	request := f.createRequest(t)
+	if _, err := f.bridge.Present(context.Background(), request.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.peers.Revoke(context.Background(), "owner", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	decision, _ := sessionevent.NewEvent(f.session.ID, sessionevent.TypePermissionDecided,
+		sessionevent.PermissionDecidedPayload{RequestID: string(request.ID), Decision: permissionrequest.DecisionApprove},
+		sessionevent.Correlation{RequestID: string(request.ID)}, time.Now())
+	if _, err := f.ingress.HandleSessionEvent(context.Background(), interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "owner-42"}, decision); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+		t.Fatalf("revoked acting binding rescued by valid backup: %v", err)
+	}
+	stored, err := f.requests.Get(context.Background(), request.ID)
+	if err != nil || stored.Status != permissionrequest.StatusPending {
+		t.Fatalf("decision committed through invalid binding: %+v err=%v", stored, err)
+	}
+}
+
+func TestUninitializedTransitionalAuthorityFailsClosed(t *testing.T) {
+	f := newEventFixture(t)
+	disabledAuthority, err := sessionevent.NewTransitionalOwnerAuthority(context.Background(), "owner-zero", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := sessionevent.NewPermissionBridge(f.requests, f.resolver, disabledAuthority, f.sessions, f.sessions, f.delivery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := f.createRequest(t)
+	if _, err = disabled.Present(context.Background(), request.ID); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+		t.Fatalf("uninitialized authority error=%v", err)
+	}
+}
+
+func TestExplicitDeliveryRouteMustMatchEventSession(t *testing.T) {
+	f := newEventFixture(t)
+	f.admitOwner(t)
+	other, err := f.sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway-one"}, ExternalConversationRef: "chat-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := session.ParticipantSource{SessionID: other.ID, GatewayInstanceID: "gateway-one", Platform: "telegram", SubjectID: "owner-42", PrincipalID: "owner-zero"}
+	if _, err = f.sessions.BindResolvedParticipant(context.Background(), other.ID, route); err != nil {
+		t.Fatal(err)
+	}
+	event, err := sessionevent.NewEvent(f.session.ID, sessionevent.TypeMessage, sessionevent.MessagePayload{Parts: []sessionevent.MessagePart{{Type: sessionevent.PartText, Text: "hello"}}}, sessionevent.Correlation{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.delivery.EmitToRoute(context.Background(), event, "owner-zero", &route); !errors.Is(err, sessionevent.ErrRecipientUnavailable) {
+		t.Fatalf("cross-Session emission error=%v", err)
+	}
+	before := len(f.transport.deliveries)
+	now := time.Now().UTC()
+	pending := &sessionevent.Delivery{ID: "cross-session", Event: event, TargetPrincipalID: "owner-zero", Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway-one"}, Route: &route, Status: sessionevent.DeliveryPending, CreatedAt: now, UpdatedAt: now}
+	if err = f.store.(sessionevent.Store).CreateDelivery(context.Background(), pending); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := f.delivery.RetryDelivery(context.Background(), pending.ID)
+	if !errors.Is(err, sessionevent.ErrRecipientUnavailable) || updated.Status != sessionevent.DeliveryFailed {
+		t.Fatalf("cross-Session retry=%+v err=%v", updated, err)
+	}
+	if len(f.transport.deliveries) != before {
+		t.Fatal("cross-Session route reached external transport")
 	}
 }
 

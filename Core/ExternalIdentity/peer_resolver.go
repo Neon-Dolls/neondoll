@@ -24,11 +24,31 @@ type PeerResolver struct {
 	clock func() time.Time
 }
 
-func NewPeerResolver(peers PeerRegistry) (*PeerResolver, error) {
+type PeerResolverOption func(*PeerResolver) error
+
+func WithClock(clock func() time.Time) PeerResolverOption {
+	return func(resolver *PeerResolver) error {
+		if clock == nil {
+			return ErrInvalidIdentity
+		}
+		resolver.clock = clock
+		return nil
+	}
+}
+
+func NewPeerResolver(peers PeerRegistry, options ...PeerResolverOption) (*PeerResolver, error) {
 	if peers == nil {
 		return nil, ErrInvalidIdentity
 	}
-	return &PeerResolver{peers: peers, clock: func() time.Time { return time.Now().UTC() }}, nil
+	resolver := &PeerResolver{peers: peers, clock: func() time.Time { return time.Now().UTC() }}
+	for _, option := range options {
+		if option != nil {
+			if err := option(resolver); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return resolver, nil
 }
 
 func (r *PeerResolver) Resolve(ctx context.Context, presented PresentedIdentity) (Principal, error) {
@@ -47,7 +67,7 @@ func (r *PeerResolver) Resolve(ctx context.Context, presented PresentedIdentity)
 	if resolution.Status != peer.ResolutionVerified {
 		return Principal{}, ErrUnmapped
 	}
-	return Principal{ID: PrincipalID(resolution.PeerID), BindingID: resolution.Binding.BindingID, Assurance: resolution.Binding.Verification.Assurance}, nil
+	return Principal{ID: PrincipalID(resolution.PeerID), BindingID: resolution.Binding.BindingID, Assurance: resolution.Binding.Verification.Assurance, Authentication: resolution.Evidence}, nil
 }
 
 func (r *PeerResolver) LookupPrincipal(ctx context.Context, id PrincipalID) (Principal, error) {
@@ -62,7 +82,7 @@ func (r *PeerResolver) LookupPrincipal(ctx context.Context, id PrincipalID) (Pri
 		return Principal{}, err
 	}
 	for _, binding := range bindings {
-		if binding.AuthorizesEvidence(r.clock(), peer.ScopeConversation, peer.AssuranceAccount) {
+		if binding.AuthorizesAssociation(r.clock(), peer.ScopeConversation, peer.AssuranceAccount) {
 			return Principal{ID: id, BindingID: binding.BindingID, Assurance: binding.Verification.Assurance}, nil
 		}
 	}
@@ -82,7 +102,7 @@ func (r *PeerResolver) ListPrincipals(ctx context.Context) ([]PrincipalRecord, e
 		}
 		record := PrincipalRecord{Principal: Principal{ID: PrincipalID(identity.ID)}}
 		for _, binding := range bindings {
-			if !binding.AuthorizesEvidence(r.clock(), peer.ScopeConversation, peer.AssuranceAccount) {
+			if !binding.AuthorizesAssociation(r.clock(), peer.ScopeConversation, peer.AssuranceAccount) {
 				continue
 			}
 			if record.Principal.BindingID == "" {
@@ -97,20 +117,40 @@ func (r *PeerResolver) ListPrincipals(ctx context.Context) ([]PrincipalRecord, e
 	return result, nil
 }
 
+// ValidatePrincipal verifies the exact binding attributed by trusted ingress;
+// another binding belonging to the same Peer cannot satisfy this check.
+func (r *PeerResolver) ValidatePrincipal(ctx context.Context, principal Principal, scope string, assurance peer.Assurance) error {
+	if principal.ID == "" || principal.BindingID == "" || principal.Authentication.EvidenceID == "" {
+		return ErrUnmapped
+	}
+	resolution, err := r.peers.Resolve(ctx, principal.Authentication, scope, assurance)
+	if err != nil {
+		return err
+	}
+	if resolution.Status == peer.ResolutionVerified && resolution.PeerID == peer.ID(principal.ID) &&
+		resolution.Binding != nil && resolution.Binding.BindingID == principal.BindingID {
+		return nil
+	}
+	return ErrUnmapped
+}
+
 func (r *PeerResolver) ValidateRoute(ctx context.Context, identity Identity, id PrincipalID, scope string, assurance peer.Assurance) error {
 	identity, err := validatedIdentity(identity)
 	if err != nil {
 		return err
 	}
-	evidence := peer.TransportEvidence{EvidenceID: peer.GatewayEvidenceID(string(identity.GatewayInstanceID), identity.Platform, identity.SubjectID), GatewayInstance: string(identity.GatewayInstanceID), Transport: "gateway", AccountNamespace: identity.Platform, AccountSubject: identity.SubjectID, Method: peer.EvidenceMethodGatewayAccount, AuthenticatedAt: r.clock()}
-	resolution, err := r.peers.Resolve(ctx, evidence, scope, assurance)
+	bindings, err := r.peers.Bindings(ctx, peer.ID(id))
 	if err != nil {
 		return err
 	}
-	if resolution.Status != peer.ResolutionVerified || resolution.PeerID != peer.ID(id) {
-		return ErrUnmapped
+	for _, binding := range bindings {
+		if binding.PeerID == peer.ID(id) && binding.Evidence.GatewayInstance == string(identity.GatewayInstanceID) &&
+			binding.Evidence.Transport == "gateway" && binding.Evidence.AccountNamespace == identity.Platform &&
+			binding.Evidence.AccountSubject == identity.SubjectID && binding.AuthorizesAssociation(r.clock(), scope, assurance) {
+			return nil
+		}
 	}
-	return nil
+	return ErrUnmapped
 }
 
 var _ PrincipalDirectory = (*PeerResolver)(nil)

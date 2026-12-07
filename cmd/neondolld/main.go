@@ -235,12 +235,24 @@ func run() int {
 	if dollID == "" {
 		dollID = "default"
 	}
+	// Create the base context before reconstructing Doll-scoped identity state.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dollState, err := loadProductionDoll(ctx, store, dollID)
+	if err != nil {
+		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
+		return 1
+	}
 	peerStore, ok := store.(peer.Store)
 	if !ok {
 		log.Error("store does not implement Peer identity Store")
 		return 1
 	}
-	peerService, err := peer.NewService(peerStore, dollID)
+	peerOptions := []peer.ServiceOption{}
+	if strings.TrimSpace(dollState.Owner.OwnerID) != "" {
+		peerOptions = append(peerOptions, peer.WithProtectedIdentity(peer.ID(dollState.Owner.OwnerID)))
+	}
+	peerService, err := peer.NewService(peerStore, dollID, peerOptions...)
 	if err != nil {
 		log.Error("Peer identity service setup error", map[string]any{"error": err.Error()})
 		return 1
@@ -250,10 +262,6 @@ func run() int {
 		log.Error("Peer identity resolver setup error", map[string]any{"error": err.Error()})
 		return 1
 	}
-
-	// Create the base context for all services.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// Construct process-local Core services over the daemon's existing durable
 	// store. The session service owns no transport or model context and remains
@@ -286,7 +294,7 @@ func run() int {
 			return 1
 		}
 		for _, binding := range bindings {
-			if !binding.AuthorizesEvidence(time.Now().UTC(), peer.ScopeConversation, peer.AssuranceAccount) {
+			if !binding.AuthorizesAssociation(time.Now().UTC(), peer.ScopeConversation, peer.AssuranceAccount) {
 				continue
 			}
 			configuredSources = append(configuredSources, session.ParticipantSource{GatewayInstanceID: binding.Evidence.GatewayInstance, Platform: binding.Evidence.AccountNamespace, SubjectID: binding.Evidence.AccountSubject, PrincipalID: string(identity.ID)})
@@ -356,11 +364,6 @@ func run() int {
 		"local_id": string(body.LocalBodyID),
 		"count":    bodyRegistry.Count(),
 	})
-	dollState, err := loadProductionDoll(ctx, store, dollID)
-	if err != nil {
-		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
-		return 1
-	}
 	memoryProvider, err := memoryruntime.OpenActive(ctx, cfg.Memory, dollState.Identity.DollID, memoryruntime.Options{SecretsRoot: cfg.Paths.SecretsDir, DataRoot: cfg.Paths.DataDir})
 	if err != nil {
 		log.Error("Memory Provider startup error", map[string]any{"error": err.Error()})
@@ -492,8 +495,13 @@ func run() int {
 		log.Error("store does not implement Session Event Store")
 		return 1
 	}
+	transitionalAuthority, err := sessionevent.NewTransitionalOwnerAuthority(ctx, dollState.Owner.OwnerID, peerService)
+	if err != nil && strings.TrimSpace(dollState.Owner.OwnerID) != "" {
+		log.Error("transitional permission authority setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(ctx, coreServices, eventStore, permissionStore,
-		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority(dollState.Owner.OwnerID)),
+		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(transitionalAuthority),
 		runtime.WithPermissionManager(permissionManager), runtime.WithPermissionResolutionHandler(cognitionToolExecutor))
 	if err != nil {
 		log.Error("Gateway runtime setup error", map[string]any{"error": err.Error()})

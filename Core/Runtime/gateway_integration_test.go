@@ -15,6 +15,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Gateway"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Runtime"
@@ -123,6 +124,7 @@ type gatewayFixture struct {
 	services *runtime.Services
 	runtime  *runtime.GatewayRuntime
 	resolver *externalidentity.PeerResolver
+	peers    *peer.Service
 	handler  *gatewayInteractionHandler
 	router   interaction.SessionRouter
 	session  *session.InteractionSession
@@ -138,8 +140,8 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	resolver, peerService, err := peerfixture.New(context.Background(), store, "doll",
-		peerfixture.Binding{PeerID: "owner-core", BindingID: "test-owner", Gateway: "gateway-main", Platform: "test", Subject: "owner-external"},
-		peerfixture.Binding{PeerID: "owner-core", BindingID: "telegram-owner", Gateway: "gateway-main", Platform: "telegram", Subject: "12345"})
+		peerfixture.Binding{PeerID: "owner-core", BindingID: "test-owner", Gateway: "gateway-main", Platform: "test", Subject: "owner-external", Protected: true},
+		peerfixture.Binding{PeerID: "owner-core", BindingID: "telegram-owner", Gateway: "gateway-main", Platform: "telegram", Subject: "12345", Protected: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,8 +154,12 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store),
-		store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner-core")))
+		store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +170,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &gatewayFixture{store: store, services: services, runtime: gatewayRuntime, resolver: resolver,
+	return &gatewayFixture{store: store, services: services, runtime: gatewayRuntime, resolver: resolver, peers: peerService,
 		handler: handler, router: router, session: created, database: database}
 }
 
@@ -417,8 +423,12 @@ func TestGatewayUnavailabilityAndRestartReplayDurableDelivery(t *testing.T) {
 	}
 	handler := &gatewayInteractionHandler{}
 	router, _ := services.InteractionRouter(handler)
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := runtime.NewGatewayRuntime(context.Background(), services, f.store.(sessionevent.Store),
-		f.store.(permissionrequest.Store), f.resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner-core")))
+		f.store.(permissionrequest.Store), f.resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,9 +469,13 @@ func TestGatewayRuntimeResumesReadyPermissionContinuationOnRestart(t *testing.T)
 		t.Fatal(err)
 	}
 	recorder := &permissionResolutionRecorder{}
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	if err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := runtime.NewGatewayRuntime(context.Background(), f.services, f.store.(sessionevent.Store),
 		f.store.(permissionrequest.Store), f.resolver, f.router, actionpolicy.Default(),
-		runtime.WithPermissionManager(manager), runtime.WithPermissionResolutionHandler(recorder), runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner-core")))
+		runtime.WithPermissionManager(manager), runtime.WithPermissionResolutionHandler(recorder), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}

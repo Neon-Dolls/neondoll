@@ -132,7 +132,7 @@ func runConversation(ctx context.Context) error {
 	if err = store.SaveDoll(ctx, &state); err != nil {
 		return err
 	}
-	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42"})
+	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42", Protected: true})
 	if err != nil {
 		return err
 	}
@@ -146,7 +146,11 @@ func runConversation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return err
+	}
+	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		return err
 	}
@@ -273,7 +277,7 @@ func runAutonomousCommunication(ctx context.Context) error {
 		return err
 	}
 	defer store.Close()
-	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42"})
+	resolver, peerService, err := peerfixture.New(ctx, store, "acceptance-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-acceptance", Gateway: "acceptance-gateway", Platform: "acceptance", Subject: "owner-42", Protected: true})
 	if err != nil {
 		return err
 	}
@@ -285,7 +289,11 @@ func runAutonomousCommunication(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return err
+	}
+	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		return err
 	}

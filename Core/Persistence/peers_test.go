@@ -17,6 +17,10 @@ import (
 )
 
 func open(t *testing.T, path, dollID string) (persistence.Store, *peer.Service) {
+	return openWithOptions(t, path, dollID)
+}
+
+func openWithOptions(t *testing.T, path, dollID string, options ...peer.ServiceOption) (persistence.Store, *peer.Service) {
 	t.Helper()
 	store, err := persistence.NewStore(path)
 	if err != nil {
@@ -29,7 +33,7 @@ func open(t *testing.T, path, dollID string) (persistence.Store, *peer.Service) 
 			t.Fatal(err)
 		}
 	}
-	service, err := peer.NewService(store.(peer.Store), dollID)
+	service, err := peer.NewService(store.(peer.Store), dollID, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +101,25 @@ func TestBindingRejectsFabricatedEvidenceAndAssuranceAtomically(t *testing.T) {
 	}
 }
 
+func TestStaleEvidenceCannotEstablishBinding(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithClock(clock))
+	defer store.Close()
+	evidence, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(peer.DefaultAccountEvidenceTTL + time.Second)
+	_, err = service.Establish(context.Background(), identity("peer"), peer.BindingRequest{BindingID: "binding", PeerID: "peer", EvidenceID: evidence.EvidenceID})
+	if !errors.Is(err, peer.ErrInsufficientAssurance) {
+		t.Fatalf("stale establishment error=%v", err)
+	}
+	if _, err = service.Identity(context.Background(), "peer"); !errors.Is(err, peer.ErrIdentityNotFound) {
+		t.Fatalf("stale establishment published identity: %v", err)
+	}
+}
+
 func TestEvidenceRefreshIsMonotonicAndDoesNotRenewBinding(t *testing.T) {
 	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
 	defer store.Close()
@@ -127,14 +150,69 @@ func TestEvidenceRefreshIsMonotonicAndDoesNotRenewBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !stored.Verification.VerifiedAt.Equal(binding.Verification.VerifiedAt) || !stored.Verification.FreshUntil.Equal(*binding.Verification.FreshUntil) {
+	if !stored.Verification.VerifiedAt.Equal(binding.Verification.VerifiedAt) || stored.Verification.FreshUntil != nil {
 		t.Fatal("ordinary observation renewed binding verification")
 	}
 }
 
-func TestRevocationCannotBeReactivatedByObservation(t *testing.T) {
-	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+func TestLongLivedAssociationUsesFreshAuthenticationIndependently(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	store, service := openWithOptions(t, path, "doll", peer.WithClock(clock))
+	evidence, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := service.Establish(context.Background(), identity("peer"), peer.BindingRequest{BindingID: "binding", PeerID: "peer", EvidenceID: evidence.EvidenceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(peer.DefaultAccountEvidenceTTL + time.Hour)
+	resolver, err := externalidentity.NewPeerResolver(service, externalidentity.WithClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = resolver.ValidateRoute(context.Background(), externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}, "peer", peer.ScopeConversation, peer.AssuranceAccount); err != nil {
+		t.Fatalf("durable outbound association expired: %v", err)
+	}
+	storedEvidence, err := store.(peer.Store).LoadPeerEvidence(context.Background(), "doll", evidence.EvidenceID)
+	if err != nil || !storedEvidence.AuthenticatedAt.Equal(evidence.AuthenticatedAt) {
+		t.Fatalf("outbound validation fabricated authentication: %+v err=%v", storedEvidence, err)
+	}
+	stale, err := service.Resolve(context.Background(), evidence, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || stale.Status != peer.ResolutionUnknown {
+		t.Fatalf("stale authentication=%+v err=%v", stale, err)
+	}
+	fresh, err := service.ObserveGateway(context.Background(), "gateway", "telegram", "42", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := service.Resolve(context.Background(), fresh, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || resolved.Status != peer.ResolutionVerified || resolved.PeerID != "peer" || resolved.Binding.BindingID != binding.BindingID {
+		t.Fatalf("fresh resolution=%+v err=%v", resolved, err)
+	}
+	bindings, _ := service.Bindings(context.Background(), "peer")
+	identities, _ := service.Identities(context.Background())
+	if len(bindings) != 1 || len(identities) != 1 {
+		t.Fatalf("identities=%d bindings=%d", len(identities), len(bindings))
+	}
+	principal, err := resolver.Resolve(context.Background(), externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "gateway", Platform: "telegram", SubjectID: "42"}})
+	if err != nil || principal.ID != "peer" || principal.BindingID != binding.BindingID {
+		t.Fatalf("fresh ingress principal=%+v err=%v", principal, err)
+	}
+	store.Close()
+	store, service = openWithOptions(t, path, "doll", peer.WithClock(clock))
 	defer store.Close()
+	resolved, err = service.Resolve(context.Background(), fresh, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || resolved.Status != peer.ResolutionVerified {
+		t.Fatalf("restart resolution=%+v err=%v", resolved, err)
+	}
+}
+
+func TestRevocationCannotBeReactivatedByObservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := open(t, path, "doll")
 	binding := establish(t, service, "peer", "binding", "gateway", "42")
 	if err := service.Revoke(context.Background(), binding.BindingID, time.Now().UTC()); err != nil {
 		t.Fatal(err)
@@ -143,6 +221,45 @@ func TestRevocationCannotBeReactivatedByObservation(t *testing.T) {
 	r, err := service.Resolve(context.Background(), e, peer.ScopeConversation, peer.AssuranceAccount)
 	if err != nil || r.Status != peer.ResolutionUnknown {
 		t.Fatalf("resolution=%+v err=%v", r, err)
+	}
+	store.Close()
+	store, service = open(t, path, "doll")
+	defer store.Close()
+	e = observe(t, service, "gateway", "42")
+	r, err = service.Resolve(context.Background(), e, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || r.Status != peer.ResolutionUnknown {
+		t.Fatalf("restart resolution=%+v err=%v", r, err)
+	}
+}
+
+func TestProtectedIdentityRequiresTrustedEstablishmentAndBinding(t *testing.T) {
+	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithProtectedIdentity("owner"))
+	defer store.Close()
+	first := observe(t, service, "gateway-a", "42")
+	request := peer.BindingRequest{BindingID: "owner-a", PeerID: "owner", EvidenceID: first.EvidenceID}
+	if err := service.Create(context.Background(), identity("owner")); !errors.Is(err, peer.ErrProtectedIdentity) {
+		t.Fatalf("ordinary protected identity creation error=%v", err)
+	}
+	if _, err := service.Establish(context.Background(), identity("owner"), request); !errors.Is(err, peer.ErrProtectedIdentity) {
+		t.Fatalf("ordinary establishment error=%v", err)
+	}
+	if _, err := service.Identity(context.Background(), "owner"); !errors.Is(err, peer.ErrIdentityNotFound) {
+		t.Fatalf("protected identity partially published: %v", err)
+	}
+	if _, err := service.EstablishProtected(context.Background(), identity("owner"), request); err != nil {
+		t.Fatal(err)
+	}
+	second := observe(t, service, "gateway-b", "99")
+	secondRequest := peer.BindingRequest{BindingID: "owner-b", PeerID: "owner", EvidenceID: second.EvidenceID}
+	if _, err := service.Bind(context.Background(), secondRequest); !errors.Is(err, peer.ErrProtectedIdentity) {
+		t.Fatalf("ordinary protected bind error=%v", err)
+	}
+	bindings, _ := service.Bindings(context.Background(), "owner")
+	if len(bindings) != 1 {
+		t.Fatalf("protected bindings=%+v", bindings)
+	}
+	if _, err := service.BindProtected(context.Background(), secondRequest); err != nil {
+		t.Fatal(err)
 	}
 }
 

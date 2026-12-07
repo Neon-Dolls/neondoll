@@ -86,7 +86,7 @@ func TestTelegramGatewayProductionInteractionPath(t *testing.T) {
 	if err = store.SaveDoll(context.Background(), &state); err != nil {
 		t.Fatal(err)
 	}
-	resolver, peerService, err := peerfixture.New(context.Background(), store, "test-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "telegram-e2e", Platform: "telegram", Subject: "9"})
+	resolver, peerService, err := peerfixture.New(context.Background(), store, "test-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "telegram-e2e", Platform: "telegram", Subject: "9", Protected: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,11 @@ func TestTelegramGatewayProductionInteractionPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(sessionevent.TransitionalOwnerAuthority("owner")))
+	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayRuntime, err := runtime.NewGatewayRuntime(context.Background(), services, store.(sessionevent.Store), store.(permissionrequest.Store), resolver, router, actionpolicy.Default(), runtime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		t.Fatal(err)
 	}

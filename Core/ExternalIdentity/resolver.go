@@ -34,9 +34,10 @@ type PresentedIdentity struct {
 // Principal identifies an authenticated, recognized Peer. Identity conveys
 // no technical authority; permission policy is evaluated separately.
 type Principal struct {
-	ID        PrincipalID    `json:"peer_id"`
-	BindingID string         `json:"binding_id"`
-	Assurance peer.Assurance `json:"assurance"`
+	ID             PrincipalID            `json:"peer_id"`
+	BindingID      string                 `json:"binding_id"`
+	Assurance      peer.Assurance         `json:"assurance"`
+	Authentication peer.TransportEvidence `json:"authentication_evidence,omitempty"`
 }
 
 type Resolver interface {
@@ -51,6 +52,7 @@ type PrincipalResolver interface {
 type PrincipalDirectory interface {
 	PrincipalResolver
 	ListPrincipals(context.Context) ([]PrincipalRecord, error)
+	ValidatePrincipal(context.Context, Principal, string, peer.Assurance) error
 	ValidateRoute(context.Context, Identity, PrincipalID, string, peer.Assurance) error
 }
 
