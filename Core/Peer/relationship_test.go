@@ -67,7 +67,7 @@ func TestOnlyCurrentPrimaryCanGrantRelease(t *testing.T) {
 }
 
 func TestOrdinaryRelationshipsRemainIndependent(t *testing.T) {
-	relationships := []Relationship{{PeerID: "peer-a", RecognizedAt: testTime}, {PeerID: "peer-b", RecognizedAt: testTime}}
+	relationships := []Relationship{{PeerID: "peer-a", StateRevision: 1, RecognizedAt: testTime}, {PeerID: "peer-b", StateRevision: 1, RecognizedAt: testTime}}
 	if err := ValidateRelationships(relationships, PrimaryState{PeerID: "peer-a"}); err != nil {
 		t.Fatal(err)
 	}

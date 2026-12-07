@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
@@ -103,24 +104,47 @@ func (i *GatewayIngress) HandleVerifiedInteraction(ctx context.Context, sessionI
 	if strings.TrimSpace(sender.Platform) == "" || strings.TrimSpace(sender.SubjectID) == "" || event == nil {
 		return nil, ErrInvalidRoute
 	}
-	principal, err := i.resolver.Resolve(ctx, externalidentity.PresentedIdentity{
+	presented := externalidentity.PresentedIdentity{
 		Identity: externalidentity.Identity{GatewayInstanceID: i.gateway, Platform: sender.Platform, SubjectID: sender.SubjectID},
 		Claims:   sender.Claims,
-	})
+	}
+	principal, evidence, err := resolveObservation(ctx, i.resolver, presented)
+	attribution := peer.NewInteractionAttribution(evidence)
+	ctx = peer.WithInteractionAttribution(ctx, attribution)
 	if err == nil {
 		ctx = withResolvedPrincipal(ctx, principal)
+		attribution.SetInitialRecognized(peer.ID(principal.ID), principal.BindingID)
 	} else if !errors.Is(err, externalidentity.ErrUnmapped) {
 		return nil, err
 	}
 	owner := session.Owner{Kind: session.OwnerGateway, InstanceID: string(i.gateway)}
 	request := RouteRequest{SessionID: sessionID, Owner: owner, Event: event}
-	if err == nil {
-		request.onAuthorized = func(ctx context.Context, resolved *session.InteractionSession) error {
-			_, bindErr := i.participants.BindResolvedParticipant(ctx, resolved.ID, session.ParticipantSource{SessionID: resolved.ID, GatewayInstanceID: string(i.gateway), Platform: sender.Platform, SubjectID: sender.SubjectID, PrincipalID: string(principal.ID)})
+	request.onAuthorized = func(ctx context.Context, resolved *session.InteractionSession) error {
+		return attribution.AuthorizeRegistration(ctx, func(ctx context.Context, id peer.ID) error {
+			_, bindErr := i.participants.BindResolvedParticipant(ctx, resolved.ID, session.ParticipantSource{SessionID: resolved.ID, GatewayInstanceID: string(i.gateway), Platform: sender.Platform, SubjectID: sender.SubjectID, PrincipalID: string(id)})
 			return bindErr
-		}
+		})
 	}
 	return i.router.RouteInteraction(ctx, request)
+}
+
+func resolveObservation(ctx context.Context, resolver externalidentity.Resolver, presented externalidentity.PresentedIdentity) (externalidentity.Principal, peer.TransportEvidence, error) {
+	if observing, ok := resolver.(externalidentity.ObservationResolver); ok {
+		return observing.ResolveObservation(ctx, presented)
+	}
+	principal, err := resolver.Resolve(ctx, presented)
+	return principal, principal.Authentication, err
+}
+
+type PeerAttribution = peer.InteractionAttributionSnapshot
+
+func CurrentPeerAttribution(ctx context.Context) (PeerAttribution, bool) {
+	attribution, ok := peer.InteractionAttributionFromContext(ctx)
+	if !ok {
+		return PeerAttribution{}, false
+	}
+	value := attribution.Snapshot()
+	return value, value.EvidenceID != ""
 }
 
 type resolvedPrincipalKey struct{}

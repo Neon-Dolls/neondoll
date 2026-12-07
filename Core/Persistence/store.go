@@ -205,9 +205,28 @@ func createSchema(db *sql.DB) error {
 			PRIMARY KEY (doll_id, evidence_id),
 			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 		);
+		CREATE TABLE IF NOT EXISTS peer_relationships (
+			doll_id TEXT NOT NULL,
+			peer_id TEXT NOT NULL,
+			relationship_json TEXT NOT NULL,
+			description_json TEXT,
+			description_revision INTEGER NOT NULL DEFAULT 0,
+			state_revision INTEGER NOT NULL DEFAULT 1,
+			ended_at TEXT,
+			PRIMARY KEY (doll_id, peer_id),
+			FOREIGN KEY (doll_id, peer_id) REFERENCES peer_identities(doll_id, peer_id)
+		);
+		CREATE INDEX IF NOT EXISTS peer_relationships_active ON peer_relationships(doll_id, ended_at, peer_id);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)
+	}
+	if exists, columnErr := columnExists(db, "peer_relationships", "state_revision"); columnErr != nil {
+		return fmt.Errorf("peer relationship state revision: %v", columnErr)
+	} else if !exists {
+		if _, columnErr = db.Exec(`ALTER TABLE peer_relationships ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 1`); columnErr != nil {
+			return fmt.Errorf("peer relationship state revision migration: %v", columnErr)
+		}
 	}
 
 	// Core 4 M1: Network state table — Core-local persistent bookkeeping

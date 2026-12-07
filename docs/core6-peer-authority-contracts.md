@@ -120,7 +120,7 @@ status.
   integration design.
 - Atomic persistence of one-time consumption with production execution
   continuation is deferred; M1.2 deliberately fails closed after consumption.
-- Ordinary-Peer delegation management and relationship-description revision
-  storage are later milestones; this PR does not invent either subsystem.
+- Ordinary-Peer delegation management remains deferred. M7.2 adds bounded
+  current relationship-description storage without treating prose as authority.
 - Equal-timestamp tie-breaker production generation must be standardized when
   persisted authority writes are introduced.

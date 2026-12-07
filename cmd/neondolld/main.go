@@ -248,7 +248,7 @@ func run() int {
 		log.Error("store does not implement Peer identity Store")
 		return 1
 	}
-	peerOptions := []peer.ServiceOption{}
+	peerOptions := []peer.ServiceOption{peer.WithRelationshipMaxTokens(cfg.Peers.RelationshipMaxTokens)}
 	if strings.TrimSpace(dollState.Owner.OwnerID) != "" {
 		peerOptions = append(peerOptions, peer.WithProtectedIdentity(peer.ID(dollState.Owner.OwnerID)))
 	}
@@ -432,6 +432,7 @@ func run() int {
 	toolExecutorOptions := []dollmind.ToolExecutorOption{
 		dollmind.WithPermissionRequests(permissionManager, dollState.Owner.OwnerID, 15*time.Minute),
 		dollmind.WithSelfManager(selfManager),
+		dollmind.WithPeerRelationships(peerService),
 	}
 	if skillCatalog != nil {
 		toolExecutorOptions = append(toolExecutorOptions, dollmind.WithSkillCatalog(skillCatalog))
@@ -479,6 +480,7 @@ func run() int {
 		interaction.WithModelConfiguration(interactionModel),
 		interaction.WithToolExecutor(cognitionToolExecutor),
 		interaction.WithSelfReader(selfManager),
+		interaction.WithPeerRelationships(peerService),
 	)
 	interactionRouter, err := coreServices.InteractionRouter(interactionSvc)
 	if err != nil {

@@ -1,9 +1,24 @@
 package peer
 
 import (
+	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const DefaultRelationshipMaxTokens = 1000
+
+var (
+	ErrRelationshipNotFound = errors.New("peer: relationship not found")
+	ErrRelationshipEnded    = errors.New("peer: relationship ended")
+	ErrStaleRelationship    = errors.New("peer: stale relationship revision")
+	ErrRelationshipTooLarge = errors.New("peer: relationship description exceeds configured token budget")
+)
+
+func EstimatedRelationshipTokens(content string) int {
+	return (utf8.RuneCountInString(content) + 3) / 4
+}
 
 // RelationshipDescription is the Doll-authored portable understanding of a
 // Peer relationship. It cannot mutate identity, Primary status, or authority.
