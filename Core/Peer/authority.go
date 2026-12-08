@@ -44,10 +44,13 @@ type ActionScope struct {
 // operations whose dispatch target Core cannot derive canonically. Empty
 // resources remain exact, non-wildcard scopes for every operation.
 func ValidateEnforceableActionScope(scope ActionScope) error {
-	if strings.TrimSpace(scope.Resource) == "" {
+	if scope.Capability == "core.communication" && scope.Operation == "send_text" {
+		if strings.TrimSpace(scope.Resource) == "" {
+			return fmt.Errorf("%w: send_text requires recipient resource", ErrInvalidDecision)
+		}
 		return nil
 	}
-	if scope.Capability == "core.communication" && scope.Operation == "send_text" {
+	if strings.TrimSpace(scope.Resource) == "" {
 		return nil
 	}
 	return fmt.Errorf("%w: operation has no enforceable resource mapping", ErrInvalidDecision)

@@ -56,16 +56,11 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 	// The append order is Core-owned. If the wall clock moved backwards,
 	// clamp to the latest committed timestamp so sequence remains the stable
 	// final replay tie-breaker without rewriting history.
-	var latestJSON []byte
-	latestErr := w.conn.QueryRowContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY issued_at DESC,tie_breaker DESC,decision_id DESC LIMIT 1`, dollID).Scan(&latestJSON)
-	if latestErr != nil && latestErr != sql.ErrNoRows {
+	latest, hasLatest, latestErr := latestAuthorityDecision(ctx, w.conn, dollID)
+	if latestErr != nil {
 		return peer.AuthorityDecision{}, latestErr
 	}
-	if latestErr == nil {
-		var latest peer.AuthorityDecision
-		if json.Unmarshal(latestJSON, &latest) != nil {
-			return peer.AuthorityDecision{}, peer.ErrInvalidDecision
-		}
+	if hasLatest {
 		if decision.IssuedAt.Before(latest.IssuedAt) {
 			decision.IssuedAt = latest.IssuedAt
 		}
@@ -96,6 +91,30 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 	return decision, nil
 }
 
+func latestAuthorityDecision(ctx context.Context, conn *sql.Conn, dollID string) (peer.AuthorityDecision, bool, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=?`, dollID)
+	if err != nil {
+		return peer.AuthorityDecision{}, false, err
+	}
+	defer rows.Close()
+	var latest peer.AuthorityDecision
+	found := false
+	for rows.Next() {
+		var data []byte
+		var candidate peer.AuthorityDecision
+		if err = rows.Scan(&data); err != nil {
+			return peer.AuthorityDecision{}, false, err
+		}
+		if json.Unmarshal(data, &candidate) != nil || candidate.Validate() != nil {
+			return peer.AuthorityDecision{}, false, peer.ErrInvalidDecision
+		}
+		if !found || authorityBefore(latest, candidate) {
+			latest, found = candidate, true
+		}
+	}
+	return latest, found, rows.Err()
+}
+
 func authorityBefore(left, right peer.AuthorityDecision) bool {
 	if !left.IssuedAt.Equal(right.IssuedAt) {
 		return left.IssuedAt.Before(right.IssuedAt)
@@ -107,7 +126,7 @@ func authorityBefore(left, right peer.AuthorityDecision) bool {
 }
 
 func (s *store) ListAuthorityDecisions(ctx context.Context, dollID string) ([]peer.AuthorityDecision, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY issued_at,tie_breaker,decision_id`, dollID)
+	rows, err := s.db.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY sequence`, dollID)
 	if err != nil {
 		return nil, err
 	}

@@ -215,15 +215,27 @@ func TestRecipientScopedProhibitionUsesCanonicalSendTarget(t *testing.T) {
 	executor := dollmind.NewToolExecutor(registry, body.NewGuard(registry, allowBodyAuthority{}), actionpolicy.Default(), "doll", dollmind.WithPeerRelationships(peers))
 	sender := &recordingCommunication{}
 	executor.SetCommunicationSender(sender)
-	handler := &authorityToolHandler{executor: executor, effect: "prohibit", capability: communication.Capability, operation: communication.OperationSendText, resource: "recipient-a"}
+	handler := &authorityToolHandler{executor: executor, effect: "allow", capability: communication.Capability, operation: communication.OperationSendText}
 	sessions := session.New(store.(session.Store))
 	created, _ := sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway"}, ExternalConversationRef: "resource"})
 	router, _ := interaction.NewRouter(sessions, handler)
 	ingress, _ := interaction.NewGatewayIngress(externalidentity.GatewayInstanceID("gateway"), resolver, sessions, router)
+	for _, effect := range []string{"allow", "prohibit"} {
+		handler.effect = effect
+		event := events.NewDollMessage("empty-"+effect, "doll", effect+" without recipient")
+		if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "primary"}, &event); err != nil || handler.result.Status != inference.ToolResultFailure || handler.result.Error == nil || handler.result.Error.Code != "peer_operation_failed" {
+			t.Fatalf("empty %s err=%v result=%+v", effect, err, handler.result)
+		}
+	}
+	if records, listErr := peers.AuthorityDecisions(context.Background()); listErr != nil || len(records) != 0 {
+		t.Fatalf("empty resource records=%+v err=%v", records, listErr)
+	}
+	handler.effect, handler.resource = "prohibit", "recipient-a"
 	event := events.NewDollMessage("scope", "doll", "prohibit recipient a")
 	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "primary"}, &event); err != nil || handler.result.Status != inference.ToolResultSuccess {
 		t.Fatalf("issue err=%v result=%+v", err, handler.result)
 	}
+	prohibitionID, _ := handler.result.Result["decision_id"].(string)
 	var sendTool *inference.Tool
 	for _, candidate := range executor.Tools() {
 		if candidate.Name == "core.communication__send_text" {
@@ -238,6 +250,15 @@ func TestRecipientScopedProhibitionUsesCanonicalSendTarget(t *testing.T) {
 	allowed := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "allowed", Name: sendTool.Name, Arguments: map[string]any{"recipient_principal_id": "recipient-b", "text": "allowed", "resource": "recipient-a"}}, sendTool)
 	if allowed.Status != inference.ToolResultSuccess || len(sender.requests) != 1 || sender.requests[0].RecipientPrincipalID != "recipient-b" {
 		t.Fatalf("allowed=%+v requests=%+v", allowed, sender.requests)
+	}
+	handler.effect, handler.resource, handler.revokes = "revoke", "", prohibitionID
+	event = events.NewDollMessage("revoke-scope", "doll", "revoke by ID")
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "primary"}, &event); err != nil || handler.result.Status != inference.ToolResultSuccess {
+		t.Fatalf("revoke err=%v result=%+v", err, handler.result)
+	}
+	afterRevocation := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "after-revoke", Name: sendTool.Name, Arguments: map[string]any{"recipient_principal_id": "recipient-a", "text": "now allowed"}}, sendTool)
+	if afterRevocation.Status != inference.ToolResultSuccess || len(sender.requests) != 2 || sender.requests[1].RecipientPrincipalID != "recipient-a" {
+		t.Fatalf("after revocation=%+v requests=%+v", afterRevocation, sender.requests)
 	}
 }
 

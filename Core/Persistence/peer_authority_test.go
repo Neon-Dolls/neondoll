@@ -162,3 +162,55 @@ func TestRevocationOrderingSurvivesBackwardClockAndRestart(t *testing.T) {
 		t.Fatalf("reopened=%+v err=%v", result, err)
 	}
 }
+
+func TestAuthorityAppendUsesChronologicalFractionalTimestampOrder(t *testing.T) {
+	base := time.Unix(1_830_000_000, 0).UTC()
+	clock := base
+	key := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return clock }), peer.WithCredentialKey(key))
+	evidence := observeAt(t, service, "gateway", "primary", base)
+	bootstrap, err := service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: evidence.EvidenceID, Passphrase: "a sufficiently long bootstrap passphrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, _ := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	ctx := attributed(context.Background(), evidence, bootstrap.PeerID, resolution.Binding.BindingID)
+	action := peer.ActionScope{Capability: "core.test", Operation: "fractional-order"}
+	clock = base.Add(100 * time.Millisecond) // RFC3339Nano ends in .1Z.
+	if _, err = service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectAllow, Action: action}); err != nil {
+		t.Fatal(err)
+	}
+	clock = base.Add(110 * time.Millisecond) // RFC3339Nano ends in .11Z and is truly later.
+	latest, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = base.Add(50 * time.Millisecond)
+	superseding, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectAllow, Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !superseding.IssuedAt.Equal(latest.IssuedAt) {
+		t.Fatalf("latest=%s superseding=%s", latest.IssuedAt.Format(time.RFC3339Nano), superseding.IssuedAt.Format(time.RFC3339Nano))
+	}
+	result, err := service.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: base.Add(time.Second)})
+	if err != nil || result.Effect != peer.EffectiveAllow || result.BasisDecisionID != superseding.DecisionID {
+		t.Fatalf("superseding=%+v err=%v", result, err)
+	}
+	clock = base.Add(40 * time.Millisecond)
+	if _, err = service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectRevoke, RevokesDecisionID: superseding.DecisionID}); err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: base.Add(time.Second)})
+	if err != nil || result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != latest.DecisionID {
+		t.Fatalf("revoked=%+v err=%v", result, err)
+	}
+	store.Close()
+	reopened, restarted := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return clock }), peer.WithCredentialKey(key))
+	defer reopened.Close()
+	result, err = restarted.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: base.Add(time.Second)})
+	if err != nil || result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != latest.DecisionID {
+		t.Fatalf("reopened=%+v err=%v", result, err)
+	}
+}

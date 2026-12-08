@@ -29,8 +29,11 @@ Resource scope is exact and never a wildcard. Core currently supports a
 resource-qualified scope for `core.communication/send_text`, where the
 resource is the validated `recipient_principal_id` used by dispatch. A generic
 `resource` tool argument cannot alter this target. Resource-qualified records
-for operations without a canonical mapping are rejected; their empty-resource
-scope remains enforceable as a distinct exact scope.
+for operations without a canonical mapping are rejected. New `send_text`
+allowances and prohibitions require a nonblank recipient; empty is never
+interpreted as all recipients. ID-only revocation derives the recipient from
+its stored target. Empty-resource scope remains valid for operations that
+actually dispatch without a resource.
 
 ## Persistence and ordering
 
@@ -39,7 +42,8 @@ sequence tie-breaker in the same transaction that verifies the current
 allegiance event, exact acting binding, and exact authenticated ingress
 observation. Reads order by trusted timestamp, sequence tie-breaker, and stable
 decision ID. This makes replay deterministic across restart. If the wall clock
-moves backwards, Core clamps a new record to the latest committed timestamp so
+moves backwards, Core compares decoded timestamps at full nanosecond precision
+and clamps a new record to the latest committed instant so
 the sequence remains its final replay order. Revocation target existence,
 scope, and ordering are checked in that same transaction.
 
