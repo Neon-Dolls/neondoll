@@ -56,11 +56,6 @@ func buildOrientPrompt(state *dollstate.DollState, eventType events.Type, input 
 		parts = append(parts, "Your nature: "+soul)
 	}
 
-	// Owner
-	if owner := state.Owner.Name; owner != "" {
-		parts = append(parts, "Your owner is "+owner+".")
-	}
-
 	// Drives
 	if len(state.Drives.Items) > 0 {
 		var lines []string

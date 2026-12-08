@@ -325,9 +325,6 @@ func interactionInstructions(state *dollstate.DollState) []string {
 	if soul := state.Soul.Content; soul != "" {
 		parts = append(parts, "Your nature: "+soul)
 	}
-	if owner := state.Owner.Name; owner != "" {
-		parts = append(parts, "Your owner is "+owner+".")
-	}
 	if len(parts) == 0 {
 		return nil
 	}

@@ -153,7 +153,6 @@ func (resolver *CognitionRunResolver) Resolve(ctx context.Context, source Contex
 func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) ([]ContextRecord, error) {
 	type mindState struct {
 		Soul   dollstate.Soul   `json:"soul"`
-		Owner  dollstate.Owner  `json:"owner"`
 		Drives dollstate.Drives `json:"drives"`
 	}
 	type essentialIdentity struct {
@@ -173,7 +172,7 @@ func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) (
 		raw        bool
 	}{
 		{id: "mind", heading: "Context data — authoritative Doll Mind state", provenance: "doll_mind.state", value: mindState{
-			Soul: state.Soul, Owner: state.Owner, Drives: state.Drives,
+			Soul: state.Soul, Drives: state.Drives,
 		}},
 		{id: "goals", heading: "Context data — authoritative Goals", provenance: "doll_mind.goals", value: state.Goals},
 		{id: "intentions", heading: "Context data — authoritative Intentions", provenance: "doll_mind.intentions", value: state.Intentions},

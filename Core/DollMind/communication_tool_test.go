@@ -106,7 +106,7 @@ func TestApprovedCommunicationUsesOriginalRecipientAndDoesNotBodyRoute(t *testin
 	defer store.Close()
 	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
-	executor := NewToolExecutor(body.NewRegistry(), body.NewGuard(body.NewRegistry(), &recordingAuthority{}), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(body.NewRegistry(), body.NewGuard(body.NewRegistry(), &recordingAuthority{}), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	sender := &communicationSender{result: communication.Result{DeliveryID: "delivery-approved", Status: sessionevent.DeliveryAccepted}}
 	executor.SetCommunicationSender(sender)
 	call := inference.ToolCall{ID: "approval-send", Name: "core.communication__send_text", Arguments: map[string]any{"recipient_principal_id": "peer-1", "text": "approved text"}}

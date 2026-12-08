@@ -284,7 +284,7 @@ func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options tel
 	if options.resolution != nil {
 		runtimeOptions = append(runtimeOptions, coreruntime.WithPermissionResolutionHandler(options.resolution))
 	}
-	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
 	if err != nil {
 		return fail(err)
 	}
@@ -511,7 +511,7 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 			return err
 		}
 		guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "acceptance-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-		executor := dollmind.NewToolExecutor(registry, guard, policy, "acceptance-doll", dollmind.WithPermissionRequests(requests, "owner", time.Minute))
+		executor := dollmind.NewToolExecutor(registry, guard, policy, "acceptance-doll", dollmind.WithPermissionRequests(requests, time.Minute))
 		proxy.mu.Lock()
 		proxy.target = executor
 		proxy.mu.Unlock()

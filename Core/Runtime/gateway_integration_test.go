@@ -154,7 +154,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner-core")
+	authority, err := peerfixture.PrimaryAuthority(context.Background(), peerService, "owner-core")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestProductionGatewayRuntimeStructuredPermissionsAndLegacyCompatibility(t *
 	f.admitOwner(t, adapter)
 
 	request, delivery, err := f.runtime.CreatePermission(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
 		Question: "Proceed?", ExpiresAt: time.Now().Add(time.Hour),
 		Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID), TurnID: "turn-1"},
 	})
@@ -228,7 +228,7 @@ func TestProductionGatewayRuntimeStructuredPermissionsAndLegacyCompatibility(t *
 	}
 
 	deniedRequest, _, err := f.runtime.CreatePermission(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
 		Question: "Delete?", ExpiresAt: time.Now().Add(time.Hour),
 		Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)},
 	})
@@ -406,7 +406,7 @@ func TestGatewayUnavailabilityAndRestartReplayDurableDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	request, pending, err := f.runtime.CreatePermission(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
 		Question: "Retry after restart?", ExpiresAt: time.Now().Add(time.Hour),
 		Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)},
 	})
@@ -423,7 +423,7 @@ func TestGatewayUnavailabilityAndRestartReplayDurableDelivery(t *testing.T) {
 	}
 	handler := &gatewayInteractionHandler{}
 	router, _ := services.InteractionRouter(handler)
-	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	authority, err := peerfixture.PrimaryAuthority(context.Background(), f.peers, "owner-core")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestGatewayRuntimeResumesReadyPermissionContinuationOnRestart(t *testing.T)
 	}
 	manager := f.runtime.PermissionRequests()
 	request, err := manager.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
 		Action: "read", Question: "May I read?", Capability: "runtime.info", Operation: "read",
 		ExpiresAt: time.Now().Add(time.Hour),
 	})
@@ -469,7 +469,7 @@ func TestGatewayRuntimeResumesReadyPermissionContinuationOnRestart(t *testing.T)
 		t.Fatal(err)
 	}
 	recorder := &permissionResolutionRecorder{}
-	authority, err := peerfixture.TransitionalAuthority(context.Background(), f.peers, "owner-core")
+	authority, err := peerfixture.PrimaryAuthority(context.Background(), f.peers, "owner-core")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +491,7 @@ func TestPendingPermissionPresentsWhenOwnerSessionBecomesEligible(t *testing.T) 
 	f := newGatewayFixture(t)
 	adapter := f.register(t, gateway.StructuredSessionEventVersion)
 	request, delivery, err := f.runtime.CreatePermission(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
 		Question: "Present after ingress?", ExpiresAt: time.Now().Add(time.Hour),
 		Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)},
 	})

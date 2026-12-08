@@ -90,7 +90,6 @@ func newConformanceState() *dollstate.DollState {
 	return &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious little AI girl."},
-		Owner:    dollstate.Owner{Name: "Zero", Content: "Zero"},
 	}
 }
 

@@ -131,7 +131,7 @@ func TestPermissionResolutionStartsFreshBoundedCognition(t *testing.T) {
 		ID: "permission-1", Status: permissionrequest.StatusDenied,
 		Capability: "test.echo", Operation: "run",
 	}
-	outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "owner_denied", Error: "Owner denied the requested action"}
+	outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "primary_denied", Error: "Primary Peer denied the requested action"}
 	if err := scheduler.NotifyPermissionResolution(context.Background(), permissionrequest.OutcomeNotificationID(request.ID), request, outcome); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestPermissionResolutionStartsFreshBoundedCognition(t *testing.T) {
 		t.Fatalf("requests=%#v run IDs=%v", provider.requests, provider.runIDs)
 	}
 	content := joinedInferenceContent(provider.requests[0].Messages)
-	for _, expected := range []string{"permission-1", "owner_denied", "test.echo"} {
+	for _, expected := range []string{"permission-1", "primary_denied", "test.echo"} {
 		if !strings.Contains(content, expected) {
 			t.Fatalf("permission resolution context missing %q: %s", expected, content)
 		}

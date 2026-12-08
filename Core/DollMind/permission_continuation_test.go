@@ -105,7 +105,7 @@ func newRecoveryExecutor(t *testing.T, store permissionrequest.Store) (*ToolExec
 	requests := permissionrequest.New(store, policy)
 	registry := body.NewRegistry()
 	return NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll",
-		WithPermissionRequests(requests, "owner", time.Hour)), requests
+		WithPermissionRequests(requests, time.Hour)), requests
 }
 
 func (notifier *permissionNotifier) NotifyPermissionResolution(_ context.Context, _ string, request *permissionrequest.Request, outcome permissionrequest.ContinuationOutcome) error {
@@ -133,7 +133,7 @@ func TestPermissionOutcomeNotificationRetriesWithoutRepeatingExecution(t *testin
 	if err = registry.Register(candidate); err != nil {
 		t.Fatal(err)
 	}
-	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"once": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"once": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	notifier := &permissionNotifier{failures: 1}
 	executor.SetPermissionResolutionNotifier(notifier)
 	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "call"}, echoTool(""))
@@ -260,7 +260,7 @@ func TestRestartMarksClaimedApprovedContinuationAmbiguousWithoutReexecution(t *t
 	if err = registry.Register(candidate); err != nil {
 		t.Fatal(err)
 	}
-	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"must-not-replay": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"must-not-replay": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "call"}, echoTool(""))
 	id := permissionrequest.ID(result.Error.PermissionRequestID)
 	if _, err = requests.Approve(context.Background(), id, "owner"); err != nil {
@@ -279,7 +279,7 @@ func TestRestartMarksClaimedApprovedContinuationAmbiguousWithoutReexecution(t *t
 	}
 	defer reopened.Close()
 	restartedRequests := permissionrequest.New(reopened.(permissionrequest.Store), policy)
-	restarted := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"must-not-replay": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPermissionRequests(restartedRequests, "owner", time.Hour))
+	restarted := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"must-not-replay": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPermissionRequests(restartedRequests, time.Hour))
 	notifier := &permissionNotifier{}
 	restarted.SetPermissionResolutionNotifier(notifier)
 	var wg sync.WaitGroup
@@ -327,7 +327,7 @@ func TestApprovedContinuationWaitsForTemporarilyUnavailableBody(t *testing.T) {
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	registry := body.NewRegistry()
 	authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"returning": {Decision: body.AuthorityAllow}}}
-	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "call"}, echoTool(""))
 	id := permissionrequest.ID(result.Error.PermissionRequestID)
 	approved, err := requests.Approve(context.Background(), id, "owner")
@@ -376,7 +376,7 @@ func TestRestartSafelyRecoversClaimedDeniedContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll",
-		WithPermissionRequests(requests, "owner", time.Hour))
+		WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "denied-call"}, echoTool(""))
 	id := permissionrequest.ID(result.Error.PermissionRequestID)
 	if _, err = requests.Deny(context.Background(), id, "owner"); err != nil {
@@ -401,7 +401,7 @@ func TestRestartSafelyRecoversClaimedDeniedContinuation(t *testing.T) {
 	if err = json.Unmarshal(stored.ContinuationResult, &outcome); err != nil {
 		t.Fatal(err)
 	}
-	if stored.ContinuationStatus != permissionrequest.ContinuationFailed || outcome.ErrorCode != "owner_denied" {
+	if stored.ContinuationStatus != permissionrequest.ContinuationFailed || outcome.ErrorCode != "primary_denied" {
 		t.Fatalf("denied recovery=%#v outcome=%#v", stored, outcome)
 	}
 }
@@ -423,7 +423,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 		bodyFixture.id: {Decision: body.AuthorityAllow},
 	}}
 	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "autonomous-doll",
-		WithPermissionRequests(requests, "owner-1", time.Hour))
+		WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{Content: `{"summary":"act autonomously","matters":true,"reason":"goal requires action"}`},
 		{ToolCalls: []inference.ToolCall{{ID: "pulse-action", Name: "test.echo__run", Arguments: map[string]any{"value": "hello"}}}},
@@ -472,7 +472,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 	defer reopened.Close()
 	restartedRequests := permissionrequest.New(reopened.(permissionrequest.Store), policy)
 	restartedExecutor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "autonomous-doll",
-		WithPermissionRequests(restartedRequests, "owner-1", time.Hour))
+		WithPermissionRequests(restartedRequests, time.Hour))
 	notifier := &permissionNotifier{}
 	restartedExecutor.SetPermissionResolutionNotifier(notifier)
 	if err = restartedExecutor.ResumeReadyPermissions(context.Background()); err != nil {
@@ -503,7 +503,7 @@ func TestPermissionContinuationRechecksPolicyAndDenialNeverDispatches(t *testing
 		mutate   actionpolicy.Decision
 		code     string
 	}{
-		{name: "owner denial", decision: permissionrequest.DecisionDeny, mutate: actionpolicy.DecisionRequireApproval, code: "owner_denied"},
+		{name: "primary denial", decision: permissionrequest.DecisionDeny, mutate: actionpolicy.DecisionRequireApproval, code: "primary_denied"},
 		{name: "policy becomes prohibited", decision: permissionrequest.DecisionApprove, mutate: actionpolicy.DecisionDeny, code: "action_denied"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -520,7 +520,7 @@ func TestPermissionContinuationRechecksPolicyAndDenialNeverDispatches(t *testing
 				t.Fatal(err)
 			}
 			executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll",
-				WithPermissionRequests(requests, "owner", time.Hour))
+				WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 			notifier := &permissionNotifier{}
 			executor.SetPermissionResolutionNotifier(notifier)
 			result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "call"}, echoTool(""))

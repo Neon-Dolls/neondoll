@@ -381,24 +381,6 @@ func runIntentionRestart(ctx context.Context) error {
 }
 func parseTime(value string) time.Time { parsed, _ := time.Parse(time.RFC3339, value); return parsed }
 
-type lifecycleOwnerBoundary struct {
-	owner      string
-	authorized bool
-}
-
-func (b lifecycleOwnerBoundary) AuthenticateOwner(context.Context) (permissionrequest.AuthenticatedOwner, error) {
-	if b.owner == "" {
-		return permissionrequest.AuthenticatedOwner{}, permissionrequest.ErrUnauthenticated
-	}
-	return permissionrequest.AuthenticatedOwner{ID: b.owner}, nil
-}
-func (b lifecycleOwnerBoundary) AuthorizeDoll(context.Context, permissionrequest.AuthenticatedOwner, string) error {
-	if !b.authorized {
-		return permissionrequest.ErrUnauthorized
-	}
-	return nil
-}
-
 func runPermissionRestart(ctx context.Context) error {
 	dir, err := os.MkdirTemp("", "neondoll-permission-restart-")
 	if err != nil {
@@ -411,6 +393,10 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_, primaryPeers, err := peerfixture.New(ctx, store, "lifecycle-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "gateway", Platform: "acceptance", Subject: "owner", Protected: true})
+	if err != nil {
+		return err
+	}
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	registry := body.NewRegistry()
 	target := newSimulatedBody()
@@ -418,7 +404,7 @@ func runPermissionRestart(ctx context.Context) error {
 		return err
 	}
 	guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "lifecycle-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-	executor := dollmind.NewToolExecutor(registry, guard, policy, "lifecycle-doll", dollmind.WithPermissionRequests(requests, "owner", time.Hour))
+	executor := dollmind.NewToolExecutor(registry, guard, policy, "lifecycle-doll", dollmind.WithPeerRelationships(primaryPeers), dollmind.WithPermissionRequests(requests, time.Hour))
 	tool := &inference.Tool{Name: "acceptance.echo__echo", CapabilityID: "acceptance.echo", OperationID: "echo"}
 	result := executor.ExecuteCorrelatedCall(ctx, cognitiveexecution.ToolCorrelation{CognitiveRunID: "before-restart", IntentionID: "intention-1"}, inference.ToolCall{ID: "permission-call", Name: tool.Name, Arguments: map[string]any{"text": "durable"}}, tool)
 	if result.Error == nil || result.Error.PermissionRequestID == "" {
@@ -438,12 +424,10 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil || pending.Status != permissionrequest.StatusPending {
 		return fmt.Errorf("recovered permission=%#v: %v", pending, err)
 	}
-	unauthorized := permissionrequest.NewDecisionService(requests2, lifecycleOwnerBoundary{owner: "intruder", authorized: true})
-	if _, err = unauthorized.Resolve(ctx, permissionrequest.DecisionRequest{RequestID: id, Decision: permissionrequest.DecisionApprove}); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+	if _, err = requests2.Approve(ctx, id, "intruder"); !errors.Is(err, permissionrequest.ErrUnauthorized) {
 		return fmt.Errorf("unauthorized approval error=%v", err)
 	}
-	decision := permissionrequest.NewDecisionService(requests2, lifecycleOwnerBoundary{owner: "owner", authorized: true})
-	_, err = decision.Resolve(ctx, permissionrequest.DecisionRequest{RequestID: id, Decision: permissionrequest.DecisionApprove})
+	_, err = requests2.Approve(ctx, id, "owner")
 	if err != nil {
 		return err
 	}
@@ -453,11 +437,11 @@ func runPermissionRestart(ctx context.Context) error {
 		return err
 	}
 	guard2 := body.NewGuard(registry2, body.NewRuleEvaluator(body.AuthorityRule{Doll: "lifecycle-doll", Body: target2.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-	executor2 := dollmind.NewToolExecutor(registry2, guard2, policy, "lifecycle-doll", dollmind.WithPermissionRequests(requests2, "owner", time.Hour))
 	resolver, peerService, err := peerfixture.New(ctx, reopened, "lifecycle-doll")
 	if err != nil {
 		return err
 	}
+	executor2 := dollmind.NewToolExecutor(registry2, guard2, policy, "lifecycle-doll", dollmind.WithPeerRelationships(peerService), dollmind.WithPermissionRequests(requests2, time.Hour))
 	services, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
@@ -466,7 +450,7 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	disabledAuthority, _ := sessionevent.NewTransitionalOwnerAuthority(ctx, "", nil)
+	disabledAuthority := sessionevent.NewPrimaryAuthority(nil)
 	productionRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver, router, policy,
 		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(disabledAuthority))
 	if err != nil {
@@ -506,7 +490,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router, _ := services.InteractionRouter(silentInteractionHandler{})
-	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
 	if err != nil {
 		return err
 	}
@@ -574,7 +558,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	defer reopened.Close()
-	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll", peer.WithProtectedIdentity("owner"))
+	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll")
 	if err != nil {
 		return err
 	}
@@ -587,7 +571,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router2, _ := services2.InteractionRouter(silentInteractionHandler{})
-	authority2, err := peerfixture.TransitionalAuthority(ctx, peerService2, "owner")
+	authority2, err := peerfixture.PrimaryAuthority(ctx, peerService2, "owner")
 	if err != nil {
 		return err
 	}

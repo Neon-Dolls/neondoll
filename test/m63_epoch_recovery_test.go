@@ -492,7 +492,7 @@ func TestRecoverPath_StaleLossCallback(t *testing.T) {
 	// OLD tunnel (initialResult.Tunnel).  NextGenForTunnel sees that
 	// epoch.Active() points to the NEW tunnel and rejects the call.
 	staleResult := body.RecoverPath(
-		recCtx,              // stale context (no cancellation needed — rejected early)
+		recCtx,               // stale context (no cancellation needed — rejected early)
 		initialResult.Tunnel, // the OLD tunnel, no longer the epoch's active tunnel
 		cfg, logger, epoch,
 	)

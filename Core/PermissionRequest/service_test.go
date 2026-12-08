@@ -61,7 +61,7 @@ func (f *fixture) reopen() {
 func (f *fixture) create(origin permissionrequest.Origin) *permissionrequest.Request {
 	f.t.Helper()
 	input := permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: origin, Action: "read runtime information",
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: origin, Action: "read runtime information",
 		Capability: "runtime.info", Operation: "read", Arguments: json.RawMessage(`{"field":"status"}`),
 		ExpiresAt:   f.clock.now.Add(time.Hour),
 		Correlation: permissionrequest.Correlation{CognitiveRunID: "run-1", ToolCallID: "call-1"},
@@ -82,7 +82,7 @@ func TestCreateVoluntaryAndPolicyRequired(t *testing.T) {
 	}
 	fx := newFixtureWithPolicy(t, policy)
 	voluntary, err := fx.service.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
 		Question: "May I contact the owner?", ExpiresAt: fx.clock.now.Add(time.Hour),
 	})
 	if err != nil || voluntary.Status != permissionrequest.StatusPending || voluntary.Question == "" {
@@ -104,7 +104,7 @@ func TestProhibitedActionCannotBeCreatedAsPolicyRequired(t *testing.T) {
 	}
 	fx := newFixtureWithPolicy(t, policy)
 	_, err = fx.service.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: permissionrequest.OriginPolicyRequired,
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: permissionrequest.OriginPolicyRequired,
 		Action: "publish network data", Capability: "network", Operation: "publish",
 		ExpiresAt: fx.clock.now.Add(time.Hour),
 	})
@@ -122,7 +122,7 @@ func TestVoluntaryActionCannotBypassProhibition(t *testing.T) {
 	}
 	fx := newFixtureWithPolicy(t, policy)
 	_, err = fx.service.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
 		Action: "publish network data", Question: "Should I publish this?", Capability: "network", Operation: "publish",
 		ExpiresAt: fx.clock.now.Add(time.Hour),
 	})
@@ -140,7 +140,7 @@ func TestValidPolicyRequiredRequestUsesTrustedPolicy(t *testing.T) {
 	}
 	fx := newFixtureWithPolicy(t, policy)
 	got, err := fx.service.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: permissionrequest.OriginPolicyRequired,
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: permissionrequest.OriginPolicyRequired,
 		Action: "publish network data", Capability: "network", Operation: "publish",
 		ExpiresAt: fx.clock.now.Add(time.Hour),
 	})
@@ -152,7 +152,7 @@ func TestValidPolicyRequiredRequestUsesTrustedPolicy(t *testing.T) {
 func TestUnrestrictedVoluntaryQuestion(t *testing.T) {
 	fx := newFixture(t)
 	got, err := fx.service.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-1", Origin: permissionrequest.OriginVoluntary,
 		Question: "Would you prefer the blue option?", ExpiresAt: fx.clock.now.Add(time.Hour),
 	})
 	if err != nil || got.Question == "" || got.Status != permissionrequest.StatusPending {
@@ -292,10 +292,10 @@ func TestValidation(t *testing.T) {
 	fx := newFixture(t)
 	for name, input := range map[string]permissionrequest.CreateRequest{
 		"missing identity":  {Origin: permissionrequest.OriginVoluntary, Question: "why", ExpiresAt: fx.clock.now.Add(time.Hour)},
-		"past expiry":       {DollID: "d", OwnerID: "o", Origin: permissionrequest.OriginVoluntary, Question: "why", ExpiresAt: fx.clock.now},
-		"missing content":   {DollID: "d", OwnerID: "o", Origin: permissionrequest.OriginVoluntary, ExpiresAt: fx.clock.now.Add(time.Hour)},
-		"bad arguments":     {DollID: "d", OwnerID: "o", Origin: permissionrequest.OriginVoluntary, Action: "a", Arguments: json.RawMessage(`{`), ExpiresAt: fx.clock.now.Add(time.Hour)},
-		"unrequired policy": {DollID: "d", OwnerID: "o", Origin: permissionrequest.OriginPolicyRequired, Action: "a", Capability: "c", Operation: "o", ExpiresAt: fx.clock.now.Add(time.Hour)},
+		"past expiry":       {DollID: "d", RecipientPeerID: "o", Origin: permissionrequest.OriginVoluntary, Question: "why", ExpiresAt: fx.clock.now},
+		"missing content":   {DollID: "d", RecipientPeerID: "o", Origin: permissionrequest.OriginVoluntary, ExpiresAt: fx.clock.now.Add(time.Hour)},
+		"bad arguments":     {DollID: "d", RecipientPeerID: "o", Origin: permissionrequest.OriginVoluntary, Action: "a", Arguments: json.RawMessage(`{`), ExpiresAt: fx.clock.now.Add(time.Hour)},
+		"unrequired policy": {DollID: "d", RecipientPeerID: "o", Origin: permissionrequest.OriginPolicyRequired, Action: "a", Capability: "c", Operation: "o", ExpiresAt: fx.clock.now.Add(time.Hour)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := fx.service.Create(context.Background(), input); !errors.Is(err, permissionrequest.ErrInvalidRequest) {

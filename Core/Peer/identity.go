@@ -17,7 +17,6 @@ const (
 	ScopeConversation             = "conversation"
 	EvidenceMethodGatewayAccount  = "trusted_gateway_account"
 	VerificationMethodRecognition = "core_peer_recognition"
-	VerificationMethodProtected   = "core_protected_identity_recognition"
 	DefaultAccountEvidenceTTL     = 24 * time.Hour
 )
 
@@ -30,7 +29,6 @@ var (
 	ErrInvalidRelationship   = errors.New("peer: invalid relationship")
 	ErrInvalidDecision       = errors.New("peer: invalid authority decision")
 	ErrInsufficientAssurance = errors.New("peer: insufficient assurance")
-	ErrProtectedIdentity     = errors.New("peer: protected identity")
 )
 
 func GatewayEvidenceID(gateway, platform, subject string) string {

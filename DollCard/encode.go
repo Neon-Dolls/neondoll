@@ -48,9 +48,15 @@ func Encode(state *dollstate.DollState, dst io.Writer) error {
 		}
 	}
 
-	// ── owner/owner.md — prose Owner ──
-	if err := writeText(zw, "owner/owner.md", state.Owner.Content); err != nil {
-		return fmt.Errorf("owner/owner.md: %w", err)
+	// Legacy Owner prose is portability provenance only. Emitting it preserves
+	// a supported v1 source without making it identity or authority state.
+	for _, provenance := range state.Provenance {
+		if provenance.Kind == "legacy_owner" && provenance.Content != "" {
+			if err := writeText(zw, "owner/owner.md", provenance.Content); err != nil {
+				return fmt.Errorf("owner/owner.md: %w", err)
+			}
+			break
+		}
 	}
 
 	// ── memories/memories-NNNNNN.jsonl — Memory items as JSONL ──

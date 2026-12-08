@@ -410,7 +410,7 @@ func TestMigrationAddsIntentionsColumn(t *testing.T) {
 			version       INTEGER NOT NULL,
 			identity_json TEXT NOT NULL,
 			soul_json     TEXT NOT NULL,
-			owner_json    TEXT NOT NULL,
+			provenance_json TEXT NOT NULL DEFAULT '[]',
 			drives_json   TEXT NOT NULL DEFAULT '[]',
 			goals_json    TEXT NOT NULL DEFAULT '[]',
 			created_at    TEXT NOT NULL DEFAULT (datetime('now')),
@@ -447,12 +447,12 @@ func TestMigrationAddsIntentionsColumn(t *testing.T) {
 	goalsJSON := `{"items":[{"id":"gol-001","name":"find food","description":"locate and consume","state":"active"}]}`
 	identityJSON := `{"doll_id":"spark-001","canonical_name":"Spark"}`
 	soulJSON := `{"revision":1,"content":"I am Spark."}`
-	ownerJSON := `{"owner_id":"zero","name":"Zero"}`
+	provenanceJSON := `[{"kind":"test","source":"migration-test","content":"original provenance"}]`
 
 	_, err = db.Exec(`
-		INSERT INTO dolls (doll_id, version, identity_json, soul_json, owner_json, drives_json, goals_json)
+		INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, drives_json, goals_json)
 		VALUES ('spark-001', 1, ?, ?, ?, ?, ?)
-	`, identityJSON, soulJSON, ownerJSON, drivesJSON, goalsJSON)
+	`, identityJSON, soulJSON, provenanceJSON, drivesJSON, goalsJSON)
 	if err != nil {
 		db.Close()
 		t.Fatalf("insert doll: %v", err)

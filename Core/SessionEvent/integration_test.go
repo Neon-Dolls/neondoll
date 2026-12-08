@@ -164,7 +164,7 @@ func newEventFixtureWithResolution(t *testing.T, resolution permissionrequest.Re
 	}
 	clock := &testClock{now: time.Now().UTC()}
 	requests := permissionrequest.NewWithClock(store.(permissionrequest.Store), actionpolicy.Default(), clock)
-	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner-zero")
+	authority, err := peerfixture.PrimaryAuthority(context.Background(), peerService, "owner-zero")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestAuthenticatedDecisionInvokesContinuationHandler(t *testing.T) {
 	f := newEventFixtureWithResolution(t, handler)
 	f.admitOwner(t)
 	request, err := f.requests.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-zero", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-zero", Origin: permissionrequest.OriginVoluntary,
 		Action: "read", Question: "May I read?", Capability: "runtime.info", Operation: "read",
 		ExpiresAt: f.clock.Now().Add(time.Hour), Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)},
 	})
@@ -217,6 +217,41 @@ func TestAuthenticatedDecisionInvokesContinuationHandler(t *testing.T) {
 	}
 }
 
+func TestFormerPrimaryCannotDecideRequestAfterRelease(t *testing.T) {
+	f := newEventFixture(t)
+	f.admitOwner(t)
+	request := f.createRequest(t)
+	if _, err := f.bridge.Present(context.Background(), request.ID); err != nil {
+		t.Fatal(err)
+	}
+	state, err := f.peers.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = f.peers.RequestPrimaryRelease(context.Background(), state.LastEventID, "test release request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	release := peer.PrimaryEvent{SchemaVersion: peer.SchemaVersion, EventID: "release-owner-zero", Type: peer.PrimaryReleaseGrant, At: now, TieBreaker: "release-owner-zero", ActorKind: peer.ActorPeer, ActorPeerID: "owner-zero", PeerID: "owner-zero", Assurance: peer.AssuranceReverified, Provenance: "test release"}
+	if _, err = f.store.(peer.Store).ApplyPrimaryEvent(context.Background(), "doll", release, state.LastEventID); err != nil {
+		t.Fatal(err)
+	}
+	decision, _ := sessionevent.NewEvent(f.session.ID, sessionevent.TypePermissionDecided,
+		sessionevent.PermissionDecidedPayload{RequestID: string(request.ID), Decision: permissionrequest.DecisionApprove},
+		sessionevent.Correlation{RequestID: string(request.ID)}, now)
+	if _, err = f.ingress.HandleSessionEvent(context.Background(), interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "owner-42"}, decision); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+		t.Fatalf("former Primary decision error = %v, want unauthorized", err)
+	}
+	stored, err := f.requests.Get(context.Background(), request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != permissionrequest.StatusPending || stored.RecipientPeerID != "owner-zero" {
+		t.Fatalf("request after release = %#v", stored)
+	}
+}
+
 func (f *eventFixture) admitOwner(t *testing.T) {
 	t.Helper()
 	event := events.NewDollMessage("legacy-1", "doll-1", "hello")
@@ -230,7 +265,7 @@ func (f *eventFixture) admitOwner(t *testing.T) {
 func (f *eventFixture) createRequest(t *testing.T) *permissionrequest.Request {
 	t.Helper()
 	request, err := f.requests.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "owner-zero", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "owner-zero", Origin: permissionrequest.OriginVoluntary,
 		Question: "May I continue?", ExpiresAt: f.clock.Now().Add(time.Hour),
 		Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID), TurnID: "turn-1"},
 	})
@@ -341,12 +376,9 @@ func TestPermissionDecisionValidatesExactActingBinding(t *testing.T) {
 	}
 }
 
-func TestUninitializedTransitionalAuthorityFailsClosed(t *testing.T) {
+func TestUnestablishedPrimaryAuthorityFailsClosed(t *testing.T) {
 	f := newEventFixture(t)
-	disabledAuthority, err := sessionevent.NewTransitionalOwnerAuthority(context.Background(), "owner-zero", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	disabledAuthority := sessionevent.NewPrimaryAuthority(nil)
 	disabled, err := sessionevent.NewPermissionBridge(f.requests, f.resolver, disabledAuthority, f.sessions, f.sessions, f.delivery)
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +475,7 @@ func TestExpiredAndUnrelatedPermissionDecisionsAreRejected(t *testing.T) {
 	}
 
 	other, err := f.requests.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll-1", OwnerID: "other-owner", Origin: permissionrequest.OriginVoluntary,
+		DollID: "doll-1", RecipientPeerID: "other-owner", Origin: permissionrequest.OriginVoluntary,
 		Question: "Other owner's question", ExpiresAt: f.clock.Now().Add(time.Hour),
 	})
 	if err != nil {

@@ -146,7 +146,7 @@ func runConversation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
 	if err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func runAutonomousCommunication(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
 	if err != nil {
 		return err
 	}

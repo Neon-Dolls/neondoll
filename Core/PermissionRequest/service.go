@@ -43,7 +43,7 @@ func (m *Manager) Create(ctx context.Context, input CreateRequest) (*Request, er
 		return nil, err
 	}
 	value := &Request{
-		ID: ID(uuid.NewString()), DollID: strings.TrimSpace(input.DollID), OwnerID: strings.TrimSpace(input.OwnerID),
+		ID: ID(uuid.NewString()), DollID: strings.TrimSpace(input.DollID), RecipientPeerID: strings.TrimSpace(input.RecipientPeerID),
 		Origin: input.Origin, Action: strings.TrimSpace(input.Action), Question: strings.TrimSpace(input.Question),
 		Capability: strings.TrimSpace(input.Capability), Operation: strings.TrimSpace(input.Operation),
 		Arguments: append(json.RawMessage(nil), input.Arguments...), Status: StatusPending,
@@ -76,7 +76,7 @@ func (m *Manager) ListReadyContinuations(ctx context.Context) ([]*Request, error
 	return result, nil
 }
 
-// HasUnresolvedIntention reports whether an intention is waiting on an Owner
+// HasUnresolvedIntention reports whether an intention is waiting on a Primary
 // decision, continuation execution, or durable outcome handoff. It derives the
 // wait state from the permission lifecycle rather than adding another
 // authoritative state to the intention.
@@ -361,7 +361,7 @@ func (m *Manager) transition(ctx context.Context, current *Request, target Statu
 }
 
 func (m *Manager) validateCreate(input CreateRequest, now time.Time) error {
-	if strings.TrimSpace(input.DollID) == "" || strings.TrimSpace(input.OwnerID) == "" || !input.ExpiresAt.After(now) {
+	if strings.TrimSpace(input.DollID) == "" || strings.TrimSpace(input.RecipientPeerID) == "" || !input.ExpiresAt.After(now) {
 		return ErrInvalidRequest
 	}
 	if input.Origin != OriginPolicyRequired && input.Origin != OriginVoluntary {

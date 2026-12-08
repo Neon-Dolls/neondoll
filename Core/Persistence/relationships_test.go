@@ -264,18 +264,3 @@ func TestConcurrentRelationshipMutationsAdvanceStateOnce(t *testing.T) {
 		t.Fatalf("successes=%d current=%+v", successes, current)
 	}
 }
-
-func TestProtectedIdentityRelationshipCannotBeEnded(t *testing.T) {
-	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithProtectedIdentity("protected"))
-	defer store.Close()
-	evidence := observe(t, service, "gateway", "protected")
-	if _, err := service.EstablishProtected(context.Background(), identity("protected"), peer.BindingRequest{BindingID: "protected-binding", PeerID: "protected", EvidenceID: evidence.EvidenceID}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := store.(peer.Store).EstablishPeerRelationship(context.Background(), "doll", peer.Relationship{PeerID: "protected", RecognizedAt: time.Now().UTC(), Provenance: "trusted-setup"}, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.EndRelationship(context.Background(), "protected", 1); !errors.Is(err, peer.ErrProtectedIdentity) {
-		t.Fatalf("end protected=%v", err)
-	}
-}

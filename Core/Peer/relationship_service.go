@@ -117,9 +117,6 @@ func (s *Service) ResolveEvidenceID(ctx context.Context, evidenceID string) (Res
 }
 
 func (s *Service) recognizeExistingPeer(ctx context.Context, request RecognitionRequest) (Identity, Relationship, *RelationshipDescription, error) {
-	if s.isProtected(request.PeerID) {
-		return Identity{}, Relationship{}, nil, ErrProtectedIdentity
-	}
 	if request.ExpectedStateRevision == nil {
 		return Identity{}, Relationship{}, nil, ErrInvalidRelationship
 	}
@@ -214,9 +211,6 @@ func (s *Service) ReviseRelationship(ctx context.Context, request RelationshipRe
 func (s *Service) EndRelationship(ctx context.Context, id ID, expectedRevision uint64) (Relationship, error) {
 	if s == nil || !validID(id) {
 		return Relationship{}, ErrInvalidRelationship
-	}
-	if s.isProtected(id) {
-		return Relationship{}, ErrProtectedIdentity
 	}
 	relationship, changed, err := s.store.EndPeerRelationship(ctx, s.dollID, id, expectedRevision, s.clock().UTC())
 	if err != nil {

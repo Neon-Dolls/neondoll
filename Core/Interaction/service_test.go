@@ -26,7 +26,6 @@ func seedDoll(t *testing.T, store persistence.Store, dollID, name string) {
 	state.Identity.DollID = dollID
 	state.Identity.CanonicalName = name
 	state.Soul.Content = "test soul"
-	state.Owner.Name = "tester"
 	if err := store.SaveDoll(context.Background(), &state); err != nil {
 		t.Fatalf("seed doll: %v", err)
 	}

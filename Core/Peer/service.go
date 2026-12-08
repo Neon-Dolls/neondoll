@@ -36,7 +36,6 @@ type Service struct {
 	store                 Store
 	dollID                string
 	clock                 func() time.Time
-	protected             map[ID]struct{}
 	maxRelationshipTokens int
 	credentialKey         []byte
 }
@@ -73,21 +72,6 @@ func WithClock(clock func() time.Time) ServiceOption {
 	}
 }
 
-// WithProtectedIdentity reserves an authority-bearing identity from ordinary
-// recognition. Only the explicit protected establishment path may publish or
-// extend associations for it.
-func WithProtectedIdentity(ids ...ID) ServiceOption {
-	return func(service *Service) error {
-		for _, id := range ids {
-			if !validID(id) {
-				return ErrInvalidIdentity
-			}
-			service.protected[id] = struct{}{}
-		}
-		return nil
-	}
-}
-
 type BindingRequest struct {
 	BindingID          string
 	PeerID             ID
@@ -117,7 +101,7 @@ func NewService(store Store, dollID string, options ...ServiceOption) (*Service,
 	if store == nil || strings.TrimSpace(dollID) == "" {
 		return nil, ErrInvalidIdentity
 	}
-	service := &Service{store: store, dollID: strings.TrimSpace(dollID), clock: func() time.Time { return time.Now().UTC() }, protected: make(map[ID]struct{}), maxRelationshipTokens: DefaultRelationshipMaxTokens}
+	service := &Service{store: store, dollID: strings.TrimSpace(dollID), clock: func() time.Time { return time.Now().UTC() }, maxRelationshipTokens: DefaultRelationshipMaxTokens}
 	for _, option := range options {
 		if option != nil {
 			if err := option(service); err != nil {
@@ -131,9 +115,6 @@ func NewService(store Store, dollID string, options ...ServiceOption) (*Service,
 func (s *Service) Create(ctx context.Context, identity Identity) error {
 	if s == nil || identity.Validate() != nil {
 		return ErrInvalidIdentity
-	}
-	if s.isProtected(identity.ID) {
-		return ErrProtectedIdentity
 	}
 	return s.store.CreatePeerIdentity(ctx, s.dollID, identity)
 }
@@ -164,9 +145,6 @@ func (s *Service) Establish(ctx context.Context, identity Identity, request Bind
 	if s == nil || identity.Validate() != nil || identity.ID != request.PeerID {
 		return Binding{}, ErrInvalidIdentity
 	}
-	if s.isProtected(request.PeerID) {
-		return Binding{}, ErrProtectedIdentity
-	}
 	binding, err := s.bindingFromEvidence(ctx, request, VerificationMethodRecognition)
 	if err != nil {
 		return Binding{}, err
@@ -181,9 +159,6 @@ func (s *Service) Bind(ctx context.Context, request BindingRequest) (Binding, er
 	if s == nil {
 		return Binding{}, ErrInvalidIdentity
 	}
-	if s.isProtected(request.PeerID) {
-		return Binding{}, ErrProtectedIdentity
-	}
 	binding, err := s.bindingFromEvidence(ctx, request, VerificationMethodRecognition)
 	if err != nil {
 		return Binding{}, err
@@ -192,44 +167,6 @@ func (s *Service) Bind(ctx context.Context, request BindingRequest) (Binding, er
 		return Binding{}, err
 	}
 	return binding, nil
-}
-
-// EstablishProtected is the explicit trusted composition path for a reserved
-// transitional authority identity. It is intentionally not exposed through
-// ordinary recognition or cognition.
-func (s *Service) EstablishProtected(ctx context.Context, identity Identity, request BindingRequest) (Binding, error) {
-	if s == nil || identity.Validate() != nil || identity.ID != request.PeerID || !s.isProtected(request.PeerID) {
-		return Binding{}, ErrProtectedIdentity
-	}
-	binding, err := s.bindingFromEvidence(ctx, request, VerificationMethodProtected)
-	if err != nil {
-		return Binding{}, err
-	}
-	if err = s.store.CreatePeerIdentityWithBinding(ctx, s.dollID, identity, binding); err != nil {
-		return Binding{}, err
-	}
-	return binding, nil
-}
-
-// BindProtected adds another explicitly trusted account association to an
-// already reserved identity.
-func (s *Service) BindProtected(ctx context.Context, request BindingRequest) (Binding, error) {
-	if s == nil || !s.isProtected(request.PeerID) {
-		return Binding{}, ErrProtectedIdentity
-	}
-	binding, err := s.bindingFromEvidence(ctx, request, VerificationMethodProtected)
-	if err != nil {
-		return Binding{}, err
-	}
-	if err = s.store.CreatePeerBinding(ctx, s.dollID, binding); err != nil {
-		return Binding{}, err
-	}
-	return binding, nil
-}
-
-func (s *Service) isProtected(id ID) bool {
-	_, ok := s.protected[id]
-	return ok
 }
 
 func (s *Service) bindingFromEvidence(ctx context.Context, request BindingRequest, method string) (Binding, error) {
@@ -298,26 +235,6 @@ func (s *Service) Bindings(ctx context.Context, id ID) ([]Binding, error) {
 		return nil, ErrInvalidIdentity
 	}
 	return s.store.ListPeerBindings(ctx, s.dollID, id)
-}
-
-// ProtectedBindings exposes only canonically persisted associations created
-// through the trusted protected path. It is used by the temporary permission
-// authority composition and is not an ordinary recognition operation.
-func (s *Service) ProtectedBindings(ctx context.Context, id ID) ([]Binding, error) {
-	if s == nil || !s.isProtected(id) {
-		return nil, ErrProtectedIdentity
-	}
-	bindings, err := s.store.ListPeerBindings(ctx, s.dollID, id)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]Binding, 0, len(bindings))
-	for _, binding := range bindings {
-		if binding.Verification.Method == VerificationMethodProtected {
-			result = append(result, binding)
-		}
-	}
-	return result, nil
 }
 
 func (s *Service) Resolve(ctx context.Context, evidence TransportEvidence, scope string, assurance Assurance) (Resolution, error) {

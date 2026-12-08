@@ -232,37 +232,6 @@ func TestRevocationCannotBeReactivatedByObservation(t *testing.T) {
 	}
 }
 
-func TestProtectedIdentityRequiresTrustedEstablishmentAndBinding(t *testing.T) {
-	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithProtectedIdentity("owner"))
-	defer store.Close()
-	first := observe(t, service, "gateway-a", "42")
-	request := peer.BindingRequest{BindingID: "owner-a", PeerID: "owner", EvidenceID: first.EvidenceID}
-	if err := service.Create(context.Background(), identity("owner")); !errors.Is(err, peer.ErrProtectedIdentity) {
-		t.Fatalf("ordinary protected identity creation error=%v", err)
-	}
-	if _, err := service.Establish(context.Background(), identity("owner"), request); !errors.Is(err, peer.ErrProtectedIdentity) {
-		t.Fatalf("ordinary establishment error=%v", err)
-	}
-	if _, err := service.Identity(context.Background(), "owner"); !errors.Is(err, peer.ErrIdentityNotFound) {
-		t.Fatalf("protected identity partially published: %v", err)
-	}
-	if _, err := service.EstablishProtected(context.Background(), identity("owner"), request); err != nil {
-		t.Fatal(err)
-	}
-	second := observe(t, service, "gateway-b", "99")
-	secondRequest := peer.BindingRequest{BindingID: "owner-b", PeerID: "owner", EvidenceID: second.EvidenceID}
-	if _, err := service.Bind(context.Background(), secondRequest); !errors.Is(err, peer.ErrProtectedIdentity) {
-		t.Fatalf("ordinary protected bind error=%v", err)
-	}
-	bindings, _ := service.Bindings(context.Background(), "owner")
-	if len(bindings) != 1 {
-		t.Fatalf("protected bindings=%+v", bindings)
-	}
-	if _, err := service.BindProtected(context.Background(), secondRequest); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestGatewayAndDollIsolation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "core.db")
 	store, first := open(t, path, "doll-a")
