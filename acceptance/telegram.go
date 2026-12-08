@@ -29,6 +29,7 @@ import (
 	externalidentity "github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -224,6 +225,7 @@ type telegramFixture struct {
 	extensions *extension.Manager
 	api        *telegramAPI
 	resolver   *externalidentity.PeerResolver
+	peers      *peer.Service
 }
 type telegramFixtureOptions struct {
 	handler    interaction.SessionHandler
@@ -264,6 +266,7 @@ func newTelegramFixture(ctx context.Context, driver *TelegramDriver, options tel
 		return fail(err)
 	}
 	f.resolver = resolver
+	f.peers = peerService
 	services, err := coreruntime.NewServices(ctx, store.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return fail(err)
@@ -511,7 +514,7 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 			return err
 		}
 		guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "acceptance-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-		executor := dollmind.NewToolExecutor(registry, guard, policy, "acceptance-doll", dollmind.WithPermissionRequests(requests, time.Minute))
+		executor := dollmind.NewToolExecutor(registry, guard, policy, "acceptance-doll", dollmind.WithPeerRelationships(f.peers), dollmind.WithPermissionRequests(requests, time.Minute))
 		proxy.mu.Lock()
 		proxy.target = executor
 		proxy.mu.Unlock()

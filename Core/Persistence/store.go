@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/DollState"
@@ -37,7 +38,8 @@ type Store interface {
 
 // store is the SQLite implementation of Store.
 type store struct {
-	db *sql.DB
+	db          *sql.DB
+	peerWriteMu sync.Mutex
 }
 
 // NewStore opens (or creates) a SQLite database at dbPath and returns a Store.

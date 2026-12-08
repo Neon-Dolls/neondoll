@@ -73,14 +73,14 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 	if request.Status != permissionrequest.StatusPending {
 		return nil, permissionrequest.ErrInvalidTransition
 	}
+	principal, err := b.principals.LookupPrincipal(ctx, externalidentity.PrincipalID(request.RecipientPeerID))
+	if err != nil || b.authority.AuthorizePermissionDecision(ctx, principal) != nil {
+		return nil, permissionrequest.ErrUnauthorized
+	}
 	if presentation, loadErr := b.delivery.store.LoadPermissionPresentation(ctx, string(requestID)); loadErr == nil {
 		return b.delivery.RetryDelivery(ctx, presentation.DeliveryID)
 	} else if !errors.Is(loadErr, ErrPresentationNotFound) {
 		return nil, loadErr
-	}
-	principal, err := b.principals.LookupPrincipal(ctx, externalidentity.PrincipalID(request.RecipientPeerID))
-	if err != nil || b.authority.AuthorizePermissionDecision(ctx, principal) != nil {
-		return nil, permissionrequest.ErrUnauthorized
 	}
 	bindings, err := b.participants.ListParticipantSessions(ctx, request.RecipientPeerID)
 	if err != nil {

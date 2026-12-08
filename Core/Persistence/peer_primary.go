@@ -11,11 +11,19 @@ import (
 )
 
 type immediatePeerWrite struct {
-	conn *sql.Conn
-	done bool
+	conn   *sql.Conn
+	done   bool
+	unlock func()
 }
 
 func (s *store) beginImmediatePeerWrite(ctx context.Context) (*immediatePeerWrite, error) {
+	s.peerWriteMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.peerWriteMu.Unlock()
+		}
+	}()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -28,7 +36,8 @@ func (s *store) beginImmediatePeerWrite(ctx context.Context) (*immediatePeerWrit
 		conn.Close()
 		return nil, err
 	}
-	return &immediatePeerWrite{conn: conn}, nil
+	locked = false
+	return &immediatePeerWrite{conn: conn, unlock: s.peerWriteMu.Unlock}, nil
 }
 
 func (w *immediatePeerWrite) rollback(ctx context.Context) {
@@ -38,6 +47,10 @@ func (w *immediatePeerWrite) rollback(ctx context.Context) {
 	_, _ = w.conn.ExecContext(ctx, `ROLLBACK`)
 	w.done = true
 	_ = w.conn.Close()
+	if w.unlock != nil {
+		w.unlock()
+		w.unlock = nil
+	}
 }
 
 func (w *immediatePeerWrite) commit(ctx context.Context) error {
@@ -46,6 +59,10 @@ func (w *immediatePeerWrite) commit(ctx context.Context) error {
 	}
 	w.done = true
 	_ = w.conn.Close()
+	if w.unlock != nil {
+		w.unlock()
+		w.unlock = nil
+	}
 	return nil
 }
 

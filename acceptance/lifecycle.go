@@ -393,7 +393,9 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, primaryPeers, err := peerfixture.New(ctx, store, "lifecycle-doll", peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "gateway", Platform: "acceptance", Subject: "owner", Protected: true})
+	_, primaryPeers, err := peerfixture.New(ctx, store, "lifecycle-doll",
+		peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "gateway", Platform: "acceptance", Subject: "owner", Protected: true},
+		peerfixture.Binding{PeerID: "intruder", BindingID: "intruder-binding", Gateway: "gateway", Platform: "acceptance", Subject: "intruder"})
 	if err != nil {
 		return err
 	}
@@ -424,13 +426,6 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil || pending.Status != permissionrequest.StatusPending {
 		return fmt.Errorf("recovered permission=%#v: %v", pending, err)
 	}
-	if _, err = requests2.Approve(ctx, id, "intruder"); !errors.Is(err, permissionrequest.ErrUnauthorized) {
-		return fmt.Errorf("unauthorized approval error=%v", err)
-	}
-	_, err = requests2.Approve(ctx, id, "owner")
-	if err != nil {
-		return err
-	}
 	registry2 := body.NewRegistry()
 	target2 := newSimulatedBody()
 	if err = registry2.Register(target2); err != nil {
@@ -450,13 +445,55 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	disabledAuthority := sessionevent.NewPrimaryAuthority(nil)
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return err
+	}
 	productionRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver, router, policy,
-		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(disabledAuthority))
+		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		return err
 	}
 	defer productionRuntime.Shutdown(context.Background())
+	adapter := &simulatedGateway{id: "gateway"}
+	if err = productionRuntime.Register(ctx, adapter); err != nil {
+		return err
+	}
+	intruderMessage := events.NewDollMessage("permission-intruder-session", "lifecycle-doll", "hello")
+	intruderResponse, err := adapter.endpoint().HandlePlatformMessage(ctx, "acceptance/intruder", gateway.VerifiedSender{Platform: "acceptance", SubjectID: "intruder"}, &intruderMessage)
+	if err != nil {
+		return err
+	}
+	ownerMessage := events.NewDollMessage("permission-owner-session", "lifecycle-doll", "hello")
+	ownerResponse, err := adapter.endpoint().HandlePlatformMessage(ctx, "acceptance/owner", gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, &ownerMessage)
+	if err != nil {
+		return err
+	}
+	if err = productionRuntime.Unregister(ctx, "gateway"); err != nil {
+		return err
+	}
+	adapter = &simulatedGateway{id: "gateway"}
+	if err = productionRuntime.Register(ctx, adapter); err != nil {
+		return err
+	}
+	decisionPayload := sessionevent.PermissionDecidedPayload{RequestID: string(id), Decision: permissionrequest.DecisionApprove}
+	intruderDecision, err := sessionevent.NewEvent(intruderResponse.SessionID, sessionevent.TypePermissionDecided, decisionPayload, sessionevent.Correlation{RequestID: string(id)}, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if _, err = adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "intruder"}, intruderDecision); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+		return fmt.Errorf("unrelated Peer decision error=%v", err)
+	}
+	ownerDecision, err := sessionevent.NewEvent(ownerResponse.SessionID, sessionevent.TypePermissionDecided, decisionPayload, sessionevent.Correlation{RequestID: string(id)}, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if _, err = adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, ownerDecision); err != nil {
+		return err
+	}
+	if _, replayErr := adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, ownerDecision); replayErr != nil {
+		return replayErr
+	}
 	target2.mu.Lock()
 	count := len(target2.requests)
 	target2.mu.Unlock()

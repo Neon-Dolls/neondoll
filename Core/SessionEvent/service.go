@@ -138,12 +138,26 @@ func (s *Service) RetryDelivery(ctx context.Context, id string) (*Delivery, erro
 }
 
 func (s *Service) ReplayPending(ctx context.Context) ([]*Delivery, error) {
+	return s.replayPending(ctx, false)
+}
+
+// ReplayPendingNonPermission replays ordinary Session events while leaving
+// permission deliveries to PermissionBridge, which revalidates current
+// allegiance before retrying an existing presentation.
+func (s *Service) ReplayPendingNonPermission(ctx context.Context) ([]*Delivery, error) {
+	return s.replayPending(ctx, true)
+}
+
+func (s *Service) replayPending(ctx context.Context, skipPermissions bool) ([]*Delivery, error) {
 	pending, err := s.store.ListPendingDeliveries(ctx)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]*Delivery, 0, len(pending))
 	for _, delivery := range pending {
+		if skipPermissions && delivery.Event.Type == TypePermissionRequested {
+			continue
+		}
 		updated, attemptErr := s.attempt(ctx, delivery)
 		if attemptErr != nil && updated == nil {
 			return nil, attemptErr

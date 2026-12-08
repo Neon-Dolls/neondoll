@@ -451,6 +451,98 @@ func TestGatewayUnavailabilityAndRestartReplayDurableDelivery(t *testing.T) {
 	}
 }
 
+func TestRestartSkipsFormerPrimaryPermissionsAndContinuesOtherReplay(t *testing.T) {
+	f := newGatewayFixture(t)
+	adapter := f.register(t, gateway.StructuredSessionEventVersion)
+	f.admitOwner(t, adapter)
+	if err := f.runtime.Unregister(context.Background(), "gateway-main"); err != nil {
+		t.Fatal(err)
+	}
+	queuedRequest, queued, err := f.runtime.CreatePermission(context.Background(), permissionrequest.CreateRequest{
+		DollID: "doll", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		Question: "queued for former Primary", ExpiresAt: time.Now().Add(time.Hour), Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)},
+	})
+	if !errors.Is(err, gateway.ErrUnavailable) || queued == nil || queued.Status != sessionevent.DeliveryPending {
+		t.Fatalf("queued request=%#v delivery=%#v err=%v", queuedRequest, queued, err)
+	}
+	manager := f.runtime.PermissionRequests()
+	unpresented, err := manager.Create(context.Background(), permissionrequest.CreateRequest{
+		DollID: "doll", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		Question: "unpresented for former Primary", ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := manager.Create(context.Background(), permissionrequest.CreateRequest{
+		DollID: "doll", RecipientPeerID: "owner-core", Origin: permissionrequest.OriginVoluntary,
+		Question: "unrelated continuation", Action: "test.echo__run", Capability: "test.echo", Operation: "run", ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manager.Approve(context.Background(), ready.ID, "owner-core"); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.runtime.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := f.peers.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = f.peers.RequestPrimaryRelease(context.Background(), state.LastEventID, "restart replay test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	release := peer.PrimaryEvent{SchemaVersion: peer.SchemaVersion, EventID: "restart-release", Type: peer.PrimaryReleaseGrant, At: now, TieBreaker: "restart-release", ActorKind: peer.ActorPeer, ActorPeerID: "owner-core", PeerID: "owner-core", Assurance: peer.AssuranceReverified, Provenance: "restart replay test"}
+	if _, err = f.store.(peer.Store).ApplyPrimaryEvent(context.Background(), "doll", release, state.LastEventID); err != nil {
+		t.Fatal(err)
+	}
+	services, err := runtime.NewServices(context.Background(), f.store.(session.Store), runtime.WithExternalIdentityResolver(f.resolver), runtime.WithPeerIdentityService(f.peers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := services.InteractionRouter(&gatewayInteractionHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &permissionResolutionRecorder{}
+	restarted, err := runtime.NewGatewayRuntime(context.Background(), services, f.store.(sessionevent.Store), f.store.(permissionrequest.Store), f.resolver, router, actionpolicy.Default(),
+		runtime.WithPermissionManager(manager), runtime.WithPermissionResolutionHandler(recorder), runtime.WithPermissionDecisionAuthority(sessionevent.NewPrimaryAuthority(f.peers)))
+	if err != nil {
+		t.Fatalf("restart failed on former Primary request: %v", err)
+	}
+	defer restarted.Shutdown(context.Background())
+	replacement := &hostedAdapter{id: "gateway-main", version: gateway.StructuredSessionEventVersion}
+	if err = restarted.Register(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	if delivered := replacement.delivered(); len(delivered) != 0 {
+		t.Fatalf("former Primary deliveries replayed: %#v", delivered)
+	}
+	for _, id := range []permissionrequest.ID{queuedRequest.ID, unpresented.ID} {
+		stored, loadErr := manager.Get(context.Background(), id)
+		if loadErr != nil || stored.Status != permissionrequest.StatusPending || stored.RecipientPeerID != "owner-core" {
+			t.Fatalf("request %s = %#v err=%v", id, stored, loadErr)
+		}
+	}
+	storedDelivery, err := restarted.Events().GetDelivery(context.Background(), queued.ID)
+	if err != nil || storedDelivery.Status != sessionevent.DeliveryPending {
+		t.Fatalf("queued delivery=%#v err=%v", storedDelivery, err)
+	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	if len(recorder.requests) == 0 {
+		t.Fatalf("continuation %s was not replayed", ready.ID)
+	}
+	for _, replayed := range recorder.requests {
+		if replayed != ready.ID {
+			t.Fatalf("unrelated continuation replay=%v, want only %s", recorder.requests, ready.ID)
+		}
+	}
+}
+
 func TestGatewayRuntimeResumesReadyPermissionContinuationOnRestart(t *testing.T) {
 	f := newGatewayFixture(t)
 	if err := f.runtime.Shutdown(context.Background()); err != nil {
