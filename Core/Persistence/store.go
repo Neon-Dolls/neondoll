@@ -235,6 +235,24 @@ func createSchema(db *sql.DB) error {
 			last_event_at TEXT NOT NULL,
 			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 		);
+		CREATE TABLE IF NOT EXISTS peer_credentials (
+			doll_id TEXT NOT NULL, credential_id TEXT NOT NULL, peer_id TEXT NOT NULL,
+			method TEXT NOT NULL, secret BLOB NOT NULL, created_at TEXT NOT NULL,
+			revoked_at TEXT, last_totp_step INTEGER NOT NULL DEFAULT 0,
+			failed_attempts INTEGER NOT NULL DEFAULT 0, blocked_until TEXT,
+			PRIMARY KEY (doll_id, credential_id),
+			FOREIGN KEY (doll_id, peer_id) REFERENCES peer_identities(doll_id, peer_id)
+		);
+		CREATE INDEX IF NOT EXISTS peer_credentials_peer ON peer_credentials(doll_id, peer_id, revoked_at);
+		CREATE TABLE IF NOT EXISTS peer_verification_consumptions (
+			doll_id TEXT NOT NULL, nonce TEXT NOT NULL, credential_id TEXT NOT NULL,
+			operation TEXT NOT NULL, consumed_at TEXT NOT NULL,
+			PRIMARY KEY (doll_id, nonce)
+		);
+		CREATE TABLE IF NOT EXISTS peer_verification_limits (
+			doll_id TEXT NOT NULL, peer_id TEXT NOT NULL, failures INTEGER NOT NULL,
+			blocked_until TEXT, PRIMARY KEY(doll_id,peer_id)
+		);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)

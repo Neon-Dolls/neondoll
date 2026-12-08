@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/Enrollment"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/DollNetwork"
 )
 
@@ -105,6 +106,18 @@ func NewServer(path string, service *Service) (*Server, error) {
 			return
 		}
 		writeError(w, service.Revoke(r.Context(), request.BodyID))
+	})
+	mux.HandleFunc("POST /v1/primary/bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		var request peer.BootstrapPrimaryRequest
+		if !decode(w, r, &request) {
+			return
+		}
+		value, err := service.BootstrapPrimary(r.Context(), request)
+		writeResult(w, value, err)
+	})
+	mux.HandleFunc("GET /v1/primary/bootstrap-candidates", func(w http.ResponseWriter, r *http.Request) {
+		value, err := service.BootstrapCandidates(r.Context())
+		writeResult(w, value, err)
 	})
 	server.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	return server, nil

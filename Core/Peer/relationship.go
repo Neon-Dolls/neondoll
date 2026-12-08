@@ -103,6 +103,7 @@ func (e PrimaryEvent) ValidateRepresentation(representation PrimaryRepresentatio
 		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
 		}
+		return RequireAssurance(e.Assurance, OperationRoutineConversation)
 	case PrimaryReleaseRequest:
 		if e.ActorKind != ActorDoll || e.TargetPeerID != "" {
 			return ErrInvalidRelationship

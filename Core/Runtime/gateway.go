@@ -84,7 +84,7 @@ func NewGatewayRuntime(
 		permissions = permissionrequest.New(permissionStore, policy)
 	}
 	if configured.authority == nil {
-		configured.authority, _ = sessionevent.NewTransitionalOwnerAuthority(ctx, "", nil)
+		configured.authority = sessionevent.NewPrimaryAuthority(nil)
 	}
 	var bridge *sessionevent.PermissionBridge
 	if configured.resolution != nil {

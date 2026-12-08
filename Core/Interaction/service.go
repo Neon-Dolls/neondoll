@@ -158,6 +158,15 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 			}
 			required := []contextbuilder.Message{{Role: contextbuilder.RoleUser, Content: currentInput}}
 			transient := make([]contextbuilder.TransientMessage, 0, len(execution.Exchanges)+1)
+			if s.peers != nil {
+				if primary, primaryErr := s.peers.Primary(ctx); primaryErr == nil {
+					content := "No Primary Peer allegiance is currently established."
+					if primary.PeerID != "" {
+						content = "Current logical Primary Peer: " + string(primary.PeerID) + "; last_event_id: " + primary.LastEventID + "; release_requested: " + fmt.Sprint(primary.ReleaseRequested) + ". Allegiance is a fundamental relationship, not blanket permission for every action."
+					}
+					transient = append(transient, contextbuilder.TransientMessage{ID: "interaction/primary/" + primary.LastEventID, Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: "doll.primary_allegiance"}})
+				}
+			}
 			if attribution, present := CurrentPeerAttribution(ctx); present {
 				content := "Authenticated participant is not yet a recognized Peer. If developing an ordinary relationship is meaningful, you may use core.peers__recognize with trusted evidence_id " + attribution.EvidenceID + ". Recognition is optional and grants no authority."
 				provenance := "core.peer.authentication"
@@ -233,6 +242,9 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 		return &errResp, nil
 	}
 	result := executionResult.Response
+	for _, sensitive := range executionResult.SensitiveValues {
+		currentInput = strings.ReplaceAll(currentInput, sensitive, "[REDACTED CREDENTIAL]")
+	}
 
 	if _, err := s.history.AppendSessionMessages(ctx, sessionID, []contextbuilder.NewHistoryMessage{
 		{TurnID: turnID, Role: contextbuilder.RoleUser, Content: currentInput},

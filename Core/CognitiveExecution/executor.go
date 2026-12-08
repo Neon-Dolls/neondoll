@@ -80,8 +80,9 @@ type Request struct {
 // consumed during this execution. Terminal exchanges are selectable context;
 // none remains required after the provider has produced its final response.
 type Result struct {
-	Response  *inference.Response
-	Exchanges []ToolExchange
+	Response        *inference.Response
+	Exchanges       []ToolExchange
+	SensitiveValues []string
 }
 
 // Execute runs one or more inference iterations until the provider returns a
@@ -103,10 +104,11 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 		limit = DefaultToolCallLimit
 	}
 	var (
-		tools     []inference.Tool
-		toolMap   map[string]*inference.Tool
-		exchanges []ToolExchange
-		callCount int
+		tools           []inference.Tool
+		toolMap         map[string]*inference.Tool
+		exchanges       []ToolExchange
+		callCount       int
+		sensitiveValues []string
 	)
 	if request.ToolExecutor != nil {
 		tools = request.ToolExecutor.Tools()
@@ -154,7 +156,7 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 			for index := range exchanges {
 				exchanges[index].Required = false
 			}
-			return &Result{Response: response, Exchanges: exchanges}, nil
+			return &Result{Response: response, Exchanges: exchanges, SensitiveValues: sensitiveValues}, nil
 		}
 		if request.ToolExecutor == nil {
 			return nil, fmt.Errorf("cognitive execution: provider requested tools without an executor")
@@ -178,9 +180,48 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 			} else {
 				result = request.ToolExecutor.ExecuteCall(ctx, call, toolMap[call.Name])
 			}
+			sensitiveValues = append(sensitiveValues, SensitiveToolValues(call, toolMap[call.Name])...)
+			call = RedactSensitiveToolCall(call, toolMap[call.Name])
 			exchanges = append(exchanges, ToolExchange{Call: call, Result: result, Required: true})
 		}
 	}
+}
+
+func SensitiveToolValues(call inference.ToolCall, tool *inference.Tool) []string {
+	if tool == nil {
+		return nil
+	}
+	properties, _ := tool.InputSchema["properties"].(map[string]any)
+	var values []string
+	for key, value := range call.Arguments {
+		property, _ := properties[key].(map[string]any)
+		sensitive, _ := property["x-sensitive"].(bool)
+		text, ok := value.(string)
+		if sensitive && ok && text != "" {
+			values = append(values, text)
+		}
+	}
+	return values
+}
+
+// RedactSensitiveToolCall removes Core-declared secret arguments before a
+// tool exchange can enter model context, Session history, Memory, or logs.
+func RedactSensitiveToolCall(call inference.ToolCall, tool *inference.Tool) inference.ToolCall {
+	if tool == nil || call.Arguments == nil {
+		return call
+	}
+	properties, _ := tool.InputSchema["properties"].(map[string]any)
+	copyArgs := make(map[string]any, len(call.Arguments))
+	for key, value := range call.Arguments {
+		copyArgs[key] = value
+		if property, ok := properties[key].(map[string]any); ok {
+			if sensitive, _ := property["x-sensitive"].(bool); sensitive {
+				copyArgs[key] = "[REDACTED]"
+			}
+		}
+	}
+	call.Arguments = copyArgs
+	return call
 }
 
 // FormatToolExchange is the canonical model-visible representation of one

@@ -120,3 +120,15 @@ func TestPrimaryActorAndLogicalIdentityAreDistinctContractRoles(t *testing.T) {
 		t.Fatal("missing representation resolver accepted event")
 	}
 }
+
+func TestPrimaryAffirmationRequiresAccountAssuranceDuringValidationAndReplay(t *testing.T) {
+	establish := primaryEvent("1", PrimaryEstablish, testTime, "peer-a")
+	affirm := primaryEvent("2", PrimaryAffirm, testTime.Add(time.Minute), "peer-a")
+	affirm.Assurance = AssuranceNone
+	if err := affirm.ValidateRepresentation(IndividualPrimaryRepresentation{}); !errors.Is(err, ErrInsufficientAssurance) {
+		t.Fatalf("validation=%v", err)
+	}
+	if _, err := ReplayPrimary([]PrimaryEvent{establish, affirm}); !errors.Is(err, ErrInsufficientAssurance) {
+		t.Fatalf("replay=%v", err)
+	}
+}

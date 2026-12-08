@@ -47,29 +47,65 @@ relationship may be ended normally.
 Relationship discovery labels are capped at 128 Unicode code points. They
 remain unverified selection aids, not identity, allegiance, or authority.
 
+## Operational verification and bootstrap
+
+Initial installation uses the local administrative Unix socket explicitly:
+
+1. an authenticated Gateway interaction creates a trusted evidence reference;
+2. `GET /v1/primary/bootstrap-candidates` lists those Core-observed references;
+3. `POST /v1/primary/bootstrap` supplies one reference, initial relationship
+   prose, and either a passphrase or TOTP seed.
+
+Core atomically creates the canonical Peer, binding, active relationship,
+credential, and establishment event. Any prior allegiance event permanently
+closes bootstrap, including after release. Restart, reinstall over the same
+database, and credential loss cannot reopen it. The local administrator selects
+an observed candidate during this one-time exception; administrator status is
+not itself Peer identity or allegiance.
+
+Passphrases use salted Argon2id (`m=64 MiB`, `t=3`, `p=2`) verifiers. TOTP uses
+RFC 6238's interoperable 30-second, six-digit HMAC-SHA-1 profile with a one-step
+clock window. TOTP seeds are AES-256-GCM encrypted with an installation key in
+the configured secrets directory. Verification is rate limited after five
+failures, and an accepted TOTP time step cannot be reused.
+
+Conversational credential arguments are marked sensitive and removed from
+Core-owned tool exchanges before subsequent inference context or Session
+history is built. Tool results never return submitted credentials. The
+transport and the inference provider may already have observed conversational
+input; this remains the accepted Core 6 confidentiality limitation.
+
+For establishment, release grant, and transfer, Core binds authorization to
+the Doll, exact authenticated Peer and binding, exact authentication timestamp,
+credential, operation, target, expected event, release request, nonce, and
+expiry. SQLite rechecks credential and binding revocation and consumes the
+nonce/TOTP step in the same immediate transaction that appends the allegiance
+event. Credential verification never upgrades the durable binding assurance.
+
+Affirmation requires the exact current authenticated account binding and at
+least account assurance. Event validation and replay enforce the same floor.
+
 ## Trusted transition boundary
 
-M7.3a exposes lifecycle methods only on the internal Peer service. Protected
-Peer-authored transitions require a `VerifiedPrimaryActor`, which keeps the
-authenticated actor, logical Primary identity, effective assurance, and
-verification provenance distinct. Core 6 currently applies only
-`IndividualPrimaryRepresentation`, so the authenticated actor must equal the
-logical Primary Peer. Unsupported representatives fail closed.
+Production protected operations use `ExecuteProtectedPrimary`; cognition
+cannot supply trusted actor identity or assurance. Core 6 currently applies
+only `IndividualPrimaryRepresentation`, so the authenticated actor must equal
+the logical Primary Peer. Unsupported representatives fail closed.
 
-No cognitive tool, Gateway payload, external API, or configuration field can
-invoke these transitions or supply trusted assurance in M7.3a. Test fixtures
-construct verified actors to exercise the canonical boundary. M7.3b must add
-the real stronger-verification ceremony and production authenticated operation
-integration before protected transitions become externally reachable.
+The shared cognitive tools can submit credential input and intended operation,
+but cannot invoke a transition without the trusted Interaction attribution and
+the persistence checks above. No Gateway payload or configuration field can
+assert reverified assurance directly.
 
-The transitional Owner permission bridge remains unchanged until M7.3b. It is
-not a source of Primary allegiance, and local administrators, Gateway
-operators, Session owners, ordinary recognized Peers, and configuration holders
-gain no allegiance or authority from this lifecycle.
+Permission decisions now consult current canonical Primary allegiance on every
+presentation and decision. There is no cached Owner-to-Peer authority mapping;
+release and transfer take effect immediately. Session ownership and local
+infrastructure administration remain separate concepts.
 
 ## Deferred work
 
-M7.3b integrates trusted authentication and confirmation. M8 reconciles
-technical authority. Exceptional recovery for an unavailable or compromised
-Primary Peer, collective representation/governance, and full DollCard archive
-import/export remain deliberately unresolved.
+Current-state reads replay the complete canonical event history. Snapshotting
+or compaction is deferred until scale demonstrates a need. M8 completes
+technical authority reconciliation, while M7.4 removes remaining obsolete
+interpersonal Owner fields. Exceptional recovery, collective governance, and
+full DollCard archive import/export remain deliberately unresolved.

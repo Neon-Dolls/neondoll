@@ -27,6 +27,25 @@ type PermissionDecisionAuthority interface {
 	AuthorizePermissionDecision(context.Context, externalidentity.Principal) error
 }
 
+type PrimaryAllegiance interface {
+	Primary(context.Context) (peer.PrimaryState, error)
+}
+type PrimaryAuthority struct{ allegiance PrimaryAllegiance }
+
+func NewPrimaryAuthority(allegiance PrimaryAllegiance) PrimaryAuthority {
+	return PrimaryAuthority{allegiance: allegiance}
+}
+func (a PrimaryAuthority) AuthorizePermissionDecision(ctx context.Context, principal externalidentity.Principal) error {
+	if a.allegiance == nil {
+		return permissionrequest.ErrUnauthorized
+	}
+	state, err := a.allegiance.Primary(ctx)
+	if err != nil || state.PeerID == "" || externalidentity.PrincipalID(state.PeerID) != principal.ID {
+		return permissionrequest.ErrUnauthorized
+	}
+	return nil
+}
+
 // TransitionalOwnerAuthority preserves the existing configured DollState
 // permission issuer until M7.3/M8 replace it with Primary Peer authority
 // reconciliation. It grants no identity and fails closed when unset.
