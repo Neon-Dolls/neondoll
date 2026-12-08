@@ -10,7 +10,7 @@ Run the cross-repository profile with the pinned Shell Body checkout:
 
 ```sh
 git clone https://github.com/Neon-Dolls/neondoll-shellbody.git /tmp/neondoll-shellbody
-git -C /tmp/neondoll-shellbody checkout 10b2d510d9a5887800c8e6f72c2ef05530bf6c46
+git -C /tmp/neondoll-shellbody checkout fb1c4c990f394cca07f2222c2580bc54db8f1d54
 make acceptance-external PROFILE=core5 SHELLBODY_SOURCE=/tmp/neondoll-shellbody
 ```
 
@@ -38,6 +38,13 @@ External mode appends, without replacing those scenarios:
 4. `shellbody-authenticated-connection`
 5. `shellbody-remote-execution`
 6. `shellbody-connection-recovery`
+7. `shellbody-interrupted-execution`
+
+The interruption scenario runs the real Body in `--serve-core5` mode. It
+uses the Guard to start a known child, drops only the authenticated WebSocket,
+and checks child reaping, re-advertisement under the enrolled identity on a
+new session, and a fresh correlated result. A per-request file records every
+start of the interrupted command, even if no result is returned.
 
 Scenarios drive small participant implementations through production Core
 interfaces. The runner deliberately has no generic plugin or protocol layer;

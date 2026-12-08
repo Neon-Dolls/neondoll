@@ -40,6 +40,24 @@ func TestShellBodyDriverRejectsUnpinnedCheckout(t *testing.T) {
 	}
 }
 
+func TestShellBodyInterruptedExecution(t *testing.T) {
+	source := os.Getenv("SHELLBODY_SOURCE")
+	if source == "" {
+		t.Skip("set SHELLBODY_SOURCE to the pinned Shell Body checkout")
+	}
+	driver := NewShellBodyDriver(ShellBodyDriverConfig{SourceDir: source})
+	t.Cleanup(func() { _ = driver.Close() })
+	for _, scenario := range Core5ExternalProfile(driver).Scenarios {
+		if scenario.ID == ScenarioShellBodyInterrupted {
+			if err := scenario.Run(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("external profile is missing shellbody-interrupted-execution")
+}
+
 func TestManagedProcessStopKillsAndReapsChild(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix process-group lifecycle test")

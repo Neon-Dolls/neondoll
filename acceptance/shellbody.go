@@ -28,12 +28,13 @@ import (
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
 
-const ShellBodyRevision = "10b2d510d9a5887800c8e6f72c2ef05530bf6c46"
+const ShellBodyRevision = "fb1c4c990f394cca07f2222c2580bc54db8f1d54"
 
 const (
 	ScenarioShellBodyAuthenticated = "shellbody-authenticated-connection"
 	ScenarioShellBodyExecution     = "shellbody-remote-execution"
 	ScenarioShellBodyRecovery      = "shellbody-connection-recovery"
+	ScenarioShellBodyInterrupted   = "shellbody-interrupted-execution"
 )
 
 type ShellBodyDriverConfig struct {
@@ -124,6 +125,7 @@ func Core5ExternalProfile(driver *ShellBodyDriver) Profile {
 		Scenario{ID: ScenarioShellBodyAuthenticated, Description: "real Shell Body enrolls, authenticates, and advertises capabilities", Participants: realParticipants, Run: driver.runAuthenticated},
 		Scenario{ID: ScenarioShellBodyExecution, Description: "authorized process capability executes on the real Shell Body", Participants: realParticipants, Run: driver.runExecution},
 		Scenario{ID: ScenarioShellBodyRecovery, Description: "real Shell Body disconnects and returns with its persistent identity", Participants: realParticipants, Run: driver.runRecovery},
+		Scenario{ID: ScenarioShellBodyInterrupted, Description: "--serve-core5 reaps interrupted work and resumes authorized execution without replay", Participants: realParticipants, Run: driver.runInterruptedExecution},
 	)
 	return profile
 }
@@ -150,7 +152,7 @@ func (shellAuthority) Evaluate(request body.AuthorityRequest) body.AuthorityResu
 	return body.AuthorityResult{Decision: body.AuthorityDeny, Reason: "acceptance_not_authorized", Scope: body.AuthorityScopeBody}
 }
 
-func startShellCore(parent context.Context, directory string) (*shellCore, error) {
+func startShellCore(parent context.Context, directory string, advertisements chan<- shellAdvertisement) (*shellCore, error) {
 	ctx, cancel := context.WithCancel(parent)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		cancel()
@@ -198,7 +200,11 @@ func startShellCore(parent context.Context, directory string) (*shellCore, error
 		store.Close()
 		return nil, err
 	}
-	server.SetExecutionSessionLifecycle(registrar)
+	if advertisements == nil {
+		server.SetExecutionSessionLifecycle(registrar)
+	} else {
+		server.SetExecutionSessionLifecycle(shellRegistrationObserver{RemoteRegistrar: registrar, advertisements: advertisements})
+	}
 	enrollments.SetRevocationLifecycle(server, nil)
 	server.SetListener(listener)
 	core := &shellCore{ctx: ctx, cancel: cancel, store: store, server: server, registry: registry, guard: body.NewGuard(registry, shellAuthority{}), invitations: invites, owner: ownercontrol.NewService(enrollments, invites, boundary), baseURL: "http://" + listener.Addr().String(), wsURL: "ws://" + listener.Addr().String() + "/ws"}
@@ -241,6 +247,10 @@ type shellSession struct {
 }
 
 func (d *ShellBodyDriver) connect(ctx context.Context) (*shellSession, error) {
+	return d.connectWithMode(ctx, "--serve", nil)
+}
+
+func (d *ShellBodyDriver) connectWithMode(ctx context.Context, mode string, advertisements chan<- shellAdvertisement) (*shellSession, error) {
 	if err := d.Prepare(ctx); err != nil {
 		return nil, err
 	}
@@ -250,7 +260,7 @@ func (d *ShellBodyDriver) connect(ctx context.Context) (*shellSession, error) {
 	}
 	session := &shellSession{driver: d, directory: directory, stateDir: filepath.Join(directory, "body")}
 	fail := func(err error) (*shellSession, error) { session.Close(); return nil, err }
-	core, err := startShellCore(ctx, filepath.Join(directory, "core"))
+	core, err := startShellCore(ctx, filepath.Join(directory, "core"), advertisements)
 	if err != nil {
 		return fail(err)
 	}
@@ -274,7 +284,7 @@ func (d *ShellBodyDriver) connect(ctx context.Context) (*shellSession, error) {
 	if session.bodyID == "" {
 		return fail(fmt.Errorf("enrollment produced no Body ID: %s", tail(output, 2048)))
 	}
-	if err = session.startServe(ctx); err != nil {
+	if err = session.startServeMode(ctx, mode); err != nil {
 		return fail(err)
 	}
 	if err = session.waitAvailable(ctx); err != nil {
@@ -300,7 +310,11 @@ func (d *ShellBodyDriver) run(ctx context.Context, arguments ...string) (string,
 }
 
 func (s *shellSession) startServe(ctx context.Context) error {
-	process, err := startManagedProcess(ctx, s.driver.binary, "--serve", s.core.wsURL, "--state-dir", s.stateDir)
+	return s.startServeMode(ctx, "--serve")
+}
+
+func (s *shellSession) startServeMode(ctx context.Context, mode string) error {
+	process, err := startManagedProcess(ctx, s.driver.binary, mode, s.core.wsURL, "--state-dir", s.stateDir)
 	if err != nil {
 		return err
 	}
