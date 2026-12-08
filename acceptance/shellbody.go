@@ -28,7 +28,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
 
-const ShellBodyRevision = "fb1c4c990f394cca07f2222c2580bc54db8f1d54"
+const ShellBodyRevision = "518676f3a07c8de1b8698ab16d9f67960c72a5f8"
 
 const (
 	ScenarioShellBodyAuthenticated = "shellbody-authenticated-connection"

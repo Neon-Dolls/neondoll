@@ -10,7 +10,7 @@ Run the cross-repository profile with the pinned Shell Body checkout:
 
 ```sh
 git clone https://github.com/Neon-Dolls/neondoll-shellbody.git /tmp/neondoll-shellbody
-git -C /tmp/neondoll-shellbody checkout fb1c4c990f394cca07f2222c2580bc54db8f1d54
+git -C /tmp/neondoll-shellbody checkout 518676f3a07c8de1b8698ab16d9f67960c72a5f8
 make acceptance-external PROFILE=core5 SHELLBODY_SOURCE=/tmp/neondoll-shellbody
 ```
 
