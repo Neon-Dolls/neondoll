@@ -53,13 +53,14 @@ Initial installation uses the local administrative Unix socket explicitly:
 
 1. an authenticated Gateway interaction creates a trusted evidence reference;
 2. `GET /v1/primary/bootstrap-candidates` lists those Core-observed references;
-3. `POST /v1/primary/bootstrap` supplies one reference for an already
-   recognized Peer with an active relationship, plus either a passphrase or
-   TOTP seed.
+3. `POST /v1/primary/bootstrap` supplies one reference plus either a
+   passphrase or TOTP seed.
 
-Core revalidates that canonical identity and binding, then atomically creates
-the initial credential and establishment event. It does not create a duplicate
-identity or binding. Any prior allegiance event permanently closes bootstrap,
+For a new authenticated candidate, Core atomically creates the canonical Peer,
+binding, active relationship, initial credential, and establishment event. For
+an already recognized candidate, it reuses the canonical identity, binding and
+active relationship and atomically adds only the credential and event. It never
+creates a duplicate identity or binding. Any prior allegiance event permanently closes bootstrap,
 including after release. Restart, reinstall over the same database, and
 credential loss cannot reopen it. The local administrator selects an observed
 candidate during this one-time exception; administrator status is not itself
@@ -86,28 +87,26 @@ fails closed before an approval request containing a secret is created. The
 transport and the inference provider may already have observed conversational
 input; this remains the accepted Core 6 confidentiality limitation.
 
-For establishment, release grant, and transfer, cognition first prepares a
-short-lived single-use decision. Core fixes the Doll, exact authenticated Peer
-and binding, exact authentication timestamp, operation, target, expected event,
-and the actual outstanding release-request event. A later ordinary
-conversational confirmation supplies only the decision reference and credential;
-it cannot change the prepared operation or target. SQLite rechecks the prepared
-decision, credential, evidence freshness, and binding revocation and consumes
-the decision, nonce, and TOTP step in the same immediate transaction that
-appends the allegiance event. Credential verification never upgrades the
-durable binding assurance. The release-request event is tracked separately
-from the latest allegiance event, so affirmation does not invalidate the
-request it leaves outstanding.
+For establishment, release grant, and transfer, one ordinary authenticated
+message may carry the explicit operation, target, expected current event, and
+either credential method. Core derives the Doll, exact authenticated Peer,
+binding, evidence and authentication timestamp from that interaction. SQLite
+rechecks the operation, credential, evidence freshness, binding revocation,
+current allegiance event and actual outstanding release request and consumes
+the nonce and TOTP step in the same immediate transaction that appends the
+allegiance event. Credential verification never upgrades durable binding
+assurance. The release-request event is tracked separately from the latest
+allegiance event, so affirmation does not invalidate the request it leaves
+outstanding.
 
 Affirmation requires the exact current authenticated account binding and at
 least account assurance. Event validation and replay enforce the same floor.
 
 ## Trusted transition boundary
 
-Production protected operations use prepared decisions followed by
-`ConfirmPrimaryDecision`; there is no production transition accepting a
-caller-built verified actor. Cognition cannot supply trusted actor identity or
-assurance. Core 6 currently applies only `IndividualPrimaryRepresentation`, so
+Production protected operations use `ExecutePrimaryDecisionAuthenticated`;
+there is no production transition accepting a caller-built verified actor.
+Cognition cannot supply trusted actor identity or assurance. Core 6 currently applies only `IndividualPrimaryRepresentation`, so
 the authenticated actor must equal the logical Primary Peer. Unsupported
 representatives fail closed.
 

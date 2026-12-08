@@ -11,18 +11,17 @@ import (
 
 const peerCapability = "core.peers"
 const (
-	peerOperationList                   = "list"
-	peerOperationRead                   = "read"
-	peerOperationRecognize              = "recognize"
-	peerOperationRevise                 = "revise_relationship"
-	peerOperationEnd                    = "end_relationship"
-	peerOperationPrimary                = "primary"
-	peerOperationRequestPrimaryRelease  = "request_primary_release"
-	peerOperationEnrollCredential       = "enroll_credential"
-	peerOperationRevokeCredential       = "revoke_credential"
-	peerOperationPreparePrimaryDecision = "prepare_primary_decision"
-	peerOperationConfirmPrimaryDecision = "confirm_primary_decision"
-	peerOperationAffirmPrimary          = "affirm_primary"
+	peerOperationList                  = "list"
+	peerOperationRead                  = "read"
+	peerOperationRecognize             = "recognize"
+	peerOperationRevise                = "revise_relationship"
+	peerOperationEnd                   = "end_relationship"
+	peerOperationPrimary               = "primary"
+	peerOperationRequestPrimaryRelease = "request_primary_release"
+	peerOperationEnrollCredential      = "enroll_credential"
+	peerOperationRevokeCredential      = "revoke_credential"
+	peerOperationPrimaryDecision       = "primary_decision"
+	peerOperationAffirmPrimary         = "affirm_primary"
 )
 
 func peerTool(operation, description string, properties map[string]any, required ...string) inference.Tool {
@@ -44,11 +43,8 @@ func peerEnrollCredentialTool() inference.Tool {
 func peerRevokeCredentialTool() inference.Tool {
 	return peerTool(peerOperationRevokeCredential, "Revoke one credential for the exact authenticated Peer after verifying an enrolled credential. The last active credential cannot be revoked. Proof is redacted and never echoed.", map[string]any{"credential_id": map[string]any{"type": "string"}, "credential": map[string]any{"type": "string", "x-sensitive": true}}, "credential_id", "credential")
 }
-func peerPreparePrimaryDecisionTool() inference.Tool {
-	return peerTool(peerOperationPreparePrimaryDecision, "Record one short-lived Primary decision before asking the authenticated Peer to confirm it. Core fixes actor, acting binding, operation, target, current allegiance event, and release request.", map[string]any{"operation": map[string]any{"type": "string", "enum": []string{"establish", "release", "transfer"}}, "expected_event_id": map[string]any{"type": "string"}, "target_peer_id": map[string]any{"type": "string"}}, "operation", "expected_event_id")
-}
-func peerConfirmPrimaryDecisionTool() inference.Tool {
-	return peerTool(peerOperationConfirmPrimaryDecision, "Confirm an already prepared Primary decision using a conversational credential reply. The decision fixes the operation and target; credential input cannot alter them and is never echoed.", map[string]any{"decision_id": map[string]any{"type": "string"}, "credential": map[string]any{"type": "string", "x-sensitive": true}}, "decision_id", "credential")
+func peerPrimaryDecisionTool() inference.Tool {
+	return peerTool(peerOperationPrimaryDecision, "Submit one explicit Primary decision from this exact authenticated conversation using either an enrolled passphrase or TOTP. Core validates actor, acting binding, operation, target, current allegiance event and release request, then commits atomically. The credential is never echoed.", map[string]any{"operation": map[string]any{"type": "string", "enum": []string{"establish", "release", "transfer"}}, "expected_event_id": map[string]any{"type": "string"}, "target_peer_id": map[string]any{"type": "string"}, "credential": map[string]any{"type": "string", "x-sensitive": true}}, "operation", "expected_event_id", "credential")
 }
 func peerAffirmPrimaryTool() inference.Tool {
 	return peerTool(peerOperationAffirmPrimary, "Affirm current Primary allegiance using the exact authenticated account binding; no stronger credential is required.", map[string]any{"expected_event_id": map[string]any{"type": "string"}}, "expected_event_id")
@@ -109,15 +105,9 @@ func (e *ToolExecutor) executePeerTool(ctx context.Context, correlation cognitiv
 			return peerFailure(call.ID, err)
 		}
 		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"credential_id": stringValue(call.Arguments["credential_id"]), "revoked": true}}
-	case peerOperationPreparePrimaryDecision:
+	case peerOperationPrimaryDecision:
 		op := map[string]peer.ProtectedOperation{"establish": peer.OperationPrimaryEstablish, "release": peer.OperationPrimaryRelease, "transfer": peer.OperationPrimaryTransfer}[stringValue(call.Arguments["operation"])]
-		decision, err := e.peers.PreparePrimaryDecision(ctx, op, peer.ID(stringValue(call.Arguments["target_peer_id"])), stringValue(call.Arguments["expected_event_id"]))
-		if err != nil {
-			return peerFailure(call.ID, err)
-		}
-		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"decision_id": decision.DecisionID, "operation": decision.Operation, "target_peer_id": decision.TargetPeerID, "expected_event_id": decision.ExpectedEventID, "release_request_id": decision.ReleaseRequestID, "expires_at": decision.ExpiresAt}}
-	case peerOperationConfirmPrimaryDecision:
-		state, err := e.peers.ConfirmPrimaryDecision(ctx, stringValue(call.Arguments["decision_id"]), stringValue(call.Arguments["credential"]))
+		state, err := e.peers.ExecutePrimaryDecisionAuthenticated(ctx, op, peer.ID(stringValue(call.Arguments["target_peer_id"])), stringValue(call.Arguments["expected_event_id"]), stringValue(call.Arguments["credential"]))
 		if err != nil {
 			return peerFailure(call.ID, err)
 		}

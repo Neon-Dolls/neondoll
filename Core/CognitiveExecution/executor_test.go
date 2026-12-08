@@ -37,13 +37,42 @@ func (tools *recordingTools) Tools() []inference.Tool {
 	return []inference.Tool{
 		{Name: "runtime.info__read"},
 		{Name: "runtime.info__list"},
-		{Name: "core.peers__confirm_primary_decision", InputSchema: map[string]any{"properties": map[string]any{"credential": map[string]any{"x-sensitive": true}}}},
+		{Name: "core.peers__primary_decision", InputSchema: map[string]any{"properties": map[string]any{"credential": map[string]any{"x-sensitive": true}}}},
+		{Name: "core.memory__remember", InputSchema: map[string]any{"properties": map[string]any{"content": map[string]any{"type": "string"}}}},
+	}
+}
+
+func TestExecuteBlocksBatchSecretBeforeEarlierSideEffect(t *testing.T) {
+	provider := &scriptedProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{
+			{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": "retain batch-secret"}},
+			{ID: "decision", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": "batch-secret"}},
+		}},
+		{Content: "done"},
+	}}
+	tools := &recordingTools{}
+	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{
+		Provider:           provider,
+		ModelConfiguration: config.ModelConfiguration{Name: "interaction", Provider: "test", Model: "test", Endpoint: "http://test.invalid", Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}},
+		Purpose:            inference.PurposeRespond, ToolExecutor: tools,
+		BuildContext: func(_ context.Context, _ cognitiveexecution.ContextState) ([]inference.Message, error) {
+			return []inference.Message{{Role: "system", Content: "test"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools.calls) != 1 || tools.calls[0].ID != "decision" {
+		t.Fatalf("dispatched=%+v", tools.calls)
+	}
+	if result.Exchanges[0].Result.Error == nil || result.Exchanges[0].Result.Error.Code != "sensitive_value_side_effect_blocked" {
+		t.Fatalf("remember result=%+v", result.Exchanges[0].Result)
 	}
 }
 
 func TestExecuteRedactsAssistantCredentialEcho(t *testing.T) {
 	provider := &scriptedProvider{responses: []*inference.Response{
-		{ToolCalls: []inference.ToolCall{{ID: "confirm", Name: "core.peers__confirm_primary_decision", Arguments: map[string]any{"credential": "do-not-retain-this"}}}},
+		{ToolCalls: []inference.ToolCall{{ID: "confirm", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": "do-not-retain-this"}}}},
 		{Content: "I used do-not-retain-this to confirm the decision."},
 	}}
 	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{

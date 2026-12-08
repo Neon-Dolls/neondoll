@@ -52,7 +52,7 @@ func TestCredentialToolFailsClosedBeforeApprovalPersistence(t *testing.T) {
 	var tool *inference.Tool
 	for i := range executor.Tools() {
 		candidate := executor.Tools()[i]
-		if candidate.Name == "core.peers__confirm_primary_decision" {
+		if candidate.Name == "core.peers__primary_decision" {
 			tool = &candidate
 			break
 		}
@@ -60,7 +60,7 @@ func TestCredentialToolFailsClosedBeforeApprovalPersistence(t *testing.T) {
 	if tool == nil {
 		t.Fatal("confirmation tool not registered")
 	}
-	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "confirm", Name: tool.Name, Arguments: map[string]any{"decision_id": "prepared", "credential": "must-not-persist"}}, tool)
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "confirm", Name: tool.Name, Arguments: map[string]any{"operation": "establish", "expected_event_id": "", "credential": "must-not-persist"}}, tool)
 	if result.Error == nil || result.Error.Code != "approval_unavailable_for_secret" || result.Error.PermissionRequestID != "" {
 		t.Fatalf("result=%+v", result)
 	}
@@ -73,7 +73,7 @@ func TestCredentialToolFailsClosedBeforeApprovalPersistence(t *testing.T) {
 	}
 }
 
-func TestSharedToolExecutorConfirmsPreparedPrimaryWithPassphraseAndTOTP(t *testing.T) {
+func TestSharedToolExecutorExecutesAuthenticatedPrimaryWithPassphraseAndTOTP(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		method peer.CredentialMethod
@@ -97,11 +97,7 @@ func TestSharedToolExecutorConfirmsPreparedPrimaryWithPassphraseAndTOTP(t *testi
 			if enroll.Status != inference.ToolResultSuccess {
 				t.Fatalf("enroll=%+v", enroll)
 			}
-			prepare := executor.ExecuteCall(ctx, inference.ToolCall{ID: "prepare", Arguments: map[string]any{"operation": "establish", "expected_event_id": ""}}, findPeerTool(t, executor, peerOperationPreparePrimaryDecision))
-			if prepare.Status != inference.ToolResultSuccess {
-				t.Fatalf("prepare=%+v", prepare)
-			}
-			confirm := executor.ExecuteCall(ctx, inference.ToolCall{ID: "confirm", Arguments: map[string]any{"decision_id": prepare.Result["decision_id"], "credential": tc.proof(at)}}, findPeerTool(t, executor, peerOperationConfirmPrimaryDecision))
+			confirm := executor.ExecuteCall(ctx, inference.ToolCall{ID: "confirm", Arguments: map[string]any{"operation": "establish", "expected_event_id": "", "credential": tc.proof(at)}}, findPeerTool(t, executor, peerOperationPrimaryDecision))
 			if confirm.Status != inference.ToolResultSuccess {
 				t.Fatalf("confirm=%+v", confirm)
 			}

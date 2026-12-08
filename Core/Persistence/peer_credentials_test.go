@@ -61,18 +61,14 @@ func observeAt(t *testing.T, s *peer.Service, gateway, subject string, at time.T
 	}
 	return e
 }
-func TestPassphrasePreparedDecisionConfirmation(t *testing.T) {
+func TestPassphraseAuthenticatedDecision(t *testing.T) {
 	store, service, ctx, id, _, _ := credentialFixture(t, peer.CredentialPassphrase, "a sufficiently long secret")
 	defer store.Close()
-	decision, err := service.PreparePrimaryDecision(ctx, peer.OperationPrimaryEstablish, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := service.ConfirmPrimaryDecision(ctx, decision.DecisionID, "a sufficiently long secret")
+	state, err := service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", "a sufficiently long secret")
 	if err != nil || state.PeerID != id {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
-	if _, err = service.ConfirmPrimaryDecision(ctx, decision.DecisionID, "a sufficiently long secret"); err == nil {
+	if _, err = service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", "a sufficiently long secret"); err == nil {
 		t.Fatal("decision replay accepted")
 	}
 }
@@ -80,11 +76,7 @@ func TestPassphrasePreparedDecisionConfirmation(t *testing.T) {
 func TestPreparedReleaseSurvivesInterveningAffirmation(t *testing.T) {
 	store, service, ctx, _, _, _ := credentialFixture(t, peer.CredentialPassphrase, "a sufficiently long secret")
 	defer store.Close()
-	establish, err := service.PreparePrimaryDecision(ctx, peer.OperationPrimaryEstablish, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := service.ConfirmPrimaryDecision(ctx, establish.DecisionID, "a sufficiently long secret")
+	state, err := service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", "a sufficiently long secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,28 +92,17 @@ func TestPreparedReleaseSurvivesInterveningAffirmation(t *testing.T) {
 	if state.ReleaseRequestEventID != releaseRequestID {
 		t.Fatalf("release request changed: %+v", state)
 	}
-	decision, err := service.PreparePrimaryDecision(ctx, peer.OperationPrimaryRelease, "", state.LastEventID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decision.ReleaseRequestID != releaseRequestID {
-		t.Fatalf("decision=%+v", decision)
-	}
-	state, err = service.ConfirmPrimaryDecision(ctx, decision.DecisionID, "a sufficiently long secret")
+	state, err = service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryRelease, "", state.LastEventID, "a sufficiently long secret")
 	if err != nil || state.PeerID != "" {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
 }
-func TestTOTPPreparedDecisionAndMutationReplay(t *testing.T) {
+func TestTOTPAuthenticatedDecisionAndMutationReplay(t *testing.T) {
 	seed := "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
 	store, service, ctx, id, now, _ := credentialFixture(t, peer.CredentialTOTP, seed)
 	defer store.Close()
-	decision, err := service.PreparePrimaryDecision(ctx, peer.OperationPrimaryEstablish, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	code := totpCode(seed, now)
-	state, err := service.ConfirmPrimaryDecision(ctx, decision.DecisionID, code)
+	state, err := service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", code)
 	if err != nil || state.PeerID != id {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
@@ -175,16 +156,62 @@ func TestInitialBootstrapReusesRecognizedPeerAndNeverReopens(t *testing.T) {
 	}
 }
 
-func TestPreparedDecisionRejectsDifferentActingBinding(t *testing.T) {
-	store, service, ctx, id, _, _ := credentialFixture(t, peer.CredentialPassphrase, "a sufficiently long secret")
+func TestInitialBootstrapCreatesNewCanonicalPeerAtomically(t *testing.T) {
+	key := make([]byte, 32)
+	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithCredentialKey(key))
 	defer store.Close()
-	decision, err := service.PreparePrimaryDecision(ctx, peer.OperationPrimaryEstablish, "", "")
+	e := observe(t, service, "gateway", "new-bootstrap")
+	result, err := service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: e.EvidenceID, DisplayName: "First Peer", Description: "Our initial relationship.", Passphrase: "a sufficiently long secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	identity, err := service.Identity(context.Background(), result.PeerID)
+	if err != nil || identity.ID != result.PeerID {
+		t.Fatalf("identity=%+v err=%v", identity, err)
+	}
+	bindings, _ := service.Bindings(context.Background(), result.PeerID)
+	relationship, description, relationshipErr := service.Relationship(context.Background(), result.PeerID)
+	if len(bindings) != 1 || relationshipErr != nil || !relationship.Active() || description == nil || description.Content != "Our initial relationship." {
+		t.Fatalf("bindings=%+v relationship=%+v description=%+v err=%v", bindings, relationship, description, relationshipErr)
+	}
+	if _, err = service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: e.EvidenceID, Passphrase: "another sufficiently long secret"}); !errors.Is(err, peer.ErrStalePrimary) {
+		t.Fatalf("reopened=%v", err)
+	}
+}
+
+func TestNewCandidateBootstrapFailureRollsBackIdentity(t *testing.T) {
+	key := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := openWithOptions(t, path, "doll", peer.WithCredentialKey(key))
+	defer store.Close()
+	e := observe(t, service, "gateway", "rollback-bootstrap")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER reject_bootstrap_credential BEFORE INSERT ON peer_credentials BEGIN SELECT RAISE(FAIL,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: e.EvidenceID, Passphrase: "a sufficiently long secret"}); err == nil {
+		t.Fatal("expected failure")
+	}
+	identities, err := service.Identities(context.Background())
+	if err != nil || len(identities) != 0 {
+		t.Fatalf("identities=%+v err=%v", identities, err)
+	}
+	state, err := service.Primary(context.Background())
+	if err != nil || state.Revision != 0 {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+}
+
+func TestAuthenticatedDecisionRejectsDifferentActingBinding(t *testing.T) {
+	store, service, _, id, _, _ := credentialFixture(t, peer.CredentialPassphrase, "a sufficiently long secret")
+	defer store.Close()
 	e := observeAt(t, service, "other-gateway", "alice-2", time.Now().UTC())
 	wrong := attributed(context.Background(), e, id, "other-binding")
-	if _, err = service.ConfirmPrimaryDecision(wrong, decision.DecisionID, "a sufficiently long secret"); !errors.Is(err, peer.ErrInsufficientAssurance) {
+	if _, err := service.ExecutePrimaryDecisionAuthenticated(wrong, peer.OperationPrimaryEstablish, "", "", "a sufficiently long secret"); !errors.Is(err, peer.ErrInsufficientAssurance) {
 		t.Fatalf("mismatch=%v", err)
 	}
 	state, _ := service.Primary(context.Background())
@@ -214,5 +241,30 @@ func TestCredentialMutationFailureDoesNotConsumeTOTPProof(t *testing.T) {
 	}
 	if _, err = service.EnrollCredentialAuthenticated(ctx, peer.CredentialPassphrase, "another sufficiently long secret", code, ""); err != nil {
 		t.Fatalf("proof consumed on rollback: %v", err)
+	}
+}
+
+func TestPrimaryTransitionFailureDoesNotConsumeTOTP(t *testing.T) {
+	seed := "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+	store, service, ctx, id, now, path := credentialFixture(t, peer.CredentialTOTP, seed)
+	defer store.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER reject_primary_insert BEFORE INSERT ON peer_primary_events BEGIN SELECT RAISE(FAIL,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	code := totpCode(seed, now)
+	if _, err = service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", code); err == nil {
+		t.Fatal("expected failure")
+	}
+	if _, err = db.Exec(`DROP TRIGGER reject_primary_insert`); err != nil {
+		t.Fatal(err)
+	}
+	state, err := service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", code)
+	if err != nil || state.PeerID != id {
+		t.Fatalf("TOTP consumed on rollback: state=%+v err=%v", state, err)
 	}
 }

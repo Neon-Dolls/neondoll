@@ -253,10 +253,6 @@ func createSchema(db *sql.DB) error {
 			doll_id TEXT NOT NULL, peer_id TEXT NOT NULL, failures INTEGER NOT NULL,
 			blocked_until TEXT, PRIMARY KEY(doll_id,peer_id)
 		);
-		CREATE TABLE IF NOT EXISTS peer_primary_decisions (
-			doll_id TEXT NOT NULL, decision_id TEXT NOT NULL, decision_json TEXT NOT NULL,
-			consumed_at TEXT, PRIMARY KEY(doll_id,decision_id)
-		);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)

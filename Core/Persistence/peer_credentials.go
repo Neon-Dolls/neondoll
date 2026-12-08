@@ -105,10 +105,10 @@ func consumeCredentialProof(ctx context.Context, conn *sql.Conn, dollID string, 
 	return nil
 }
 
-func (s *store) ConsumePrimaryDecision(ctx context.Context, dollID string, decision peer.PrimaryDecision, event peer.PrimaryEvent, auth peer.CredentialAuthorization) (peer.PrimaryState, error) {
-	return s.consumeVerifiedPrimary(ctx, dollID, event, decision.ExpectedEventID, auth, &decision)
+func (s *store) ConsumeAuthenticatedPrimaryEvent(ctx context.Context, dollID string, event peer.PrimaryEvent, expected string, auth peer.CredentialAuthorization) (peer.PrimaryState, error) {
+	return s.consumeVerifiedPrimary(ctx, dollID, event, expected, auth)
 }
-func (s *store) consumeVerifiedPrimary(ctx context.Context, dollID string, event peer.PrimaryEvent, expected string, auth peer.CredentialAuthorization, decision *peer.PrimaryDecision) (peer.PrimaryState, error) {
+func (s *store) consumeVerifiedPrimary(ctx context.Context, dollID string, event peer.PrimaryEvent, expected string, auth peer.CredentialAuthorization) (peer.PrimaryState, error) {
 	if auth.Nonce == "" || auth.CredentialID == "" || auth.BindingID == "" || auth.EvidenceID == "" || !auth.ExpiresAt.After(event.At) {
 		return peer.PrimaryState{}, peer.ErrInvalidCredential
 	}
@@ -136,17 +136,6 @@ func (s *store) consumeVerifiedPrimary(ctx context.Context, dollID string, event
 		return peer.PrimaryState{}, err
 	}
 	defer write.rollback(context.Background())
-	if decision != nil {
-		var data []byte
-		var consumed sql.NullString
-		if err = write.conn.QueryRowContext(ctx, `SELECT decision_json,consumed_at FROM peer_primary_decisions WHERE doll_id=? AND decision_id=?`, dollID, decision.DecisionID).Scan(&data, &consumed); err != nil || consumed.Valid {
-			return peer.PrimaryState{}, peer.ErrPrimaryDecisionNotFound
-		}
-		var stored peer.PrimaryDecision
-		if json.Unmarshal(data, &stored) != nil || stored.DecisionID != decision.DecisionID || stored.PeerID != decision.PeerID || stored.BindingID != decision.BindingID || stored.EvidenceID != decision.EvidenceID || !stored.AuthenticatedAt.Equal(decision.AuthenticatedAt) || stored.Operation != decision.Operation || stored.TargetPeerID != decision.TargetPeerID || stored.ExpectedEventID != decision.ExpectedEventID || stored.ReleaseRequestID != decision.ReleaseRequestID || !stored.ExpiresAt.Equal(decision.ExpiresAt) || !stored.ExpiresAt.After(event.At) {
-			return peer.PrimaryState{}, peer.ErrInvalidCredential
-		}
-	}
 	if auth.Operation == peer.OperationPrimaryRelease {
 		var stateJSON []byte
 		if err = write.conn.QueryRowContext(ctx, `SELECT state_json FROM peer_primary_state WHERE doll_id=?`, dollID).Scan(&stateJSON); err != nil {
@@ -197,16 +186,6 @@ func (s *store) consumeVerifiedPrimary(ctx context.Context, dollID string, event
 	}
 	if _, err = write.conn.ExecContext(ctx, `INSERT INTO peer_verification_consumptions(doll_id,nonce,credential_id,operation,consumed_at) VALUES(?,?,?,?,?)`, dollID, auth.Nonce, auth.CredentialID, auth.Operation, event.At.UTC().Format(time.RFC3339Nano)); err != nil {
 		return peer.PrimaryState{}, peer.ErrCredentialReplay
-	}
-	if decision != nil {
-		result, e := write.conn.ExecContext(ctx, `UPDATE peer_primary_decisions SET consumed_at=? WHERE doll_id=? AND decision_id=? AND consumed_at IS NULL`, event.At.UTC().Format(time.RFC3339Nano), dollID, decision.DecisionID)
-		if e != nil {
-			return peer.PrimaryState{}, e
-		}
-		changed, _ := result.RowsAffected()
-		if changed != 1 {
-			return peer.PrimaryState{}, peer.ErrCredentialReplay
-		}
 	}
 	next, err := applyPrimaryEventConn(ctx, write.conn, dollID, event, expected)
 	if err != nil {

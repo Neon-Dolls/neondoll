@@ -169,13 +169,23 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 		for index := range exchanges {
 			exchanges[index].Required = false
 		}
+		// Discover every declared secret in the complete model-produced batch
+		// before any tool can cause a write or outbound side effect. A secret may
+		// be consumed only through its declared sensitive argument; copying it
+		// into another argument or another tool call fails closed.
+		batchSensitive := append([]string(nil), sensitiveValues...)
+		for _, call := range response.ToolCalls {
+			batchSensitive = append(batchSensitive, SensitiveToolValues(call, toolMap[call.Name])...)
+		}
 		for _, call := range response.ToolCalls {
 			callCount++
 			if callCount > limit {
 				return nil, fmt.Errorf("cognitive execution: tool call limit (%d) exceeded", limit)
 			}
 			var result inference.ToolResult
-			if correlated, ok := request.ToolExecutor.(CorrelatedToolExecutor); ok {
+			if ToolCallLeaksSensitiveValue(call, toolMap[call.Name], batchSensitive) {
+				result = inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultFailure, Error: &inference.ToolError{Code: "sensitive_value_side_effect_blocked", Message: "recognized credential value cannot be retained or dispatched through another tool argument"}}
+			} else if correlated, ok := request.ToolExecutor.(CorrelatedToolExecutor); ok {
 				result = correlated.ExecuteCorrelatedCall(ctx, ToolCorrelation{
 					SessionID: request.SessionID, TurnID: request.TurnID, CognitiveRunID: request.CognitiveRunID, IntentionID: request.IntentionID,
 					OperationStartedAt: operationStartedAt,
@@ -189,6 +199,23 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 			exchanges = append(exchanges, ToolExchange{Call: call, Result: result, Required: true})
 		}
 	}
+}
+
+// ToolCallLeaksSensitiveValue reports whether a recognized batch secret is
+// present outside this tool's explicitly sensitive fields.
+func ToolCallLeaksSensitiveValue(call inference.ToolCall, tool *inference.Tool, sensitiveValues []string) bool {
+	redacted := RedactSensitiveToolCall(call, tool)
+	encoded, err := json.Marshal(redacted.Arguments)
+	if err != nil {
+		return true
+	}
+	text := string(encoded)
+	for _, sensitive := range sensitiveValues {
+		if sensitive != "" && strings.Contains(text, sensitive) {
+			return true
+		}
+	}
+	return false
 }
 
 func SensitiveToolValues(call inference.ToolCall, tool *inference.Tool) []string {
