@@ -14,6 +14,28 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type recognitionLookupRaceStore struct {
+	peer.Store
+	firstLookup chan struct{}
+	release     chan struct{}
+	once        sync.Once
+}
+
+func (s *recognitionLookupRaceStore) ResolvePeerBinding(ctx context.Context, dollID string, evidence peer.TransportEvidence) (peer.Binding, error) {
+	intercepted := false
+	s.once.Do(func() {
+		intercepted = true
+		close(s.firstLookup)
+	})
+	if intercepted {
+		<-s.release
+		// Model the first SELECT's earlier snapshot even though the competing
+		// recognition committed before the following association lookup.
+		return peer.Binding{}, peer.ErrIdentityNotFound
+	}
+	return s.Store.ResolvePeerBinding(ctx, dollID, evidence)
+}
+
 func TestRelationshipRecognitionRevisionEndingAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "core.db")
 	store, service := openWithOptions(t, path, "doll", peer.WithRelationshipMaxTokens(20))
@@ -220,6 +242,43 @@ func TestConcurrentRelationshipRecognitionKeepsOneCanonicalIdentity(t *testing.T
 	relationships, _ := service.Relationships(context.Background(), peer.RelationshipQuery{Limit: 10})
 	if len(identities) != 1 || len(relationships) != 1 {
 		t.Fatalf("identities=%d relationships=%d", len(identities), len(relationships))
+	}
+}
+
+func TestRecognitionRechecksAssuranceWhenAssociationAppearsBetweenLookups(t *testing.T) {
+	store, canonicalService := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+	defer store.Close()
+	evidence := observe(t, canonicalService, "gateway", "snapshot-race")
+	racingStore := &recognitionLookupRaceStore{Store: store.(peer.Store), firstLookup: make(chan struct{}), release: make(chan struct{})}
+	racingService, err := peer.NewService(racingStore, "doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		identity peer.Identity
+		err      error
+	}
+	concurrent := make(chan result, 1)
+	go func() {
+		identity, _, _, recognizeErr := racingService.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID})
+		concurrent <- result{identity: identity, err: recognizeErr}
+	}()
+	<-racingStore.firstLookup
+	canonical, _, _, err := canonicalService.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(racingStore.release)
+	other := <-concurrent
+	if other.err != nil {
+		t.Fatalf("concurrent recognition: %v", other.err)
+	}
+	if other.identity.ID != canonical.ID {
+		t.Fatalf("canonical Peer split: first=%s concurrent=%s", canonical.ID, other.identity.ID)
+	}
+	resolution, err := canonicalService.Resolve(context.Background(), evidence, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || resolution.Status != peer.ResolutionVerified || resolution.PeerID != canonical.ID {
+		t.Fatalf("resolution=%+v err=%v", resolution, err)
 	}
 }
 

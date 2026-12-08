@@ -101,6 +101,17 @@ func (s *Service) resolveRecognitionEvidence(ctx context.Context, evidence Trans
 		return resolution, true, nil
 	}
 	if _, associationErr := s.store.LoadPeerBindingAssociation(ctx, s.dollID, evidence); associationErr == nil {
+		// A concurrent recognition may have committed between the verified
+		// lookup above and this association lookup. Re-run the complete
+		// resolution check: association existence alone never establishes
+		// freshness, scope, assurance, or revocation status.
+		resolution, err = s.Resolve(ctx, evidence, ScopeConversation, AssuranceAccount)
+		if err != nil {
+			return Resolution{}, false, err
+		}
+		if resolution.Status == ResolutionVerified {
+			return resolution, true, nil
+		}
 		return Resolution{}, false, ErrInsufficientAssurance
 	} else if !errors.Is(associationErr, ErrIdentityNotFound) {
 		return Resolution{}, false, associationErr
