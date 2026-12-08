@@ -127,6 +127,7 @@ type PrimaryState struct {
 	PeerID           ID     `json:"peer_id,omitempty"`
 	ReleaseRequested bool   `json:"release_requested"`
 	LastEventID      string `json:"last_event_id,omitempty"`
+	Revision         uint64 `json:"revision"`
 }
 
 // ReplayPrimary deterministically reconstructs the one Primary Peer state.
@@ -154,6 +155,7 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 			return PrimaryState{}, fmt.Errorf("%w: duplicate event", ErrInvalidRelationship)
 		}
 		seen[event.EventID] = true
+		revision := state.Revision + 1
 		switch event.Type {
 		case PrimaryEstablish:
 			if state.PeerID != "" {
@@ -166,7 +168,7 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 			}
 			state.LastEventID = event.EventID
 		case PrimaryReleaseRequest:
-			if state.PeerID != event.PeerID {
+			if state.PeerID != event.PeerID || state.ReleaseRequested {
 				return PrimaryState{}, fmt.Errorf("%w: release request for non-primary", ErrInvalidRelationship)
 			}
 			state.ReleaseRequested, state.LastEventID = true, event.EventID
@@ -181,6 +183,7 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 			}
 			state = PrimaryState{PeerID: event.TargetPeerID, LastEventID: event.EventID}
 		}
+		state.Revision = revision
 	}
 	return state, nil
 }
@@ -188,15 +191,17 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 // ValidateRelationships preserves flexible ordinary relationships while
 // enforcing stable unique identities and at most one reconstructed Primary.
 func ValidateRelationships(relationships []Relationship, primary PrimaryState) error {
+	active := map[ID]bool{}
 	seen := map[ID]bool{}
 	for _, relationship := range relationships {
 		if !validID(relationship.PeerID) || relationship.StateRevision == 0 || relationship.RecognizedAt.IsZero() || seen[relationship.PeerID] {
 			return ErrInvalidRelationship
 		}
 		seen[relationship.PeerID] = true
+		active[relationship.PeerID] = relationship.Active()
 	}
-	if primary.PeerID != "" && !seen[primary.PeerID] {
-		return fmt.Errorf("%w: primary is not a recognized peer", ErrInvalidRelationship)
+	if primary.PeerID != "" && !active[primary.PeerID] {
+		return fmt.Errorf("%w: primary does not have an active recognized relationship", ErrInvalidRelationship)
 	}
 	return nil
 }

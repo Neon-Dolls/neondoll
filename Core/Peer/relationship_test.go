@@ -24,6 +24,16 @@ func TestExactlyOnePrimaryPeerAndAuthorizedLifecycle(t *testing.T) {
 	}
 }
 
+func TestDuplicateReleaseRequestIsRejected(t *testing.T) {
+	establish := primaryEvent("1", PrimaryEstablish, testTime, "peer-a")
+	request := PrimaryEvent{SchemaVersion: 1, EventID: "2", Type: PrimaryReleaseRequest, At: testTime.Add(time.Minute), TieBreaker: "2", ActorKind: ActorDoll, PeerID: "peer-a", Assurance: AssuranceNone, Provenance: "doll-request"}
+	duplicate := request
+	duplicate.EventID, duplicate.TieBreaker, duplicate.At = "3", "3", testTime.Add(2*time.Minute)
+	if _, err := ReplayPrimary([]PrimaryEvent{establish, request, duplicate}); !errors.Is(err, ErrInvalidRelationship) {
+		t.Fatalf("duplicate release request=%v", err)
+	}
+}
+
 func TestDollCannotGrantReleaseOrTransfer(t *testing.T) {
 	release := primaryEvent("release", PrimaryReleaseGrant, testTime, "peer-a")
 	release.ActorKind, release.ActorPeerID = ActorDoll, ""
@@ -73,6 +83,21 @@ func TestOrdinaryRelationshipsRemainIndependent(t *testing.T) {
 	}
 	if err := ValidateRelationships(relationships, PrimaryState{PeerID: "peer-c"}); !errors.Is(err, ErrInvalidRelationship) {
 		t.Fatalf("unknown primary: %v", err)
+	}
+	ended := testTime.Add(time.Minute)
+	relationships[0].EndedAt = &ended
+	if err := ValidateRelationships(relationships, PrimaryState{PeerID: "peer-a"}); !errors.Is(err, ErrInvalidRelationship) {
+		t.Fatalf("ended Primary relationship: %v", err)
+	}
+}
+
+func TestReplayPrimaryRevisionIsDeterministic(t *testing.T) {
+	establish := primaryEvent("1", PrimaryEstablish, testTime, "peer-a")
+	affirm := primaryEvent("2", PrimaryAffirm, testTime.Add(time.Minute), "peer-a")
+	request := PrimaryEvent{SchemaVersion: 1, EventID: "3", Type: PrimaryReleaseRequest, At: testTime.Add(2 * time.Minute), TieBreaker: "3", ActorKind: ActorDoll, PeerID: "peer-a", Assurance: AssuranceNone, Provenance: "doll-request"}
+	state, err := ReplayPrimary([]PrimaryEvent{request, establish, affirm})
+	if err != nil || state.Revision != 3 || state.LastEventID != request.EventID || !state.ReleaseRequested {
+		t.Fatalf("state=%+v err=%v", state, err)
 	}
 }
 

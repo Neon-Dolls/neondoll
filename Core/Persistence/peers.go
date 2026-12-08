@@ -94,7 +94,11 @@ func (s *store) CreatePeerBinding(ctx context.Context, dollID string, binding pe
 	return tx.Commit()
 }
 
-func insertPeerBinding(ctx context.Context, tx *sql.Tx, dollID string, binding peer.Binding) error {
+type peerSQLExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertPeerBinding(ctx context.Context, tx peerSQLExecutor, dollID string, binding peer.Binding) error {
 	data, err := json.Marshal(binding)
 	if err != nil {
 		return err

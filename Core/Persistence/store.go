@@ -217,6 +217,24 @@ func createSchema(db *sql.DB) error {
 			FOREIGN KEY (doll_id, peer_id) REFERENCES peer_identities(doll_id, peer_id)
 		);
 		CREATE INDEX IF NOT EXISTS peer_relationships_active ON peer_relationships(doll_id, ended_at, peer_id);
+		CREATE TABLE IF NOT EXISTS peer_primary_events (
+			doll_id TEXT NOT NULL,
+			sequence INTEGER NOT NULL,
+			event_id TEXT NOT NULL,
+			event_at TEXT NOT NULL,
+			event_json TEXT NOT NULL,
+			PRIMARY KEY (doll_id, sequence),
+			UNIQUE (doll_id, event_id),
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
+		CREATE TABLE IF NOT EXISTS peer_primary_state (
+			doll_id TEXT PRIMARY KEY,
+			state_json TEXT NOT NULL,
+			revision INTEGER NOT NULL,
+			last_event_id TEXT NOT NULL,
+			last_event_at TEXT NOT NULL,
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)

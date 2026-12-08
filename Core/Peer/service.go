@@ -27,6 +27,9 @@ type Store interface {
 	ListPeerRelationships(context.Context, string, RelationshipQuery) ([]RelationshipSummary, error)
 	ReplacePeerRelationshipDescription(context.Context, string, ID, uint64, RelationshipDescription) (Relationship, RelationshipDescription, bool, error)
 	EndPeerRelationship(context.Context, string, ID, uint64, time.Time) (Relationship, bool, error)
+	LoadPrimaryState(context.Context, string) (PrimaryState, error)
+	ListPrimaryEvents(context.Context, string) ([]PrimaryEvent, error)
+	ApplyPrimaryEvent(context.Context, string, PrimaryEvent, string) (PrimaryState, error)
 }
 
 type Service struct {

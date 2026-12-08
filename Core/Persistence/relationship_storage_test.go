@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	_ "modernc.org/sqlite"
@@ -105,5 +107,22 @@ func TestRelationshipCatalogIsBoundedAndDollScoped(t *testing.T) {
 	withEnded, err := service.Relationships(context.Background(), peer.RelationshipQuery{Limit: 10, Text: "Alpha", IncludeEnded: true})
 	if err != nil || len(withEnded) != 1 || withEnded[0].Relationship.StateRevision != ended.StateRevision || withEnded[0].Relationship.Active() {
 		t.Fatalf("ended discovery=%+v err=%v", withEnded, err)
+	}
+}
+
+func TestRelationshipCatalogBoundsDisplayLabels(t *testing.T) {
+	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+	defer store.Close()
+	evidence := observe(t, service, "gateway", "long-label")
+	label := strings.Repeat("界", peer.MaxRelationshipDisplayLabelRunes+50)
+	if _, _, _, err := service.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID, DisplayName: label}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := service.Relationships(context.Background(), peer.RelationshipQuery{Limit: 10})
+	if err != nil || len(results) != 1 {
+		t.Fatalf("results=%+v err=%v", results, err)
+	}
+	if got := utf8.RuneCountInString(results[0].DisplayLabel); got != peer.MaxRelationshipDisplayLabelRunes {
+		t.Fatalf("display label runes=%d", got)
 	}
 }

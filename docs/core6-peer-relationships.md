@@ -19,7 +19,8 @@ call); descriptions are loaded selectively. Listing supports bounded text
 filtering by stable Peer ID or binding display label and can explicitly include
 ended relationships. When several labels exist, Core returns the
 lexicographically smallest non-empty label. Labels are unverified discovery
-aids, never identity equivalence or authority.
+aids, never identity equivalence or authority, and are bounded to 128 Unicode
+code points in discovery results.
 
 `recognize` has two mutually exclusive paths. `evidence_id` recognizes the
 current authenticated external identity through the canonical M7.1 resolution
@@ -46,7 +47,9 @@ Ending a relationship preserves the stable identity, verified bindings,
 memories, and authority records. Re-recognition of the same active account
 reuses that identity. Protected transitional authority identities cannot be
 ended or claimed through these ordinary operations. M7.3 will replace that
-temporary protection with operational Primary allegiance.
+temporary protection with operational Primary allegiance. Once allegiance is
+active, its relationship cannot be ended through the ordinary lifecycle until
+release or transfer has committed.
 
 Gateway ingress installs a context-scoped trusted attribution object for the
 authorized Interaction. When recognition uses that exact evidence reference,
