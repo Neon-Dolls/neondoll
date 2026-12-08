@@ -44,7 +44,7 @@ acceptance:
 
 SHELLBODY_SOURCE ?=
 SHELLBODY_BINARY ?=
-SHELLBODY_REVISION ?= 518676f3a07c8de1b8698ab16d9f67960c72a5f8
+SHELLBODY_REVISION ?= 655e4ff676f29a9e73a573b0f8825edff818ffa8
 
 acceptance-external:
 	ACCEPTANCE_CORE_REVISION="$$(git rev-parse HEAD 2>/dev/null || echo unknown)" \

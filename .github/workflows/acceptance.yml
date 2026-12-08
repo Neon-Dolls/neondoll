@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Neon-Dolls/neondoll-shellbody
-          ref: 518676f3a07c8de1b8698ab16d9f67960c72a5f8
+          ref: 655e4ff676f29a9e73a573b0f8825edff818ffa8
           path: shellbody
           fetch-depth: 1
 
@@ -138,7 +138,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Neon-Dolls/neondoll-shellbody
-          ref: 518676f3a07c8de1b8698ab16d9f67960c72a5f8
+          ref: 655e4ff676f29a9e73a573b0f8825edff818ffa8
           path: shellbody
           fetch-depth: 1
 
