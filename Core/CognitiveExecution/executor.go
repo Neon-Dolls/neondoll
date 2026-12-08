@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,6 +186,7 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 			var result inference.ToolResult
 			retainedCall, leaks := SanitizeToolCallSecrets(call, toolMap[call.Name], batchSensitive)
 			if leaks {
+				retainedCall.Arguments = nil
 				result = inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultFailure, Error: &inference.ToolError{Code: "sensitive_value_side_effect_blocked", Message: "recognized credential value cannot be retained or dispatched through another tool argument"}}
 			} else if correlated, ok := request.ToolExecutor.(CorrelatedToolExecutor); ok {
 				result = correlated.ExecuteCorrelatedCall(ctx, ToolCorrelation{
@@ -219,6 +221,8 @@ func SanitizeToolCallSecrets(call inference.ToolCall, tool *inference.Tool, sens
 	copyArgs := make(map[string]any, len(call.Arguments))
 	leaks := false
 	for key, value := range call.Arguments {
+		_, keyLeaks := sanitizeDecodedString(key, sensitiveValues)
+		leaks = leaks || keyLeaks
 		property, _ := properties[key].(map[string]any)
 		declared, _ := property["x-sensitive"].(bool)
 		if declared {
@@ -235,14 +239,7 @@ func SanitizeToolCallSecrets(call inference.ToolCall, tool *inference.Tool, sens
 func sanitizeDecodedValue(value any, sensitiveValues []string) (any, bool) {
 	switch decoded := value.(type) {
 	case string:
-		result, found := decoded, false
-		for _, sensitive := range sensitiveValues {
-			if sensitive != "" && strings.Contains(result, sensitive) {
-				result = strings.ReplaceAll(result, sensitive, "[REDACTED CREDENTIAL]")
-				found = true
-			}
-		}
-		return result, found
+		return sanitizeDecodedString(decoded, sensitiveValues)
 	case []any:
 		result, found := make([]any, len(decoded)), false
 		for index := range decoded {
@@ -254,14 +251,78 @@ func sanitizeDecodedValue(value any, sensitiveValues []string) (any, bool) {
 	case map[string]any:
 		result, found := make(map[string]any, len(decoded)), false
 		for key, item := range decoded {
+			safeKey, keyFound := sanitizeDecodedString(key, sensitiveValues)
 			var nested bool
-			result[key], nested = sanitizeDecodedValue(item, sensitiveValues)
-			found = found || nested
+			result[safeKey], nested = sanitizeDecodedValue(item, sensitiveValues)
+			found = found || keyFound || nested
 		}
 		return result, found
 	default:
+		if numeric, ok := decodedNumber(value); ok {
+			for _, sensitive := range sensitiveValues {
+				if numericCredentialMatch(numeric, sensitive) {
+					return "[REDACTED CREDENTIAL]", true
+				}
+			}
+		}
 		return value, false
 	}
+}
+
+func sanitizeDecodedString(value string, sensitiveValues []string) (string, bool) {
+	result, found := value, false
+	for _, sensitive := range sensitiveValues {
+		if sensitive != "" && strings.Contains(result, sensitive) {
+			result = strings.ReplaceAll(result, sensitive, "[REDACTED CREDENTIAL]")
+			found = true
+		}
+	}
+	return result, found
+}
+
+func decodedNumber(value any) (string, bool) {
+	switch number := value.(type) {
+	case json.Number:
+		return number.String(), true
+	case float64:
+		return strconv.FormatFloat(number, 'f', -1, 64), true
+	case float32:
+		return strconv.FormatFloat(float64(number), 'f', -1, 32), true
+	case int:
+		return strconv.FormatInt(int64(number), 10), true
+	case int64:
+		return strconv.FormatInt(number, 10), true
+	case int32:
+		return strconv.FormatInt(int64(number), 10), true
+	case uint:
+		return strconv.FormatUint(uint64(number), 10), true
+	case uint64:
+		return strconv.FormatUint(number, 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(number), 10), true
+	default:
+		return "", false
+	}
+}
+
+func numericCredentialMatch(number, sensitive string) bool {
+	if number == sensitive {
+		return true
+	}
+	if len(sensitive) != 6 {
+		return false
+	}
+	for _, char := range sensitive {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	want, err := strconv.ParseUint(sensitive, 10, 64)
+	if err != nil {
+		return false
+	}
+	got, err := strconv.ParseUint(number, 10, 64)
+	return err == nil && got == want
 }
 
 func SensitiveToolValues(call inference.ToolCall, tool *inference.Tool) []string {

@@ -92,7 +92,8 @@ input; this remains the accepted Core 6 confidentiality limitation.
 Before dispatching a model-produced tool batch, Core inspects decoded nested
 arguments for every recognized credential in that batch. Copies outside the
 declared credential fields are blocked before side effects and redacted from
-the retained exchange, including values containing JSON quotes or backslashes.
+the retained exchange, including object keys, numeric TOTP copies, and values
+containing JSON quotes or backslashes. Blocked calls retain no arguments.
 
 For establishment, release grant, and transfer, one ordinary authenticated
 message may carry the explicit operation, target, expected current event, and
