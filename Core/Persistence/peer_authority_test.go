@@ -106,3 +106,59 @@ func TestOnlyCurrentAuthenticatedPrimaryCanIssueAuthority(t *testing.T) {
 		t.Fatalf("former Primary issuer err=%v", err)
 	}
 }
+
+func TestUnsupportedResourceScopedDecisionIsRejected(t *testing.T) {
+	store, service, ctx, _, _ := authorityFixture(t)
+	defer store.Close()
+	_, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: peer.ActionScope{Capability: "core.memory", Operation: "remember", Resource: "model-supplied"}})
+	if !errors.Is(err, peer.ErrInvalidDecision) {
+		t.Fatalf("err=%v", err)
+	}
+	if records, _ := service.AuthorityDecisions(context.Background()); len(records) != 0 {
+		t.Fatalf("persisted=%+v", records)
+	}
+}
+
+func TestRevocationOrderingSurvivesBackwardClockAndRestart(t *testing.T) {
+	now := time.Unix(1_820_000_000, 0).UTC()
+	clock := now
+	key := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return clock }), peer.WithCredentialKey(key))
+	evidence := observeAt(t, service, "gateway", "primary", now)
+	bootstrap, err := service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: evidence.EvidenceID, Passphrase: "a sufficiently long bootstrap passphrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, _ := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	ctx := attributed(context.Background(), evidence, bootstrap.PeerID, resolution.Binding.BindingID)
+	action := peer.ActionScope{Capability: "core.test", Operation: "target"}
+	clock = now.Add(2 * time.Hour)
+	target, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = now.Add(time.Hour)
+	revocation, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectRevoke, RevokesDecisionID: target.DecisionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revocation.IssuedAt.Before(target.IssuedAt) {
+		t.Fatalf("target=%s revocation=%s", target.IssuedAt, revocation.IssuedAt)
+	}
+	result, err := service.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: now.Add(3 * time.Hour)})
+	if err != nil || result.Effect != peer.EffectiveAllow {
+		t.Fatalf("revoked=%+v err=%v", result, err)
+	}
+	unrelated, err := service.Reconcile(context.Background(), peer.AuthorityQuery{Action: peer.ActionScope{Capability: "core.test", Operation: "unrelated"}, At: now.Add(3 * time.Hour)})
+	if err != nil || unrelated.Effect != peer.EffectiveAllow || !unrelated.DefaultAutonomy {
+		t.Fatalf("unrelated=%+v err=%v", unrelated, err)
+	}
+	store.Close()
+	reopened, restarted := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return clock }), peer.WithCredentialKey(key))
+	defer reopened.Close()
+	result, err = restarted.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: now.Add(3 * time.Hour)})
+	if err != nil || result.Effect != peer.EffectiveAllow {
+		t.Fatalf("reopened=%+v err=%v", result, err)
+	}
+}

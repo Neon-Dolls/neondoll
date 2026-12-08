@@ -20,13 +20,28 @@ one-time permission continuations remain separate and never become reusable
 records. A reusable allowance does not bypass Body Guard, external service
 authorization, capability discovery, or credential requirements.
 
+An applicable reusable allowance satisfies an interpersonal approval gate;
+default autonomy does not. Without such an allowance, Core creates the same
+one-time request and continuation as before. Configured hard denials remain
+independent.
+
+Resource scope is exact and never a wildcard. Core currently supports a
+resource-qualified scope for `core.communication/send_text`, where the
+resource is the validated `recipient_principal_id` used by dispatch. A generic
+`resource` tool argument cannot alter this target. Resource-qualified records
+for operations without a canonical mapping are rejected; their empty-resource
+scope remains enforceable as a distinct exact scope.
+
 ## Persistence and ordering
 
 SQLite assigns every committed record a monotonically increasing per-Doll
 sequence tie-breaker in the same transaction that verifies the current
 allegiance event, exact acting binding, and exact authenticated ingress
 observation. Reads order by trusted timestamp, sequence tie-breaker, and stable
-decision ID. This makes replay deterministic across restart.
+decision ID. This makes replay deterministic across restart. If the wall clock
+moves backwards, Core clamps a new record to the latest committed timestamp so
+the sequence remains its final replay order. Revocation target existence,
+scope, and ordering are checked in that same transaction.
 
 This increment intentionally defers delegated ordinary-Peer issuance,
 portable one-time consumption, and DollCard authority import/export.

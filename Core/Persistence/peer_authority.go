@@ -18,6 +18,9 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 	if err := decision.Validate(); err != nil {
 		return peer.AuthorityDecision{}, err
 	}
+	if err := peer.ValidateEnforceableActionScope(decision.Action); err != nil {
+		return peer.AuthorityDecision{}, err
+	}
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return peer.AuthorityDecision{}, err
@@ -50,6 +53,36 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 		return peer.AuthorityDecision{}, err
 	}
 	decision.TieBreaker = fmt.Sprintf("%020d", sequence)
+	// The append order is Core-owned. If the wall clock moved backwards,
+	// clamp to the latest committed timestamp so sequence remains the stable
+	// final replay tie-breaker without rewriting history.
+	var latestJSON []byte
+	latestErr := w.conn.QueryRowContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY issued_at DESC,tie_breaker DESC,decision_id DESC LIMIT 1`, dollID).Scan(&latestJSON)
+	if latestErr != nil && latestErr != sql.ErrNoRows {
+		return peer.AuthorityDecision{}, latestErr
+	}
+	if latestErr == nil {
+		var latest peer.AuthorityDecision
+		if json.Unmarshal(latestJSON, &latest) != nil {
+			return peer.AuthorityDecision{}, peer.ErrInvalidDecision
+		}
+		if decision.IssuedAt.Before(latest.IssuedAt) {
+			decision.IssuedAt = latest.IssuedAt
+		}
+	}
+	if decision.Effect == peer.EffectRevoke {
+		var targetJSON []byte
+		if err = w.conn.QueryRowContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? AND decision_id=?`, dollID, decision.RevokesDecisionID).Scan(&targetJSON); err != nil {
+			return peer.AuthorityDecision{}, peer.ErrInvalidDecision
+		}
+		var target peer.AuthorityDecision
+		if json.Unmarshal(targetJSON, &target) != nil || target.Subject != decision.Subject || target.Action != decision.Action || !authorityBefore(target, decision) {
+			return peer.AuthorityDecision{}, peer.ErrInvalidDecision
+		}
+	}
+	if err = decision.Validate(); err != nil {
+		return peer.AuthorityDecision{}, err
+	}
 	data, err := json.Marshal(decision)
 	if err != nil {
 		return peer.AuthorityDecision{}, err
@@ -61,6 +94,16 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 		return peer.AuthorityDecision{}, err
 	}
 	return decision, nil
+}
+
+func authorityBefore(left, right peer.AuthorityDecision) bool {
+	if !left.IssuedAt.Equal(right.IssuedAt) {
+		return left.IssuedAt.Before(right.IssuedAt)
+	}
+	if left.TieBreaker != right.TieBreaker {
+		return left.TieBreaker < right.TieBreaker
+	}
+	return left.DecisionID < right.DecisionID
 }
 
 func (s *store) ListAuthorityDecisions(ctx context.Context, dollID string) ([]peer.AuthorityDecision, error) {

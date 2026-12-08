@@ -39,6 +39,9 @@ func (s *Service) IssuePrimaryAuthorityAuthenticated(ctx context.Context, reques
 	}
 	now := s.clock().UTC()
 	action := ActionScope{Capability: strings.TrimSpace(request.Action.Capability), Operation: strings.TrimSpace(request.Action.Operation), Resource: strings.TrimSpace(request.Action.Resource)}
+	if err = ValidateEnforceableActionScope(action); err != nil {
+		return AuthorityDecision{}, err
+	}
 	if request.Effect == EffectRevoke {
 		records, listErr := store.ListAuthorityDecisions(ctx, s.dollID)
 		if listErr != nil {
@@ -54,6 +57,9 @@ func (s *Service) IssuePrimaryAuthorityAuthenticated(ctx context.Context, reques
 		}
 		if !found {
 			return AuthorityDecision{}, fmt.Errorf("%w: unknown revocation target", ErrInvalidDecision)
+		}
+		if err = ValidateEnforceableActionScope(action); err != nil {
+			return AuthorityDecision{}, err
 		}
 	}
 	id := uuid.NewString()
