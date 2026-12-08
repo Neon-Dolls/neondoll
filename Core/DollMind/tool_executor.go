@@ -208,7 +208,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.peers != nil {
-		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool())
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPreparePrimaryDecisionTool(), peerConfirmPrimaryDecisionTool(), peerAffirmPrimaryTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -303,6 +303,9 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		return failureResult(call.ID, "action_denied", decision.Message)
 	case actionpolicy.DecisionRequireApproval:
 		if !approved {
+			if len(cognitiveexecution.SensitiveToolValues(call, tool)) > 0 {
+				return failureResult(call.ID, "approval_unavailable_for_secret", "credential-bearing operations cannot be serialized into approval requests")
+			}
 			return executor.requestApproval(ctx, correlation, call, tool, decision)
 		}
 	default:

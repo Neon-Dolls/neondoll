@@ -9,14 +9,12 @@ import (
 )
 
 type credentialStore interface {
-	CreatePeerCredential(context.Context, string, PeerCredential) error
 	LoadPeerCredential(context.Context, string, string) (PeerCredential, error)
 	ListPeerCredentials(context.Context, string, ID) ([]PeerCredential, error)
-	RevokePeerCredential(context.Context, string, string, time.Time) (bool, error)
-	ConsumeVerifiedPrimaryEvent(context.Context, string, PrimaryEvent, string, CredentialAuthorization) (PrimaryState, error)
 	PeerCredentialRateLimit(context.Context, string, ID, time.Time) (bool, error)
 	RecordPeerCredentialFailure(context.Context, string, ID, time.Time) error
 	ClearPeerCredentialFailures(context.Context, string, ID) error
+	MutatePeerCredential(context.Context, string, CredentialMutation) (PeerCredential, error)
 }
 type CredentialMethod string
 
@@ -50,88 +48,6 @@ const (
 	OperationPrimaryTransfer  ProtectedOperation = "primary.transfer"
 )
 
-type VerificationRequest struct {
-	Operation                                                                   ProtectedOperation
-	PeerID, TargetPeerID                                                        ID
-	BindingID, EvidenceID, ExpectedEventID, ReleaseRequestID, Nonce, Credential string
-	ExpiresAt                                                                   time.Time
-}
-
-func (s *Service) ExecuteProtectedPrimary(ctx context.Context, request VerificationRequest) (PrimaryState, error) {
-	if s == nil || request.Credential == "" || request.Operation == "" {
-		return PrimaryState{}, ErrInvalidCredential
-	}
-	attribution, ok := InteractionAttributionFromContext(ctx)
-	if !ok {
-		return PrimaryState{}, ErrInsufficientAssurance
-	}
-	snapshot := attribution.Snapshot()
-	if snapshot.PeerID != request.PeerID || snapshot.BindingID == "" || snapshot.EvidenceID == "" {
-		return PrimaryState{}, ErrInsufficientAssurance
-	}
-	resolution, err := s.ResolveEvidenceID(ctx, snapshot.EvidenceID)
-	if err != nil || resolution.Status != ResolutionVerified || resolution.PeerID != request.PeerID || resolution.Binding == nil || resolution.Binding.BindingID != snapshot.BindingID || !resolution.Evidence.AuthenticatedAt.Equal(snapshot.AuthenticatedAt) {
-		return PrimaryState{}, ErrInsufficientAssurance
-	}
-	state, err := s.Primary(ctx)
-	if err != nil {
-		return PrimaryState{}, err
-	}
-	if state.LastEventID != request.ExpectedEventID {
-		return PrimaryState{}, ErrStalePrimary
-	}
-	credential, step, err := s.verifyCredential(ctx, request.PeerID, request.Credential)
-	if err != nil {
-		return PrimaryState{}, err
-	}
-	if request.Nonce == "" {
-		request.Nonce = uuid.NewString()
-	}
-	now := s.clock().UTC()
-	if request.ExpiresAt.IsZero() {
-		request.ExpiresAt = now.Add(DefaultVerificationTTL)
-	}
-	if !request.ExpiresAt.After(now) {
-		return PrimaryState{}, ErrInvalidCredential
-	}
-	var event PrimaryEvent
-	switch request.Operation {
-	case OperationPrimaryEstablish:
-		if state.PeerID != "" || request.TargetPeerID != "" {
-			return PrimaryState{}, ErrInvalidRelationship
-		}
-		event = s.newPrimaryEvent(PrimaryEstablish, ActorPeer, request.PeerID, request.PeerID, "", AssuranceReverified, "peer-credential:"+credential.CredentialID)
-	case OperationPrimaryRelease:
-		if state.PeerID != request.PeerID || !state.ReleaseRequested || request.ReleaseRequestID != state.LastEventID {
-			return PrimaryState{}, ErrInvalidRelationship
-		}
-		event = s.newPrimaryEvent(PrimaryReleaseGrant, ActorPeer, request.PeerID, request.PeerID, "", AssuranceReverified, "peer-credential:"+credential.CredentialID)
-	case OperationPrimaryTransfer:
-		if state.PeerID != request.PeerID || !validID(request.TargetPeerID) || request.TargetPeerID == request.PeerID {
-			return PrimaryState{}, ErrInvalidRelationship
-		}
-		targetCredentials, listErr := s.Credentials(ctx, request.TargetPeerID)
-		if listErr != nil {
-			return PrimaryState{}, listErr
-		}
-		active := false
-		for _, c := range targetCredentials {
-			if c.RevokedAt == nil {
-				active = true
-				break
-			}
-		}
-		if !active {
-			return PrimaryState{}, ErrInvalidCredential
-		}
-		event = s.newPrimaryEvent(PrimaryTransfer, ActorPeer, request.PeerID, request.PeerID, request.TargetPeerID, AssuranceReverified, "peer-credential:"+credential.CredentialID)
-	default:
-		return PrimaryState{}, ErrInvalidCredential
-	}
-	store := s.store.(credentialStore)
-	return store.ConsumeVerifiedPrimaryEvent(ctx, s.dollID, event, request.ExpectedEventID, CredentialAuthorization{CredentialID: credential.CredentialID, CredentialSecret: credential.Secret, TOTPStep: step, Nonce: request.Nonce, Operation: request.Operation, TargetPeerID: request.TargetPeerID, ExpectedEventID: request.ExpectedEventID, ReleaseRequestID: request.ReleaseRequestID, BindingID: snapshot.BindingID, EvidenceID: snapshot.EvidenceID, AuthenticatedAt: snapshot.AuthenticatedAt, ExpiresAt: request.ExpiresAt})
-}
-
 func (s *Service) AffirmPrimaryAuthenticated(ctx context.Context, expected string) (PrimaryState, error) {
 	attribution, ok := InteractionAttributionFromContext(ctx)
 	if !ok {
@@ -142,8 +58,15 @@ func (s *Service) AffirmPrimaryAuthenticated(ctx context.Context, expected strin
 	if err != nil || resolution.Status != ResolutionVerified || resolution.PeerID != snapshot.PeerID || resolution.Binding == nil || resolution.Binding.BindingID != snapshot.BindingID || !resolution.Evidence.AuthenticatedAt.Equal(snapshot.AuthenticatedAt) {
 		return PrimaryState{}, ErrInsufficientAssurance
 	}
-	actor := VerifiedPrimaryActor{AuthenticatedPeerID: snapshot.PeerID, LogicalPeerID: snapshot.PeerID, Assurance: AssuranceAccount, Provenance: "authenticated-evidence:" + snapshot.EvidenceID}
-	return s.AffirmPrimary(ctx, actor, expected)
+	state, err := s.Primary(ctx)
+	if err != nil {
+		return PrimaryState{}, err
+	}
+	if state.PeerID != snapshot.PeerID {
+		return PrimaryState{}, ErrInvalidRelationship
+	}
+	event := s.newPrimaryEvent(PrimaryAffirm, ActorPeer, snapshot.PeerID, snapshot.PeerID, "", AssuranceAccount, "authenticated-evidence:"+snapshot.EvidenceID)
+	return s.store.ApplyPrimaryEvent(ctx, s.dollID, event, expected)
 }
 
 // CredentialAuthorization is constructed only after Core verifies the
@@ -162,48 +85,49 @@ type CredentialAuthorization struct {
 	AuthenticatedAt, ExpiresAt time.Time
 }
 
-func (s *Service) EnrollPassphrase(ctx context.Context, id ID, passphrase string) (PeerCredential, error) {
-	store, ok := s.store.(credentialStore)
-	if !ok {
-		return PeerCredential{}, ErrInvalidCredential
-	}
-	if _, err := s.Identity(ctx, id); err != nil {
-		return PeerCredential{}, err
-	}
-	secret, err := HashPassphrase(passphrase)
-	if err != nil {
-		return PeerCredential{}, err
-	}
-	v := PeerCredential{CredentialID: uuid.NewString(), PeerID: id, Method: CredentialPassphrase, Secret: secret, CreatedAt: s.clock().UTC()}
-	if err = store.CreatePeerCredential(ctx, s.dollID, v); err != nil {
-		return PeerCredential{}, err
-	}
-	v.Secret = nil
-	return v, nil
+type CredentialMutation struct {
+	PeerID                ID
+	BindingID, EvidenceID string
+	AuthenticatedAt       time.Time
+	Add                   *PeerCredential
+	RevokeCredentialID    string
+	Proof                 *CredentialAuthorization
+	At                    time.Time
 }
 
-func (s *Service) EnrollTOTP(ctx context.Context, id ID, secret string) (PeerCredential, error) {
-	store, ok := s.store.(credentialStore)
-	if !ok || len(s.credentialKey) != 32 {
-		return PeerCredential{}, ErrInvalidCredential
-	}
-	if _, err := s.Identity(ctx, id); err != nil {
-		return PeerCredential{}, err
-	}
-	seed, err := NormalizeTOTPSecret(secret)
+func (s *Service) EnrollCredentialAuthenticated(ctx context.Context, method CredentialMethod, value, proof, replaceID string) (PeerCredential, error) {
+	snapshot, err := s.authenticatedCredentialActor(ctx)
 	if err != nil {
 		return PeerCredential{}, err
 	}
-	sealed, err := sealCredential(s.credentialKey, seed)
+	now := s.clock().UTC()
+	next := PeerCredential{CredentialID: uuid.NewString(), PeerID: snapshot.PeerID, Method: method, CreatedAt: now}
+	switch method {
+	case CredentialPassphrase:
+		next.Secret, err = HashPassphrase(value)
+	case CredentialTOTP:
+		var seed []byte
+		seed, err = NormalizeTOTPSecret(value)
+		if err == nil {
+			next.Secret, err = sealCredential(s.credentialKey, seed)
+		}
+	default:
+		err = ErrInvalidCredential
+	}
 	if err != nil {
 		return PeerCredential{}, err
 	}
-	v := PeerCredential{CredentialID: uuid.NewString(), PeerID: id, Method: CredentialTOTP, Secret: sealed, CreatedAt: s.clock().UTC()}
-	if err = store.CreatePeerCredential(ctx, s.dollID, v); err != nil {
-		return PeerCredential{}, err
+	mutation := CredentialMutation{PeerID: snapshot.PeerID, BindingID: snapshot.BindingID, EvidenceID: snapshot.EvidenceID, AuthenticatedAt: snapshot.AuthenticatedAt, Add: &next, RevokeCredentialID: replaceID, At: now}
+	if proof != "" {
+		verified, step, e := s.verifyCredential(ctx, snapshot.PeerID, proof)
+		if e != nil {
+			return PeerCredential{}, e
+		}
+		mutation.Proof = &CredentialAuthorization{CredentialID: verified.CredentialID, CredentialSecret: verified.Secret, TOTPStep: step, Nonce: uuid.NewString(), BindingID: snapshot.BindingID, EvidenceID: snapshot.EvidenceID, AuthenticatedAt: snapshot.AuthenticatedAt, ExpiresAt: now.Add(DefaultVerificationTTL)}
 	}
-	v.Secret = nil
-	return v, nil
+	result, err := s.store.(credentialStore).MutatePeerCredential(ctx, s.dollID, mutation)
+	result.Secret = nil
+	return result, err
 }
 
 func (s *Service) Credentials(ctx context.Context, id ID) ([]PeerCredential, error) {
@@ -218,59 +142,31 @@ func (s *Service) Credentials(ctx context.Context, id ID) ([]PeerCredential, err
 	return values, err
 }
 
-func (s *Service) RevokeCredential(ctx context.Context, id string) error {
-	store, ok := s.store.(credentialStore)
-	if !ok {
-		return ErrInvalidCredential
-	}
-	changed, err := store.RevokePeerCredential(ctx, s.dollID, id, s.clock())
+func (s *Service) RevokeCredentialAuthenticated(ctx context.Context, targetID, proof string) error {
+	snapshot, err := s.authenticatedCredentialActor(ctx)
 	if err != nil {
 		return err
 	}
-	if !changed {
-		return ErrIdentityNotFound
+	verified, step, err := s.verifyCredential(ctx, snapshot.PeerID, proof)
+	if err != nil {
+		return err
 	}
-	return nil
+	now := s.clock().UTC()
+	_, err = s.store.(credentialStore).MutatePeerCredential(ctx, s.dollID, CredentialMutation{PeerID: snapshot.PeerID, BindingID: snapshot.BindingID, EvidenceID: snapshot.EvidenceID, AuthenticatedAt: snapshot.AuthenticatedAt, RevokeCredentialID: targetID, At: now, Proof: &CredentialAuthorization{CredentialID: verified.CredentialID, CredentialSecret: verified.Secret, TOTPStep: step, Nonce: uuid.NewString(), BindingID: snapshot.BindingID, EvidenceID: snapshot.EvidenceID, AuthenticatedAt: snapshot.AuthenticatedAt, ExpiresAt: now.Add(DefaultVerificationTTL)}})
+	return err
 }
 
-func (s *Service) RevokeCredentialAuthenticated(ctx context.Context, targetID, proof string) error {
+func (s *Service) authenticatedCredentialActor(ctx context.Context) (InteractionAttributionSnapshot, error) {
 	attribution, ok := InteractionAttributionFromContext(ctx)
 	if !ok {
-		return ErrInsufficientAssurance
+		return InteractionAttributionSnapshot{}, ErrInsufficientAssurance
 	}
 	snapshot := attribution.Snapshot()
 	resolution, err := s.ResolveEvidenceID(ctx, snapshot.EvidenceID)
 	if err != nil || resolution.Status != ResolutionVerified || resolution.PeerID != snapshot.PeerID || resolution.Binding == nil || resolution.Binding.BindingID != snapshot.BindingID || !resolution.Evidence.AuthenticatedAt.Equal(snapshot.AuthenticatedAt) {
-		return ErrInsufficientAssurance
+		return InteractionAttributionSnapshot{}, ErrInsufficientAssurance
 	}
-	store := s.store.(credentialStore)
-	target, err := store.LoadPeerCredential(ctx, s.dollID, targetID)
-	if err != nil {
-		return err
-	}
-	if target.PeerID != snapshot.PeerID || target.RevokedAt != nil {
-		return ErrInvalidCredential
-	}
-	verified, _, err := s.verifyCredential(ctx, snapshot.PeerID, proof)
-	if err != nil {
-		return err
-	}
-	if verified.CredentialID == targetID {
-		active, loadErr := store.ListPeerCredentials(ctx, s.dollID, snapshot.PeerID)
-		if loadErr != nil {
-			return loadErr
-		}
-		remaining := 0
-		for _, item := range active {
-			if item.RevokedAt == nil && item.CredentialID != targetID {
-				remaining++
-			}
-		}
-		if remaining == 0 {
-			return ErrInvalidCredential
-		}
-	}
-	return s.RevokeCredential(ctx, targetID)
+	return snapshot, nil
 }
 
 func (s *Service) verifyCredential(ctx context.Context, id ID, value string) (PeerCredential, int64, error) {
@@ -305,7 +201,10 @@ func (s *Service) verifyCredential(ctx context.Context, id ID, value string) (Pe
 		case CredentialTOTP:
 			seed, e := openCredential(s.credentialKey, v.Secret)
 			if e == nil {
-				if step, valid := VerifyTOTP(seed, value, now, v.LastTOTPStep); valid {
+				if step, valid := VerifyTOTP(seed, value, now, -1); valid {
+					if step <= v.LastTOTPStep {
+						return PeerCredential{}, 0, ErrCredentialReplay
+					}
 					if err = store.ClearPeerCredentialFailures(ctx, s.dollID, id); err != nil {
 						return PeerCredential{}, 0, err
 					}

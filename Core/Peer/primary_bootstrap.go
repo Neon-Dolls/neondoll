@@ -7,7 +7,7 @@ import (
 )
 
 type bootstrapStore interface {
-	BootstrapPrimary(context.Context, string, Identity, Binding, Relationship, *RelationshipDescription, PeerCredential, PrimaryEvent) (PrimaryState, error)
+	BootstrapPrimary(context.Context, string, ID, PeerCredential, PrimaryEvent) (PrimaryState, error)
 }
 type BootstrapPrimaryRequest struct {
 	EvidenceID  string `json:"evidence_id"`
@@ -35,18 +35,16 @@ func (s *Service) BootstrapPrimary(ctx context.Context, r BootstrapPrimaryReques
 	if err != nil || state.Revision != 0 {
 		return BootstrapPrimaryResult{}, ErrStalePrimary
 	}
+	resolution, err := s.ResolveEvidenceID(ctx, r.EvidenceID)
+	if err != nil || resolution.Status != ResolutionVerified || resolution.Binding == nil {
+		return BootstrapPrimaryResult{}, ErrInsufficientAssurance
+	}
+	relationship, _, err := s.Relationship(ctx, resolution.PeerID)
+	if err != nil || !relationship.Active() {
+		return BootstrapPrimaryResult{}, ErrRelationshipEnded
+	}
 	now := s.clock().UTC()
-	identity := Identity{SchemaVersion: SchemaVersion, ID: ID(uuid.NewString()), CreatedAt: now}
-	binding, err := s.bindingFromEvidence(ctx, BindingRequest{BindingID: uuid.NewString(), PeerID: identity.ID, EvidenceID: r.EvidenceID, DisplayName: r.DisplayName}, VerificationMethodRecognition)
-	if err != nil {
-		return BootstrapPrimaryResult{}, err
-	}
-	rel := Relationship{PeerID: identity.ID, StateRevision: 1, RecognizedAt: now, Provenance: "initial-bootstrap:" + strings.TrimSpace(r.Provenance)}
-	desc, err := s.initialDescription(identity.ID, r.Description, r.Provenance, now)
-	if err != nil {
-		return BootstrapPrimaryResult{}, err
-	}
-	credential := PeerCredential{CredentialID: uuid.NewString(), PeerID: identity.ID, CreatedAt: now}
+	credential := PeerCredential{CredentialID: uuid.NewString(), PeerID: resolution.PeerID, CreatedAt: now}
 	if r.Passphrase != "" {
 		credential.Method = CredentialPassphrase
 		credential.Secret, err = HashPassphrase(r.Passphrase)
@@ -61,10 +59,10 @@ func (s *Service) BootstrapPrimary(ctx context.Context, r BootstrapPrimaryReques
 	if err != nil {
 		return BootstrapPrimaryResult{}, err
 	}
-	event := s.newPrimaryEvent(PrimaryEstablish, ActorPeer, identity.ID, identity.ID, "", AssuranceReverified, "initial-installation-bootstrap")
-	state, err = store.BootstrapPrimary(ctx, s.dollID, identity, binding, rel, desc, credential, event)
+	event := s.newPrimaryEvent(PrimaryEstablish, ActorPeer, resolution.PeerID, resolution.PeerID, "", AssuranceReverified, "initial-installation-bootstrap:"+strings.TrimSpace(r.Provenance))
+	state, err = store.BootstrapPrimary(ctx, s.dollID, resolution.PeerID, credential, event)
 	if err != nil {
 		return BootstrapPrimaryResult{}, err
 	}
-	return BootstrapPrimaryResult{PeerID: identity.ID, CredentialID: credential.CredentialID, State: state}, nil
+	return BootstrapPrimaryResult{PeerID: resolution.PeerID, CredentialID: credential.CredentialID, State: state}, nil
 }

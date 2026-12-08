@@ -2,6 +2,11 @@ package dollmind
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,6 +15,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Body"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Peer"
+	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
@@ -26,13 +32,91 @@ func peerToolExecutor(t *testing.T) (*ToolExecutor, *peer.Service, persistence.S
 	if err = store.SaveDoll(context.Background(), &state); err != nil {
 		t.Fatal(err)
 	}
-	service, err := peer.NewService(store.(peer.Store), "doll", peer.WithRelationshipMaxTokens(30))
+	service, err := peer.NewService(store.(peer.Store), "doll", peer.WithRelationshipMaxTokens(30), peer.WithCredentialKey(make([]byte, 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	registry := body.NewRegistry()
 	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), actionpolicy.Default(), "doll", WithPeerRelationships(service))
 	return executor, service, store
+}
+
+func TestCredentialToolFailsClosedBeforeApprovalPersistence(t *testing.T) {
+	_, service, store := peerToolExecutor(t)
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	registry := body.NewRegistry()
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll",
+		WithPeerRelationships(service), WithPermissionRequests(requests, "primary", time.Hour))
+	var tool *inference.Tool
+	for i := range executor.Tools() {
+		candidate := executor.Tools()[i]
+		if candidate.Name == "core.peers__confirm_primary_decision" {
+			tool = &candidate
+			break
+		}
+	}
+	if tool == nil {
+		t.Fatal("confirmation tool not registered")
+	}
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "confirm", Name: tool.Name, Arguments: map[string]any{"decision_id": "prepared", "credential": "must-not-persist"}}, tool)
+	if result.Error == nil || result.Error.Code != "approval_unavailable_for_secret" || result.Error.PermissionRequestID != "" {
+		t.Fatalf("result=%+v", result)
+	}
+	pending, err := requests.ListPending(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("persisted secret-bearing approvals=%d", len(pending))
+	}
+}
+
+func TestSharedToolExecutorConfirmsPreparedPrimaryWithPassphraseAndTOTP(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method peer.CredentialMethod
+		value  string
+		proof  func(time.Time) string
+	}{{"passphrase", peer.CredentialPassphrase, "a sufficiently long secret", func(time.Time) string { return "a sufficiently long secret" }}, {"totp", peer.CredentialTOTP, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", func(at time.Time) string { return toolTOTPCode("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", at) }}} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, service, store := peerToolExecutor(t)
+			defer store.Close()
+			at := time.Now().UTC()
+			e, _ := service.ObserveGateway(context.Background(), "gateway", "telegram", tc.name, at)
+			identity, _, _, err := service.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: e.EvidenceID, Provenance: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolution, _ := service.ResolveEvidenceID(context.Background(), e.EvidenceID)
+			a := peer.NewInteractionAttribution(e)
+			a.SetInitialRecognized(identity.ID, resolution.Binding.BindingID)
+			ctx := peer.WithInteractionAttribution(context.Background(), a)
+			enroll := executor.ExecuteCall(ctx, inference.ToolCall{ID: "enroll", Arguments: map[string]any{"method": string(tc.method), "credential": tc.value}}, findPeerTool(t, executor, peerOperationEnrollCredential))
+			if enroll.Status != inference.ToolResultSuccess {
+				t.Fatalf("enroll=%+v", enroll)
+			}
+			prepare := executor.ExecuteCall(ctx, inference.ToolCall{ID: "prepare", Arguments: map[string]any{"operation": "establish", "expected_event_id": ""}}, findPeerTool(t, executor, peerOperationPreparePrimaryDecision))
+			if prepare.Status != inference.ToolResultSuccess {
+				t.Fatalf("prepare=%+v", prepare)
+			}
+			confirm := executor.ExecuteCall(ctx, inference.ToolCall{ID: "confirm", Arguments: map[string]any{"decision_id": prepare.Result["decision_id"], "credential": tc.proof(at)}}, findPeerTool(t, executor, peerOperationConfirmPrimaryDecision))
+			if confirm.Status != inference.ToolResultSuccess {
+				t.Fatalf("confirm=%+v", confirm)
+			}
+		})
+	}
+}
+func toolTOTPCode(secret string, at time.Time) string {
+	seed, _ := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	var msg [8]byte
+	binary.BigEndian.PutUint64(msg[:], uint64(at.Unix()/30))
+	mac := hmac.New(sha1.New, seed)
+	mac.Write(msg[:])
+	sum := mac.Sum(nil)
+	off := sum[len(sum)-1] & 15
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[off:off+4])&0x7fffffff)%1000000)
 }
 
 func TestReflectionCanReviseCanonicalRelationship(t *testing.T) {

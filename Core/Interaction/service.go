@@ -244,6 +244,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 	result := executionResult.Response
 	for _, sensitive := range executionResult.SensitiveValues {
 		currentInput = strings.ReplaceAll(currentInput, sensitive, "[REDACTED CREDENTIAL]")
+		result.Content = strings.ReplaceAll(result.Content, sensitive, "[REDACTED CREDENTIAL]")
 	}
 
 	if _, err := s.history.AppendSessionMessages(ctx, sessionID, []contextbuilder.NewHistoryMessage{

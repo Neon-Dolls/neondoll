@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/Config"
@@ -153,6 +154,9 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 			return nil, fmt.Errorf("cognitive execution: provider returned nil response")
 		}
 		if len(response.ToolCalls) == 0 {
+			for _, sensitive := range sensitiveValues {
+				response.Content = strings.ReplaceAll(response.Content, sensitive, "[REDACTED CREDENTIAL]")
+			}
 			for index := range exchanges {
 				exchanges[index].Required = false
 			}

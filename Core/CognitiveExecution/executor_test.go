@@ -34,7 +34,36 @@ func (tools *recordingTools) ExecuteCorrelatedCall(_ context.Context, correlatio
 }
 
 func (tools *recordingTools) Tools() []inference.Tool {
-	return []inference.Tool{{Name: "runtime.info__read"}, {Name: "runtime.info__list"}}
+	return []inference.Tool{
+		{Name: "runtime.info__read"},
+		{Name: "runtime.info__list"},
+		{Name: "core.peers__confirm_primary_decision", InputSchema: map[string]any{"properties": map[string]any{"credential": map[string]any{"x-sensitive": true}}}},
+	}
+}
+
+func TestExecuteRedactsAssistantCredentialEcho(t *testing.T) {
+	provider := &scriptedProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "confirm", Name: "core.peers__confirm_primary_decision", Arguments: map[string]any{"credential": "do-not-retain-this"}}}},
+		{Content: "I used do-not-retain-this to confirm the decision."},
+	}}
+	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{
+		Provider:           provider,
+		ModelConfiguration: config.ModelConfiguration{Name: "interaction", Provider: "test", Model: "test", Endpoint: "http://test.invalid", Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}},
+		Purpose:            inference.PurposeRespond,
+		ToolExecutor:       &recordingTools{},
+		BuildContext: func(_ context.Context, _ cognitiveexecution.ContextState) ([]inference.Message, error) {
+			return []inference.Message{{Role: "system", Content: "test"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Response.Content != "I used [REDACTED CREDENTIAL] to confirm the decision." {
+		t.Fatalf("content=%q", result.Response.Content)
+	}
+	if got := result.Exchanges[0].Call.Arguments["credential"]; got != "[REDACTED]" {
+		t.Fatalf("exchange credential=%v", got)
+	}
 }
 
 func (tools *recordingTools) ExecuteCall(_ context.Context, call inference.ToolCall, _ *inference.Tool) inference.ToolResult {

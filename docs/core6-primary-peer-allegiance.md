@@ -53,15 +53,17 @@ Initial installation uses the local administrative Unix socket explicitly:
 
 1. an authenticated Gateway interaction creates a trusted evidence reference;
 2. `GET /v1/primary/bootstrap-candidates` lists those Core-observed references;
-3. `POST /v1/primary/bootstrap` supplies one reference, initial relationship
-   prose, and either a passphrase or TOTP seed.
+3. `POST /v1/primary/bootstrap` supplies one reference for an already
+   recognized Peer with an active relationship, plus either a passphrase or
+   TOTP seed.
 
-Core atomically creates the canonical Peer, binding, active relationship,
-credential, and establishment event. Any prior allegiance event permanently
-closes bootstrap, including after release. Restart, reinstall over the same
-database, and credential loss cannot reopen it. The local administrator selects
-an observed candidate during this one-time exception; administrator status is
-not itself Peer identity or allegiance.
+Core revalidates that canonical identity and binding, then atomically creates
+the initial credential and establishment event. It does not create a duplicate
+identity or binding. Any prior allegiance event permanently closes bootstrap,
+including after release. Restart, reinstall over the same database, and
+credential loss cannot reopen it. The local administrator selects an observed
+candidate during this one-time exception; administrator status is not itself
+Peer identity or allegiance.
 
 Passphrases use salted Argon2id (`m=64 MiB`, `t=3`, `p=2`) verifiers. TOTP uses
 RFC 6238's interoperable 30-second, six-digit HMAC-SHA-1 profile with a one-step
@@ -69,28 +71,45 @@ clock window. TOTP seeds are AES-256-GCM encrypted with an installation key in
 the configured secrets directory. Verification is rate limited after five
 failures, and an accepted TOTP time step cannot be reused.
 
+The first credential enrollment is explicit. Once any active credential
+exists, adding or replacing a credential and revoking a credential requires
+proof of an existing active credential. Proof consumption (including an
+accepted TOTP step), the mutation, and the rule that at least one active
+credential remains commit in one SQLite transaction. Passphrase and TOTP are
+independent alternatives; either enrolled method is sufficient.
+
 Conversational credential arguments are marked sensitive and removed from
-Core-owned tool exchanges before subsequent inference context or Session
-history is built. Tool results never return submitted credentials. The
+Core-owned user history, tool exchanges, and assistant echoes before subsequent
+inference context or Session history is built. Tool results never return
+submitted credentials. A policy decision that would require durable approval
+fails closed before an approval request containing a secret is created. The
 transport and the inference provider may already have observed conversational
 input; this remains the accepted Core 6 confidentiality limitation.
 
-For establishment, release grant, and transfer, Core binds authorization to
-the Doll, exact authenticated Peer and binding, exact authentication timestamp,
-credential, operation, target, expected event, release request, nonce, and
-expiry. SQLite rechecks credential and binding revocation and consumes the
-nonce/TOTP step in the same immediate transaction that appends the allegiance
-event. Credential verification never upgrades the durable binding assurance.
+For establishment, release grant, and transfer, cognition first prepares a
+short-lived single-use decision. Core fixes the Doll, exact authenticated Peer
+and binding, exact authentication timestamp, operation, target, expected event,
+and the actual outstanding release-request event. A later ordinary
+conversational confirmation supplies only the decision reference and credential;
+it cannot change the prepared operation or target. SQLite rechecks the prepared
+decision, credential, evidence freshness, and binding revocation and consumes
+the decision, nonce, and TOTP step in the same immediate transaction that
+appends the allegiance event. Credential verification never upgrades the
+durable binding assurance. The release-request event is tracked separately
+from the latest allegiance event, so affirmation does not invalidate the
+request it leaves outstanding.
 
 Affirmation requires the exact current authenticated account binding and at
 least account assurance. Event validation and replay enforce the same floor.
 
 ## Trusted transition boundary
 
-Production protected operations use `ExecuteProtectedPrimary`; cognition
-cannot supply trusted actor identity or assurance. Core 6 currently applies
-only `IndividualPrimaryRepresentation`, so the authenticated actor must equal
-the logical Primary Peer. Unsupported representatives fail closed.
+Production protected operations use prepared decisions followed by
+`ConfirmPrimaryDecision`; there is no production transition accepting a
+caller-built verified actor. Cognition cannot supply trusted actor identity or
+assurance. Core 6 currently applies only `IndividualPrimaryRepresentation`, so
+the authenticated actor must equal the logical Primary Peer. Unsupported
+representatives fail closed.
 
 The shared cognitive tools can submit credential input and intended operation,
 but cannot invoke a transition without the trusted Interaction attribution and
