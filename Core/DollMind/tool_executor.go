@@ -206,7 +206,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.peers != nil {
-		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool())
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool(), peerAuthorityDecisionTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -295,6 +295,18 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	decision := executor.actionPolicy.Evaluate(actionpolicy.Request{
 		Doll: executor.dollID, Capability: tool.CapabilityID, Operation: tool.OperationID, Arguments: call.Arguments,
 	})
+	// Canonical interpersonal authority is reconciled at the existing
+	// pre-dispatch policy boundary. It cannot bypass configured Core policy,
+	// approval gates, Body Guard, or external authorization.
+	if executor.peers != nil && !(tool.CapabilityID == peerCapability && tool.OperationID == peerOperationAuthorityDecision) {
+		authority, authorityErr := executor.peers.Reconcile(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: peer.ActionScope{Capability: tool.CapabilityID, Operation: tool.OperationID, Resource: authorityResource(call.Arguments)}, At: time.Now().UTC()})
+		if authorityErr != nil {
+			return failureResult(call.ID, "authority_unavailable", authorityErr.Error())
+		}
+		if authority.Effect == peer.EffectiveProhibit {
+			return failureResult(call.ID, "action_denied", "prohibited by Primary Peer authority decision "+authority.BasisDecisionID)
+		}
+	}
 	switch decision.Decision {
 	case actionpolicy.DecisionAllow:
 	case actionpolicy.DecisionDeny:
@@ -383,6 +395,13 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		Arguments:   call.Arguments,
 	})
 	return toolOutcome(call.ID, outcome, rejections, executionErr)
+}
+
+func authorityResource(arguments map[string]any) string {
+	if value, ok := arguments["resource"].(string); ok {
+		return strings.TrimSpace(value)
+	}
+	return ""
 }
 
 func communicationPeersTool() inference.Tool {

@@ -1,0 +1,108 @@
+package persistence_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
+)
+
+func authorityFixture(t *testing.T) (interface{ Close() error }, *peer.Service, context.Context, time.Time, string) {
+	t.Helper()
+	now := time.Unix(1_810_000_000, 0).UTC()
+	key := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return now }), peer.WithCredentialKey(key))
+	evidence := observeAt(t, service, "gateway", "primary", now)
+	result, err := service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: evidence.EvidenceID, Passphrase: "a sufficiently long bootstrap passphrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, err := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	if err != nil || resolution.Binding == nil {
+		t.Fatalf("resolution=%+v err=%v", resolution, err)
+	}
+	ctx := attributed(context.Background(), evidence, result.PeerID, resolution.Binding.BindingID)
+	return store, service, ctx, now, path
+}
+
+func TestPrimaryAuthorityAppendReconcileExpiryRevocationAndRestart(t *testing.T) {
+	store, service, ctx, now, path := authorityFixture(t)
+	action := peer.ActionScope{Capability: "core.test", Operation: "write"}
+	prohibit, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Reconcile(ctx, peer.AuthorityQuery{Action: action, At: now})
+	if err != nil || result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != prohibit.DecisionID {
+		t.Fatalf("prohibit result=%+v err=%v", result, err)
+	}
+	allow, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectAllow, Action: action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, _ = service.Reconcile(ctx, peer.AuthorityQuery{Action: action, At: now})
+	if result.Effect != peer.EffectiveAllow || result.BasisDecisionID != allow.DecisionID || result.DefaultAutonomy {
+		t.Fatalf("allow result=%+v", result)
+	}
+	expires := now.Add(time.Hour)
+	expiring, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: peer.ActionScope{Capability: "core.test", Operation: "temporary"}, ExpiresAt: &expires})
+	if err != nil || expiring.ExpiresAt == nil {
+		t.Fatalf("expiry decision=%+v err=%v", expiring, err)
+	}
+	result, _ = service.Reconcile(ctx, peer.AuthorityQuery{Action: expiring.Action, At: expires.Add(time.Second)})
+	if result.Effect != peer.EffectiveAllow || !result.DefaultAutonomy {
+		t.Fatalf("expired result=%+v", result)
+	}
+	if _, err = service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectRevoke, RevokesDecisionID: allow.DecisionID}); err != nil {
+		t.Fatal(err)
+	}
+	result, _ = service.Reconcile(ctx, peer.AuthorityQuery{Action: action, At: now})
+	if result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != prohibit.DecisionID {
+		t.Fatalf("revoked fallback=%+v", result)
+	}
+	store.Close()
+	reopened, restarted := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return now }), peer.WithCredentialKey(make([]byte, 32)))
+	defer reopened.Close()
+	records, err := restarted.AuthorityDecisions(context.Background())
+	if err != nil || len(records) != 4 {
+		t.Fatalf("records=%+v err=%v", records, err)
+	}
+}
+
+func TestOnlyCurrentAuthenticatedPrimaryCanIssueAuthority(t *testing.T) {
+	store, service, primaryCtx, now, _ := authorityFixture(t)
+	defer store.Close()
+	evidence := observeAt(t, service, "gateway", "ordinary", now)
+	identity, _, _, err := service.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID, Provenance: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, _ := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	ordinary := attributed(context.Background(), evidence, identity.ID, resolution.Binding.BindingID)
+	_, err = service.IssuePrimaryAuthorityAuthenticated(ordinary, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: peer.ActionScope{Capability: "core.test", Operation: "write"}})
+	if !errors.Is(err, peer.ErrInsufficientAssurance) {
+		t.Fatalf("ordinary issuer err=%v", err)
+	}
+	if records, _ := service.AuthorityDecisions(context.Background()); len(records) != 0 {
+		t.Fatalf("ordinary write persisted: %+v", records)
+	}
+	state, err := service.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = service.RequestPrimaryRelease(context.Background(), state.LastEventID, "release for authority test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.ExecutePrimaryDecisionAuthenticated(primaryCtx, peer.OperationPrimaryRelease, "", state.LastEventID, "a sufficiently long bootstrap passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.IssuePrimaryAuthorityAuthenticated(primaryCtx, peer.PrimaryAuthorityRequest{Effect: peer.EffectAllow, Action: peer.ActionScope{Capability: "core.test", Operation: "write"}})
+	if !errors.Is(err, peer.ErrInsufficientAssurance) {
+		t.Fatalf("former Primary issuer err=%v", err)
+	}
+}
