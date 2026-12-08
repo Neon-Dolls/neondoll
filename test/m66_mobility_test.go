@@ -227,14 +227,14 @@ func TestM66_MobilityReturnConformance(t *testing.T) {
 
 	// ── Path selector config ──
 	pathCfg := body.PathSelectorConfig{
-		PrivateKey:       bodyPriv,
-		CorePublicKey:    corePub,
-		DirectEndpoint:   fmt.Sprintf("127.0.0.1:%d", corePortA),
-		RelayWSSURL:      relayAddr,
-		RouteID:          routeID,
-		RouteCredential:  credential,
-		OverlayAddress:   bodyOverlay,
-		OverlayPrefix:    overlayPrefix,
+		PrivateKey:        bodyPriv,
+		CorePublicKey:     corePub,
+		DirectEndpoint:    fmt.Sprintf("127.0.0.1:%d", corePortA),
+		RelayWSSURL:       relayAddr,
+		RouteID:           routeID,
+		RouteCredential:   credential,
+		OverlayAddress:    bodyOverlay,
+		OverlayPrefix:     overlayPrefix,
 		PerAttemptTimeout: 5 * time.Second,
 	}
 

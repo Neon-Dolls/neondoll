@@ -95,7 +95,7 @@ func TestDueIntentionPermissionRequestKeepsIntentionCorrelation(t *testing.T) {
 		t.Fatal(err)
 	}
 	authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{candidate.id: {Decision: body.AuthorityAllow}}}
-	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{Content: `{"summary":"act","matters":true,"reason":"due"}`},
 		{ToolCalls: []inference.ToolCall{{ID: "protected-call", Name: "test.echo__run"}}},
@@ -140,7 +140,7 @@ func TestDueIntentionPermissionRequestKeepsIntentionCorrelation(t *testing.T) {
 	if err != nil || !blocked {
 		t.Fatalf("restart blocked=%v err=%v", blocked, err)
 	}
-	restartedExecutor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPermissionRequests(restartedRequests, "owner", time.Hour))
+	restartedExecutor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPermissionRequests(restartedRequests, time.Hour))
 	restartedScheduler := New(provider, logger.New(logger.ErrorLevel, nil), api, WithTimeProvider(func() time.Time { return now }), WithModelConfiguration(model),
 		WithTaskModelConfiguration(config.InferenceTaskOrient, provider, model), WithTaskModelConfiguration(config.InferenceTaskPlan, provider, model), WithToolExecutor(restartedExecutor))
 	restartedExecutor.SetPermissionResolutionNotifier(restartedScheduler)
@@ -180,7 +180,7 @@ func TestDeniedPermissionReturnsToOriginalIntentionWithoutExecution(t *testing.T
 	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	request, err := requests.Create(context.Background(), permissionrequest.CreateRequest{
-		DollID: "doll", OwnerID: "owner", Origin: permissionrequest.OriginPolicyRequired, Action: "test.echo__run",
+		DollID: "doll", RecipientPeerID: "owner", Origin: permissionrequest.OriginPolicyRequired, Action: "test.echo__run",
 		Capability: "test.echo", Operation: "run", ExpiresAt: now.Add(time.Hour), Correlation: permissionrequest.Correlation{IntentionID: "denied-intention", ToolCallID: "denied-call"},
 	})
 	if err != nil {
@@ -195,7 +195,7 @@ func TestDeniedPermissionReturnsToOriginalIntentionWithoutExecution(t *testing.T
 	if err = registry.Register(candidate); err != nil {
 		t.Fatal(err)
 	}
-	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll", WithPermissionRequests(requests, "owner", time.Hour))
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll", WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{Content: `{"summary":"the owner denied this approach","matters":true,"reason":"choose what remains"}`},
 		{Content: `{"summary":"defer and reconsider another approach","proposed_action":"do not retry the denied action","observations":[],"should_reorient":true,"request_future_cognition":true,"future_subject":"find another approach","future_reason":"the protected action was denied","future_wake_time":"` + nextWake + `"}`},

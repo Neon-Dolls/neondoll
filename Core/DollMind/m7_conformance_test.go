@@ -33,7 +33,6 @@ import (
 func wakeState(intentionID, subject, wakeTime string) *dollstate.DollState {
 	state := newConformanceState()
 	state.Identity.DollID = "spark-dev"
-	state.Owner.Name = "Zero" // dollcard requires non-empty owner for encode/decode
 	state.Intentions = dollstate.Intentions{
 		Items: []dollstate.IntentionItem{
 			{

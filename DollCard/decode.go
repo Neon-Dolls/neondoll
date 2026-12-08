@@ -18,7 +18,6 @@ var requiredFiles = []string{
 	"card.json",
 	"identity.json",
 	"soul.md",
-	"owner/owner.md",
 }
 
 // Decode reads a .dollcard ZIP file and decodes it into a DollState.
@@ -108,12 +107,6 @@ func decodeZip(zr *zip.Reader) (*dollstate.DollState, error) {
 		return nil, fmt.Errorf("dollcard: soul.md: empty")
 	}
 
-	// 4. owner/owner.md — plain markdown, trimmed, non-empty.
-	ownerContent := strings.TrimSpace(string(files["owner/owner.md"]))
-	if ownerContent == "" {
-		return nil, fmt.Errorf("dollcard: owner/owner.md: empty")
-	}
-
 	// Build DollState with required fields.
 	state := dollstate.NewDollState()
 	state.Identity = dollstate.Identity{
@@ -125,8 +118,10 @@ func decodeZip(zr *zip.Reader) (*dollstate.DollState, error) {
 		Revision: 1,
 		Content:  soulContent,
 	}
-	state.Owner = dollstate.Owner{
-		Content: ownerContent,
+	if ownerContent := strings.TrimSpace(string(files["owner/owner.md"])); ownerContent != "" {
+		state.Provenance = append(state.Provenance, dollstate.Provenance{
+			Kind: "legacy_owner", Source: "dollcard-v1:owner/owner.md", Content: ownerContent,
+		})
 	}
 
 	// 5. self/self.json — optional structured Self.

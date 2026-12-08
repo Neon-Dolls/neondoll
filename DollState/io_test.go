@@ -11,7 +11,6 @@ func TestSaveLoadDollState(t *testing.T) {
 	s := NewDollState()
 	s.Identity = Identity{DollID: "doll-001", CanonicalName: "TestDoll"}
 	s.Soul = Soul{Revision: 1, Content: "A test doll."}
-	s.Owner = Owner{OwnerID: "user-42", Name: "Zero"}
 
 	path, err := SaveState(dir, &s)
 	if err != nil {

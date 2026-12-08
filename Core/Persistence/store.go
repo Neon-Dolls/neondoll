@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/DollState"
@@ -37,7 +38,8 @@ type Store interface {
 
 // store is the SQLite implementation of Store.
 type store struct {
-	db *sql.DB
+	db          *sql.DB
+	peerWriteMu sync.Mutex
 }
 
 // NewStore opens (or creates) a SQLite database at dbPath and returns a Store.
@@ -114,7 +116,7 @@ func createSchema(db *sql.DB) error {
 		version      INTEGER NOT NULL,
 		identity_json TEXT NOT NULL,
 		soul_json     TEXT NOT NULL,
-		owner_json    TEXT NOT NULL,
+		provenance_json TEXT NOT NULL DEFAULT '[]',
 		created_at   TEXT NOT NULL DEFAULT (datetime('now')),
 		updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
 	);
@@ -494,7 +496,7 @@ func createSchema(db *sql.DB) error {
 		CREATE TABLE IF NOT EXISTS permission_requests (
 			request_id TEXT PRIMARY KEY,
 			doll_id TEXT NOT NULL,
-			owner_id TEXT NOT NULL,
+			recipient_peer_id TEXT NOT NULL,
 			origin TEXT NOT NULL,
 			action TEXT NOT NULL DEFAULT '',
 			question TEXT NOT NULL DEFAULT '',
@@ -585,9 +587,9 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if err != nil {
 		return fmt.Errorf("%w: soul: %v", ErrCannotSave, err)
 	}
-	ownerJSON, err := json.Marshal(state.Owner)
+	provenanceJSON, err := json.Marshal(state.Provenance)
 	if err != nil {
-		return fmt.Errorf("%w: owner: %v", ErrCannotSave, err)
+		return fmt.Errorf("%w: provenance: %v", ErrCannotSave, err)
 	}
 	selfJSON, err := json.Marshal(state.Self)
 	if err != nil {
@@ -658,19 +660,19 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, owner_json, self_json, drives_json, goals_json, intentions_json, created_at, updated_at)
+		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(doll_id) DO UPDATE SET
 			version=excluded.version,
 			identity_json=excluded.identity_json,
 			soul_json=excluded.soul_json,
-			owner_json=excluded.owner_json,
+			provenance_json=excluded.provenance_json,
 			drives_json=excluded.drives_json,
 			goals_json=excluded.goals_json,
 			intentions_json=excluded.intentions_json,
 			updated_at=excluded.updated_at`,
 		state.Identity.DollID, state.Version,
-		string(identityJSON), string(soulJSON), string(ownerJSON), string(selfJSON),
+		string(identityJSON), string(soulJSON), string(provenanceJSON), string(selfJSON),
 		drivesStr, goalsStr, intentionsStr,
 		now, now,
 	)
@@ -707,16 +709,16 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	}
 
 	var (
-		version                           int
-		identityJSON, soulJSON, ownerJSON string
-		selfJSON                          string
-		drivesJSON, goalsJSON             string
-		intentionsJSON                    string
+		version                                int
+		identityJSON, soulJSON, provenanceJSON string
+		selfJSON                               string
+		drivesJSON, goalsJSON                  string
+		intentionsJSON                         string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT version, identity_json, soul_json, owner_json, self_json, drives_json, goals_json, intentions_json
+		`SELECT version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json
 		 FROM dolls WHERE doll_id = ?`, dollID,
-	).Scan(&version, &identityJSON, &soulJSON, &ownerJSON, &selfJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
+	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
 	if err == sql.ErrNoRows {
 		return nil, ErrDollNotFound
 	}
@@ -733,8 +735,10 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	if err := json.Unmarshal([]byte(soulJSON), &state.Soul); err != nil {
 		return nil, fmt.Errorf("%w: soul: %v", ErrCannotDecode, err)
 	}
-	if err := json.Unmarshal([]byte(ownerJSON), &state.Owner); err != nil {
-		return nil, fmt.Errorf("%w: owner: %v", ErrCannotDecode, err)
+	if provenanceJSON != "[]" {
+		if err := json.Unmarshal([]byte(provenanceJSON), &state.Provenance); err != nil {
+			return nil, fmt.Errorf("%w: provenance: %v", ErrCannotDecode, err)
+		}
 	}
 
 	// Load Self — normal empty-object to empty struct.

@@ -271,7 +271,6 @@ func cognitionDollState() *dollstate.DollState {
 	return &dollstate.DollState{
 		Identity: dollstate.Identity{DollID: "doll-1", CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Revision: 1, Content: "Curious and kind."},
-		Owner:    dollstate.Owner{OwnerID: "owner-1", Name: "Owner"},
 		Drives: dollstate.Drives{Items: []dollstate.DriveItem{{
 			ID: "drive-1", Name: "Understand",
 		}}},

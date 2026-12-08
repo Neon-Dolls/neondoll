@@ -83,15 +83,15 @@ func (s *store) CreatePeerBinding(ctx context.Context, dollID string, binding pe
 	if binding.Validate() != nil || strings.TrimSpace(dollID) == "" {
 		return peer.ErrInvalidIdentity
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	write, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err = insertPeerBinding(ctx, tx, dollID, binding); err != nil {
+	defer write.rollback(context.Background())
+	if err = insertPeerBinding(ctx, write.conn, dollID, binding); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return write.commit(ctx)
 }
 
 type peerSQLExecutor interface {

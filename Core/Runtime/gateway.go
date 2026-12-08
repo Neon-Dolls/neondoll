@@ -115,7 +115,7 @@ func NewGatewayRuntime(
 func (r *GatewayRuntime) replay(ctx context.Context) error {
 	r.replayMu.Lock()
 	defer r.replayMu.Unlock()
-	if _, err := r.events.ReplayPending(ctx); err != nil {
+	if _, err := r.events.ReplayPendingNonPermission(ctx); err != nil {
 		return err
 	}
 	pending, err := r.permissions.ListPending(ctx)
@@ -124,7 +124,7 @@ func (r *GatewayRuntime) replay(ctx context.Context) error {
 	}
 	for _, request := range pending {
 		delivery, presentErr := r.bridge.Present(ctx, request.ID)
-		if presentErr != nil && delivery == nil && !errors.Is(presentErr, sessionevent.ErrRecipientUnavailable) {
+		if presentErr != nil && delivery == nil && !errors.Is(presentErr, sessionevent.ErrRecipientUnavailable) && !errors.Is(presentErr, permissionrequest.ErrUnauthorized) {
 			return presentErr
 		}
 	}

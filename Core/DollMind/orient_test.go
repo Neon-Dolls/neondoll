@@ -45,7 +45,6 @@ func TestBuildOrientPrompt_IncludesState(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious little AI girl."},
-		Owner:    dollstate.Owner{Name: "Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{ID: "d1", Name: "Learn", Description: "Always explore new things"},
@@ -59,7 +58,7 @@ func TestBuildOrientPrompt_IncludesState(t *testing.T) {
 	}
 	prompt := buildOrientPrompt(state, events.TypeMessage, "Hello there")
 
-	wants := []string{"Spark", "A curious little AI girl", "Zero", "Learn", "Phase 2", "ORIENTATION", "Hello there"}
+	wants := []string{"Spark", "A curious little AI girl", "Learn", "Phase 2", "ORIENTATION", "Hello there"}
 	for _, w := range wants {
 		if !strings.Contains(prompt, w) {
 			t.Errorf("expected prompt to contain %q", w)
@@ -220,7 +219,6 @@ func TestOrient_ContextIncludesState(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious AI."},
-		Owner:    dollstate.Owner{Name: "Master Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{
@@ -256,7 +254,7 @@ func TestOrient_ContextIncludesState(t *testing.T) {
 	}
 	sysMsg := provider.lastReq.Messages[0].Content
 	for _, want := range []string{
-		"Spark", "A curious AI", "Master Zero",
+		"Spark", "A curious AI",
 		"maintain continuity",
 		"prove goal continuity across persistence restart",
 		"Spark must maintain her identity, drives, and goals",
@@ -321,7 +319,6 @@ func TestBuildOrientPrompt_InternalWakeContext(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious little AI girl."},
-		Owner:    dollstate.Owner{Name: "Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{ID: "d1", Name: "Learn", Description: "Always explore new things"},

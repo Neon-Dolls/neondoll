@@ -38,7 +38,6 @@ type ToolExecutor struct {
 	preferences         map[body.BodyID]int
 	ownerPolicy         bodyresolver.OwnerPolicy
 	requests            *permissionrequest.Manager
-	ownerID             string
 	approvalTTL         time.Duration
 	notifier            PermissionResolutionNotifier
 	communication       communication.Sender
@@ -77,10 +76,9 @@ func WithBodyOwnerPolicy(policy bodyresolver.OwnerPolicy) ToolExecutorOption {
 	return func(executor *ToolExecutor) { executor.ownerPolicy = policy }
 }
 
-func WithPermissionRequests(requests *permissionrequest.Manager, ownerID string, ttl time.Duration) ToolExecutorOption {
+func WithPermissionRequests(requests *permissionrequest.Manager, ttl time.Duration) ToolExecutorOption {
 	return func(executor *ToolExecutor) {
 		executor.requests = requests
-		executor.ownerID = strings.TrimSpace(ownerID)
 		executor.approvalTTL = ttl
 	}
 }
@@ -453,7 +451,7 @@ func (executor *ToolExecutor) sendCommunication(ctx context.Context, correlation
 }
 
 func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, decision actionpolicy.Result) inference.ToolResult {
-	authorityID := executor.ownerID
+	authorityID := ""
 	if executor.peers != nil {
 		if primary, err := executor.peers.Primary(ctx); err == nil {
 			authorityID = string(primary.PeerID)
@@ -475,7 +473,7 @@ func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation c
 		question = "May I execute " + tool.CapabilityID + "/" + tool.OperationID + "?"
 	}
 	request, err := executor.requests.Create(ctx, permissionrequest.CreateRequest{
-		DollID: executor.dollID, OwnerID: authorityID, Origin: permissionrequest.OriginPolicyRequired,
+		DollID: executor.dollID, RecipientPeerID: authorityID, Origin: permissionrequest.OriginPolicyRequired,
 		Action: tool.Name, Question: question, Capability: tool.CapabilityID, Operation: tool.OperationID,
 		Arguments: arguments, ExpiresAt: time.Now().Add(ttl),
 		Correlation: permissionrequest.Correlation{CognitiveRunID: correlation.CognitiveRunID, SessionID: string(correlation.SessionID), TurnID: string(correlation.TurnID), ToolCallID: call.ID, IntentionID: correlation.IntentionID},
@@ -489,7 +487,7 @@ func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation c
 }
 
 // HandlePermissionResolution is the durable continuation boundary invoked by
-// authenticated Owner decisions. The claim is persisted before dispatch, so
+// authenticated Primary Peer decisions. The claim is persisted before dispatch, so
 // replayed decisions and restarts cannot execute the action twice.
 func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, request *permissionrequest.Request) error {
 	if request == nil || executor.requests == nil {
@@ -509,7 +507,7 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 		return err
 	}
 	if claimed.Status == permissionrequest.StatusDenied {
-		outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "owner_denied", Error: "Owner denied the requested action"}
+		outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "primary_denied", Error: "Primary Peer denied the requested action"}
 		completed, completeErr := executor.requests.CompleteContinuation(ctx, claimed.ID, outcome)
 		if completeErr != nil {
 			return completeErr

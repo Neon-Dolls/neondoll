@@ -325,14 +325,14 @@ func TestM67_ShutdownDuringRecovery(t *testing.T) {
 // TestM67_RecoveryRetry verifies that the supervisor retries recovery
 // when the recovery path becomes available during the backoff window.
 //
-// 1. Relay infrastructure starts but route is NOT open.
-// 2. Body establishes a direct-UDP tunnel to Core A.
-// 3. Supervisor starts observing.
-// 4. Core A is killed → loss detected → first recovery attempt fails
-//    (relay route not registered).
-// 5. During backoff: route is opened and Core B is started on the relay.
-// 6. Supervisor retries → recovery succeeds via relay WSS.
-// 7. Identity, handshake, and bidirectional traffic are verified.
+//  1. Relay infrastructure starts but route is NOT open.
+//  2. Body establishes a direct-UDP tunnel to Core A.
+//  3. Supervisor starts observing.
+//  4. Core A is killed → loss detected → first recovery attempt fails
+//     (relay route not registered).
+//  5. During backoff: route is opened and Core B is started on the relay.
+//  6. Supervisor retries → recovery succeeds via relay WSS.
+//  7. Identity, handshake, and bidirectional traffic are verified.
 func TestM67_RecoveryRetry(t *testing.T) {
 	ctx := context.Background()
 	log := testLogger(t)
@@ -1044,7 +1044,7 @@ func TestM67_LossDuringDiscovery(t *testing.T) {
 	// triggering discovery cancellation and recovery re-entry.
 	// Both paths are now dead, so recovery will fail and retry.
 	lossDeadline := time.Now().Add(10 * time.Second)
-	
+
 	for {
 		// Give the supervisor time to detect loss, cancel discovery,
 		// re-enter recovery, and retry (which fails since both paths are dead).

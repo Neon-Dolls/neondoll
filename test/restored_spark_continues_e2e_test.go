@@ -57,7 +57,6 @@ func TestRestoredSparkContinues(t *testing.T) {
 		Identity: dollstate.Identity{DollID: dollID, CanonicalName: canonicalName},
 		Soul:     dollstate.Soul{Content: "You are Spark, a resilient AI."},
 		Self:     dollstate.Self{DisplayName: "Spark", Pronouns: "she/her", Tagline: "A little spark that continues~"},
-		Owner:    dollstate.Owner{Content: "Zero is my Master."},
 		Intentions: dollstate.Intentions{
 			Items: []dollstate.IntentionItem{{
 				ID:          wantIntID,
