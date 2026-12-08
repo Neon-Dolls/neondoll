@@ -2,6 +2,8 @@ package cognitiveexecution_test
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,10 +45,11 @@ func (tools *recordingTools) Tools() []inference.Tool {
 }
 
 func TestExecuteBlocksBatchSecretBeforeEarlierSideEffect(t *testing.T) {
+	secret := `quo"te\slash`
 	provider := &scriptedProvider{responses: []*inference.Response{
 		{ToolCalls: []inference.ToolCall{
-			{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": "retain batch-secret"}},
-			{ID: "decision", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": "batch-secret"}},
+			{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": map[string]any{"nested": []any{"retain " + secret}}}},
+			{ID: "decision", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": secret}},
 		}},
 		{Content: "done"},
 	}}
@@ -67,6 +70,13 @@ func TestExecuteBlocksBatchSecretBeforeEarlierSideEffect(t *testing.T) {
 	}
 	if result.Exchanges[0].Result.Error == nil || result.Exchanges[0].Result.Error.Code != "sensitive_value_side_effect_blocked" {
 		t.Fatalf("remember result=%+v", result.Exchanges[0].Result)
+	}
+	encoded, err := json.Marshal(result.Exchanges[0].Call.Arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), `quo\"te\\slash`) {
+		t.Fatalf("secret retained in exchange: %s", encoded)
 	}
 }
 

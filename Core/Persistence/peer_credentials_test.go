@@ -110,6 +110,36 @@ func TestTOTPAuthenticatedDecisionAndMutationReplay(t *testing.T) {
 		t.Fatalf("reused TOTP=%v", err)
 	}
 }
+
+func TestTOTPSeedCannotResetReplayStateAcrossReplacement(t *testing.T) {
+	seed := "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+	store, service, ctx, id, now, _ := credentialFixture(t, peer.CredentialTOTP, seed)
+	defer store.Close()
+	code := totpCode(seed, now)
+	passphrase, err := service.EnrollCredentialAuthenticated(ctx, peer.CredentialPassphrase, "replacement proof passphrase", code, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := service.Credentials(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var totpID string
+	for _, value := range credentials {
+		if value.Method == peer.CredentialTOTP {
+			totpID = value.CredentialID
+		}
+	}
+	if totpID == "" || passphrase.CredentialID == "" {
+		t.Fatalf("credentials=%+v", credentials)
+	}
+	if _, err = service.EnrollCredentialAuthenticated(ctx, peer.CredentialTOTP, seed, "replacement proof passphrase", totpID); !errors.Is(err, peer.ErrCredentialReplay) {
+		t.Fatalf("same seed replacement=%v", err)
+	}
+	if _, err = service.ExecutePrimaryDecisionAuthenticated(ctx, peer.OperationPrimaryEstablish, "", "", code); !errors.Is(err, peer.ErrCredentialReplay) {
+		t.Fatalf("accepted code became reusable=%v", err)
+	}
+}
 func TestCredentialChangesRequireProofAndKeepLastActive(t *testing.T) {
 	store, service, ctx, id, _, _ := credentialFixture(t, peer.CredentialPassphrase, "first sufficiently long secret")
 	defer store.Close()

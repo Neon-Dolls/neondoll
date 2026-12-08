@@ -183,7 +183,8 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 				return nil, fmt.Errorf("cognitive execution: tool call limit (%d) exceeded", limit)
 			}
 			var result inference.ToolResult
-			if ToolCallLeaksSensitiveValue(call, toolMap[call.Name], batchSensitive) {
+			retainedCall, leaks := SanitizeToolCallSecrets(call, toolMap[call.Name], batchSensitive)
+			if leaks {
 				result = inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultFailure, Error: &inference.ToolError{Code: "sensitive_value_side_effect_blocked", Message: "recognized credential value cannot be retained or dispatched through another tool argument"}}
 			} else if correlated, ok := request.ToolExecutor.(CorrelatedToolExecutor); ok {
 				result = correlated.ExecuteCorrelatedCall(ctx, ToolCorrelation{
@@ -195,8 +196,7 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 				result = request.ToolExecutor.ExecuteCall(ctx, call, toolMap[call.Name])
 			}
 			sensitiveValues = append(sensitiveValues, SensitiveToolValues(call, toolMap[call.Name])...)
-			call = RedactSensitiveToolCall(call, toolMap[call.Name])
-			exchanges = append(exchanges, ToolExchange{Call: call, Result: result, Required: true})
+			exchanges = append(exchanges, ToolExchange{Call: retainedCall, Result: result, Required: true})
 		}
 	}
 }
@@ -204,18 +204,64 @@ func Execute(ctx context.Context, request Request) (*Result, error) {
 // ToolCallLeaksSensitiveValue reports whether a recognized batch secret is
 // present outside this tool's explicitly sensitive fields.
 func ToolCallLeaksSensitiveValue(call inference.ToolCall, tool *inference.Tool, sensitiveValues []string) bool {
-	redacted := RedactSensitiveToolCall(call, tool)
-	encoded, err := json.Marshal(redacted.Arguments)
-	if err != nil {
-		return true
+	_, leaks := SanitizeToolCallSecrets(call, tool, sensitiveValues)
+	return leaks
+}
+
+// SanitizeToolCallSecrets inspects decoded argument values rather than their
+// JSON encoding. Declared sensitive fields are allowed and redacted. Copies in
+// any other nested value are blocked and replaced before exchange retention.
+func SanitizeToolCallSecrets(call inference.ToolCall, tool *inference.Tool, sensitiveValues []string) (inference.ToolCall, bool) {
+	properties := map[string]any{}
+	if tool != nil {
+		properties, _ = tool.InputSchema["properties"].(map[string]any)
 	}
-	text := string(encoded)
-	for _, sensitive := range sensitiveValues {
-		if sensitive != "" && strings.Contains(text, sensitive) {
-			return true
+	copyArgs := make(map[string]any, len(call.Arguments))
+	leaks := false
+	for key, value := range call.Arguments {
+		property, _ := properties[key].(map[string]any)
+		declared, _ := property["x-sensitive"].(bool)
+		if declared {
+			copyArgs[key] = "[REDACTED]"
+			continue
 		}
+		copyArgs[key], declared = sanitizeDecodedValue(value, sensitiveValues)
+		leaks = leaks || declared
 	}
-	return false
+	call.Arguments = copyArgs
+	return call, leaks
+}
+
+func sanitizeDecodedValue(value any, sensitiveValues []string) (any, bool) {
+	switch decoded := value.(type) {
+	case string:
+		result, found := decoded, false
+		for _, sensitive := range sensitiveValues {
+			if sensitive != "" && strings.Contains(result, sensitive) {
+				result = strings.ReplaceAll(result, sensitive, "[REDACTED CREDENTIAL]")
+				found = true
+			}
+		}
+		return result, found
+	case []any:
+		result, found := make([]any, len(decoded)), false
+		for index := range decoded {
+			var nested bool
+			result[index], nested = sanitizeDecodedValue(decoded[index], sensitiveValues)
+			found = found || nested
+		}
+		return result, found
+	case map[string]any:
+		result, found := make(map[string]any, len(decoded)), false
+		for key, item := range decoded {
+			var nested bool
+			result[key], nested = sanitizeDecodedValue(item, sensitiveValues)
+			found = found || nested
+		}
+		return result, found
+	default:
+		return value, false
+	}
 }
 
 func SensitiveToolValues(call inference.ToolCall, tool *inference.Tool) []string {

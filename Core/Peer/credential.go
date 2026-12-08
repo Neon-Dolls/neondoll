@@ -2,6 +2,8 @@ package peer
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -35,6 +37,7 @@ type PeerCredential struct {
 	PeerID       ID               `json:"peer_id"`
 	Method       CredentialMethod `json:"method"`
 	Secret       []byte           `json:"-"` // Argon2 encoding or encrypted TOTP seed.
+	Fingerprint  []byte           `json:"-"` // Keyed identity for replay-safe TOTP reenrollment checks.
 	CreatedAt    time.Time        `json:"created_at"`
 	RevokedAt    *time.Time       `json:"revoked_at,omitempty"`
 	LastTOTPStep int64            `json:"last_totp_step,omitempty"`
@@ -109,6 +112,7 @@ func (s *Service) EnrollCredentialAuthenticated(ctx context.Context, method Cred
 		var seed []byte
 		seed, err = NormalizeTOTPSecret(value)
 		if err == nil {
+			next.Fingerprint = totpFingerprint(s.credentialKey, seed)
 			next.Secret, err = sealCredential(s.credentialKey, seed)
 		}
 	default:
@@ -128,6 +132,13 @@ func (s *Service) EnrollCredentialAuthenticated(ctx context.Context, method Cred
 	result, err := s.store.(credentialStore).MutatePeerCredential(ctx, s.dollID, mutation)
 	result.Secret = nil
 	return result, err
+}
+
+func totpFingerprint(key, seed []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte("neondoll-peer-totp-seed-v1\x00"))
+	_, _ = mac.Write(seed)
+	return mac.Sum(nil)
 }
 
 func (s *Service) Credentials(ctx context.Context, id ID) ([]PeerCredential, error) {

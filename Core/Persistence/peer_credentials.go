@@ -47,7 +47,16 @@ func (s *store) MutatePeerCredential(ctx context.Context, dollID string, m peer.
 		if m.Add.PeerID != m.PeerID || m.Add.CredentialID == "" || len(m.Add.Secret) == 0 {
 			return result, peer.ErrInvalidCredential
 		}
-		if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_credentials(doll_id,credential_id,peer_id,method,secret,created_at,last_totp_step) VALUES(?,?,?,?,?,?,0)`, dollID, m.Add.CredentialID, m.PeerID, m.Add.Method, m.Add.Secret, m.Add.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+		if m.Add.Method == peer.CredentialTOTP {
+			var duplicates int
+			if len(m.Add.Fingerprint) == 0 || w.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM peer_credentials WHERE doll_id=? AND peer_id=? AND method='totp' AND fingerprint=?`, dollID, m.PeerID, m.Add.Fingerprint).Scan(&duplicates) != nil || duplicates != 0 {
+				return result, peer.ErrCredentialReplay
+			}
+		}
+		if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_credentials(doll_id,credential_id,peer_id,method,secret,created_at,last_totp_step,fingerprint) VALUES(?,?,?,?,?,?,0,?)`, dollID, m.Add.CredentialID, m.PeerID, m.Add.Method, m.Add.Secret, m.Add.CreatedAt.UTC().Format(time.RFC3339Nano), m.Add.Fingerprint); err != nil {
+			if m.Add.Method == peer.CredentialTOTP {
+				return result, peer.ErrCredentialReplay
+			}
 			return result, err
 		}
 		result = *m.Add
@@ -201,7 +210,7 @@ func (s *store) LoadPeerCredential(ctx context.Context, dollID, id string) (peer
 	var v peer.PeerCredential
 	var created string
 	var revoked sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT credential_id,peer_id,method,secret,created_at,revoked_at,last_totp_step FROM peer_credentials WHERE doll_id=? AND credential_id=?`, dollID, id).Scan(&v.CredentialID, &v.PeerID, &v.Method, &v.Secret, &created, &revoked, &v.LastTOTPStep)
+	err := s.db.QueryRowContext(ctx, `SELECT credential_id,peer_id,method,secret,created_at,revoked_at,last_totp_step,fingerprint FROM peer_credentials WHERE doll_id=? AND credential_id=?`, dollID, id).Scan(&v.CredentialID, &v.PeerID, &v.Method, &v.Secret, &created, &revoked, &v.LastTOTPStep, &v.Fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, peer.ErrIdentityNotFound
 	}

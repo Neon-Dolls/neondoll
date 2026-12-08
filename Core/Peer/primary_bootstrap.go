@@ -78,6 +78,7 @@ func (s *Service) BootstrapPrimary(ctx context.Context, r BootstrapPrimaryReques
 		var seed []byte
 		seed, err = NormalizeTOTPSecret(r.TOTPSecret)
 		if err == nil {
+			credential.Fingerprint = totpFingerprint(s.credentialKey, seed)
 			credential.Secret, err = sealCredential(s.credentialKey, seed)
 		}
 	}

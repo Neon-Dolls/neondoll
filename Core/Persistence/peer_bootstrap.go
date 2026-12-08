@@ -50,7 +50,7 @@ func (s *store) BootstrapPrimary(ctx context.Context, dollID string, identity *p
 			return peer.PrimaryState{}, peer.ErrRelationshipEnded
 		}
 	}
-	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_credentials(doll_id,credential_id,peer_id,method,secret,created_at,last_totp_step) VALUES(?,?,?,?,?,?,0)`, dollID, credential.CredentialID, peerID, credential.Method, credential.Secret, credential.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_credentials(doll_id,credential_id,peer_id,method,secret,created_at,last_totp_step,fingerprint) VALUES(?,?,?,?,?,?,0,?)`, dollID, credential.CredentialID, peerID, credential.Method, credential.Secret, credential.CreatedAt.Format(time.RFC3339Nano), credential.Fingerprint); err != nil {
 		return peer.PrimaryState{}, err
 	}
 	state, err := applyPrimaryEventConn(ctx, w.conn, dollID, event, "")

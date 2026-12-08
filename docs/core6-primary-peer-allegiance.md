@@ -71,6 +71,9 @@ RFC 6238's interoperable 30-second, six-digit HMAC-SHA-1 profile with a one-step
 clock window. TOTP seeds are AES-256-GCM encrypted with an installation key in
 the configured secrets directory. Verification is rate limited after five
 failures, and an accepted TOTP time step cannot be reused.
+Core stores a keyed fingerprint of each enrolled TOTP seed and rejects
+reenrollment of the same seed, including after replacement or revocation, so
+credential replacement cannot reset replay protection.
 
 The first credential enrollment is explicit. Once any active credential
 exists, adding or replacing a credential and revoking a credential requires
@@ -86,6 +89,10 @@ submitted credentials. A policy decision that would require durable approval
 fails closed before an approval request containing a secret is created. The
 transport and the inference provider may already have observed conversational
 input; this remains the accepted Core 6 confidentiality limitation.
+Before dispatching a model-produced tool batch, Core inspects decoded nested
+arguments for every recognized credential in that batch. Copies outside the
+declared credential fields are blocked before side effects and redacted from
+the retained exchange, including values containing JSON quotes or backslashes.
 
 For establishment, release grant, and transfer, one ordinary authenticated
 message may carry the explicit operation, target, expected current event, and
