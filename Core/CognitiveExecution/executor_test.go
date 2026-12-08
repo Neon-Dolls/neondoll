@@ -2,6 +2,8 @@ package cognitiveexecution_test
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +36,131 @@ func (tools *recordingTools) ExecuteCorrelatedCall(_ context.Context, correlatio
 }
 
 func (tools *recordingTools) Tools() []inference.Tool {
-	return []inference.Tool{{Name: "runtime.info__read"}, {Name: "runtime.info__list"}}
+	return []inference.Tool{
+		{Name: "runtime.info__read"},
+		{Name: "runtime.info__list"},
+		{Name: "core.peers__primary_decision", InputSchema: map[string]any{"properties": map[string]any{"credential": map[string]any{"x-sensitive": true}}}},
+		{Name: "core.memory__remember", InputSchema: map[string]any{"properties": map[string]any{"content": map[string]any{"type": "string"}}}},
+	}
+}
+
+func TestExecuteBlocksBatchSecretBeforeEarlierSideEffect(t *testing.T) {
+	secret := `quo"te\slash`
+	provider := &scriptedProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{
+			{ID: "remember", Name: "core.memory__remember", Arguments: map[string]any{"content": map[string]any{"nested": []any{"retain " + secret}}}},
+			{ID: "decision", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": secret}},
+		}},
+		{Content: "done"},
+	}}
+	tools := &recordingTools{}
+	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{
+		Provider:           provider,
+		ModelConfiguration: config.ModelConfiguration{Name: "interaction", Provider: "test", Model: "test", Endpoint: "http://test.invalid", Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}},
+		Purpose:            inference.PurposeRespond, ToolExecutor: tools,
+		BuildContext: func(_ context.Context, _ cognitiveexecution.ContextState) ([]inference.Message, error) {
+			return []inference.Message{{Role: "system", Content: "test"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools.calls) != 1 || tools.calls[0].ID != "decision" {
+		t.Fatalf("dispatched=%+v", tools.calls)
+	}
+	if result.Exchanges[0].Result.Error == nil || result.Exchanges[0].Result.Error.Code != "sensitive_value_side_effect_blocked" {
+		t.Fatalf("remember result=%+v", result.Exchanges[0].Result)
+	}
+	encoded, err := json.Marshal(result.Exchanges[0].Call.Arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), `quo\"te\\slash`) {
+		t.Fatalf("secret retained in exchange: %s", encoded)
+	}
+}
+
+func TestExecuteBlocksCredentialCopiedIntoObjectKey(t *testing.T) {
+	secret := `key"secret\value`
+	result, calls := executeSensitiveBatch(t, secret, map[string]any{"content": map[string]any{"nested": map[string]any{secret: "value"}}})
+	assertBlockedExchangeOmitted(t, result, calls, secret)
+}
+
+func TestExecuteBlocksNumericTOTPCopy(t *testing.T) {
+	secret := "012345"
+	result, calls := executeSensitiveBatch(t, secret, map[string]any{"content": map[string]any{"totp": float64(12345)}})
+	assertBlockedExchangeOmitted(t, result, calls, secret)
+}
+
+func executeSensitiveBatch(t *testing.T, secret string, blockedArguments map[string]any) (*cognitiveexecution.Result, []inference.ToolCall) {
+	t.Helper()
+	provider := &scriptedProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{
+			{ID: "blocked", Name: "core.memory__remember", Arguments: blockedArguments},
+			{ID: "credential", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": secret}},
+		}},
+		{Content: "done"},
+	}}
+	tools := &recordingTools{}
+	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{
+		Provider:           provider,
+		ModelConfiguration: config.ModelConfiguration{Name: "interaction", Provider: "test", Model: "test", Endpoint: "http://test.invalid", Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}},
+		Purpose:            inference.PurposeRespond, ToolExecutor: tools,
+		BuildContext: func(_ context.Context, _ cognitiveexecution.ContextState) ([]inference.Message, error) {
+			return []inference.Message{{Role: "system", Content: "test"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result, tools.calls
+}
+
+func assertBlockedExchangeOmitted(t *testing.T, result *cognitiveexecution.Result, calls []inference.ToolCall, secret string) {
+	t.Helper()
+	for _, call := range calls {
+		if call.ID == "blocked" {
+			t.Fatalf("blocked call dispatched: %+v", calls)
+		}
+	}
+	if result.Exchanges[0].Result.Error == nil || result.Exchanges[0].Result.Error.Code != "sensitive_value_side_effect_blocked" {
+		t.Fatalf("result=%+v", result.Exchanges[0].Result)
+	}
+	if len(result.Exchanges[0].Call.Arguments) != 0 {
+		t.Fatalf("blocked arguments retained: %+v", result.Exchanges[0].Call.Arguments)
+	}
+	encoded, err := json.Marshal(result.Exchanges[0].Call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) {
+		t.Fatalf("secret retained: %s", encoded)
+	}
+}
+
+func TestExecuteRedactsAssistantCredentialEcho(t *testing.T) {
+	provider := &scriptedProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "confirm", Name: "core.peers__primary_decision", Arguments: map[string]any{"credential": "do-not-retain-this"}}}},
+		{Content: "I used do-not-retain-this to confirm the decision."},
+	}}
+	result, err := cognitiveexecution.Execute(context.Background(), cognitiveexecution.Request{
+		Provider:           provider,
+		ModelConfiguration: config.ModelConfiguration{Name: "interaction", Provider: "test", Model: "test", Endpoint: "http://test.invalid", Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}},
+		Purpose:            inference.PurposeRespond,
+		ToolExecutor:       &recordingTools{},
+		BuildContext: func(_ context.Context, _ cognitiveexecution.ContextState) ([]inference.Message, error) {
+			return []inference.Message{{Role: "system", Content: "test"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Response.Content != "I used [REDACTED CREDENTIAL] to confirm the decision." {
+		t.Fatalf("content=%q", result.Response.Content)
+	}
+	if got := result.Exchanges[0].Call.Arguments["credential"]; got != "[REDACTED]" {
+		t.Fatalf("exchange credential=%v", got)
+	}
 }
 
 func (tools *recordingTools) ExecuteCall(_ context.Context, call inference.ToolCall, _ *inference.Tool) inference.ToolResult {

@@ -103,6 +103,7 @@ func (e PrimaryEvent) ValidateRepresentation(representation PrimaryRepresentatio
 		if e.ActorKind != ActorPeer || representation == nil || !representation.AuthorizesPrimaryActor(e.ActorPeerID, e.PeerID, e.Type) || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
 		}
+		return RequireAssurance(e.Assurance, OperationRoutineConversation)
 	case PrimaryReleaseRequest:
 		if e.ActorKind != ActorDoll || e.TargetPeerID != "" {
 			return ErrInvalidRelationship
@@ -124,10 +125,11 @@ func (e PrimaryEvent) ValidateRepresentation(representation PrimaryRepresentatio
 }
 
 type PrimaryState struct {
-	PeerID           ID     `json:"peer_id,omitempty"`
-	ReleaseRequested bool   `json:"release_requested"`
-	LastEventID      string `json:"last_event_id,omitempty"`
-	Revision         uint64 `json:"revision"`
+	PeerID                ID     `json:"peer_id,omitempty"`
+	ReleaseRequested      bool   `json:"release_requested"`
+	ReleaseRequestEventID string `json:"release_request_event_id,omitempty"`
+	LastEventID           string `json:"last_event_id,omitempty"`
+	Revision              uint64 `json:"revision"`
 }
 
 // ReplayPrimary deterministically reconstructs the one Primary Peer state.
@@ -171,7 +173,7 @@ func ReplayPrimary(events []PrimaryEvent) (PrimaryState, error) {
 			if state.PeerID != event.PeerID || state.ReleaseRequested {
 				return PrimaryState{}, fmt.Errorf("%w: release request for non-primary", ErrInvalidRelationship)
 			}
-			state.ReleaseRequested, state.LastEventID = true, event.EventID
+			state.ReleaseRequested, state.ReleaseRequestEventID, state.LastEventID = true, event.EventID, event.EventID
 		case PrimaryReleaseGrant:
 			if state.PeerID != event.PeerID || !state.ReleaseRequested {
 				return PrimaryState{}, fmt.Errorf("%w: unauthorized release", ErrInvalidRelationship)

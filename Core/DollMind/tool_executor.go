@@ -208,7 +208,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.peers != nil {
-		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool())
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -303,6 +303,9 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		return failureResult(call.ID, "action_denied", decision.Message)
 	case actionpolicy.DecisionRequireApproval:
 		if !approved {
+			if len(cognitiveexecution.SensitiveToolValues(call, tool)) > 0 {
+				return failureResult(call.ID, "approval_unavailable_for_secret", "credential-bearing operations cannot be serialized into approval requests")
+			}
 			return executor.requestApproval(ctx, correlation, call, tool, decision)
 		}
 	default:
@@ -450,7 +453,13 @@ func (executor *ToolExecutor) sendCommunication(ctx context.Context, correlation
 }
 
 func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, decision actionpolicy.Result) inference.ToolResult {
-	if executor.requests == nil || executor.ownerID == "" {
+	authorityID := executor.ownerID
+	if executor.peers != nil {
+		if primary, err := executor.peers.Primary(ctx); err == nil {
+			authorityID = string(primary.PeerID)
+		}
+	}
+	if executor.requests == nil || authorityID == "" {
 		return failureResult(call.ID, "approval_required", decision.Message)
 	}
 	arguments, err := json.Marshal(call.Arguments)
@@ -466,7 +475,7 @@ func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation c
 		question = "May I execute " + tool.CapabilityID + "/" + tool.OperationID + "?"
 	}
 	request, err := executor.requests.Create(ctx, permissionrequest.CreateRequest{
-		DollID: executor.dollID, OwnerID: executor.ownerID, Origin: permissionrequest.OriginPolicyRequired,
+		DollID: executor.dollID, OwnerID: authorityID, Origin: permissionrequest.OriginPolicyRequired,
 		Action: tool.Name, Question: question, Capability: tool.CapabilityID, Operation: tool.OperationID,
 		Arguments: arguments, ExpiresAt: time.Now().Add(ttl),
 		Correlation: permissionrequest.Correlation{CognitiveRunID: correlation.CognitiveRunID, SessionID: string(correlation.SessionID), TurnID: string(correlation.TurnID), ToolCallID: call.ID, IntentionID: correlation.IntentionID},

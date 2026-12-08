@@ -38,6 +38,17 @@ type Service struct {
 	clock                 func() time.Time
 	protected             map[ID]struct{}
 	maxRelationshipTokens int
+	credentialKey         []byte
+}
+
+func WithCredentialKey(key []byte) ServiceOption {
+	return func(service *Service) error {
+		if len(key) != 32 {
+			return ErrInvalidCredential
+		}
+		service.credentialKey = append([]byte(nil), key...)
+		return nil
+	}
 }
 
 func WithRelationshipMaxTokens(max int) ServiceOption {

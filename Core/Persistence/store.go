@@ -235,6 +235,24 @@ func createSchema(db *sql.DB) error {
 			last_event_at TEXT NOT NULL,
 			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 		);
+		CREATE TABLE IF NOT EXISTS peer_credentials (
+			doll_id TEXT NOT NULL, credential_id TEXT NOT NULL, peer_id TEXT NOT NULL,
+			method TEXT NOT NULL, secret BLOB NOT NULL, created_at TEXT NOT NULL,
+			revoked_at TEXT, last_totp_step INTEGER NOT NULL DEFAULT 0, fingerprint BLOB,
+			failed_attempts INTEGER NOT NULL DEFAULT 0, blocked_until TEXT,
+			PRIMARY KEY (doll_id, credential_id),
+			FOREIGN KEY (doll_id, peer_id) REFERENCES peer_identities(doll_id, peer_id)
+		);
+		CREATE INDEX IF NOT EXISTS peer_credentials_peer ON peer_credentials(doll_id, peer_id, revoked_at);
+		CREATE TABLE IF NOT EXISTS peer_verification_consumptions (
+			doll_id TEXT NOT NULL, nonce TEXT NOT NULL, credential_id TEXT NOT NULL,
+			operation TEXT NOT NULL, consumed_at TEXT NOT NULL,
+			PRIMARY KEY (doll_id, nonce)
+		);
+		CREATE TABLE IF NOT EXISTS peer_verification_limits (
+			doll_id TEXT NOT NULL, peer_id TEXT NOT NULL, failures INTEGER NOT NULL,
+			blocked_until TEXT, PRIMARY KEY(doll_id,peer_id)
+		);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)
@@ -245,6 +263,16 @@ func createSchema(db *sql.DB) error {
 		if _, columnErr = db.Exec(`ALTER TABLE peer_relationships ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 1`); columnErr != nil {
 			return fmt.Errorf("peer relationship state revision migration: %v", columnErr)
 		}
+	}
+	if exists, columnErr := columnExists(db, "peer_credentials", "fingerprint"); columnErr != nil {
+		return fmt.Errorf("peer credential fingerprint schema: %v", columnErr)
+	} else if !exists {
+		if _, alterErr := db.Exec(`ALTER TABLE peer_credentials ADD COLUMN fingerprint BLOB`); alterErr != nil {
+			return fmt.Errorf("peer credential fingerprint migration: %v", alterErr)
+		}
+	}
+	if _, indexErr := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS peer_credentials_totp_fingerprint ON peer_credentials(doll_id,peer_id,fingerprint) WHERE method='totp' AND fingerprint IS NOT NULL`); indexErr != nil {
+		return fmt.Errorf("peer credential fingerprint index: %v", indexErr)
 	}
 
 	// Core 4 M1: Network state table — Core-local persistent bookkeeping

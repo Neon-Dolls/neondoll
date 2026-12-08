@@ -8,6 +8,7 @@ import (
 
 	"github.com/Neon-Dolls/neondoll/Core/Enrollment"
 	"github.com/Neon-Dolls/neondoll/Core/Invitation"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/DollNetwork"
 )
@@ -61,10 +62,28 @@ type Service struct {
 	enrollment  *enrollment.Service
 	invitations *invitation.Service
 	boundary    *Boundary
+	peers       *peer.Service
 }
 
-func NewService(enrollments *enrollment.Service, invitations *invitation.Service, boundary *Boundary) *Service {
-	return &Service{enrollment: enrollments, invitations: invitations, boundary: boundary}
+func NewService(enrollments *enrollment.Service, invitations *invitation.Service, boundary *Boundary, peers ...*peer.Service) *Service {
+	s := &Service{enrollment: enrollments, invitations: invitations, boundary: boundary}
+	if len(peers) > 0 {
+		s.peers = peers[0]
+	}
+	return s
+}
+
+func (s *Service) BootstrapPrimary(ctx context.Context, request peer.BootstrapPrimaryRequest) (peer.BootstrapPrimaryResult, error) {
+	if s.peers == nil {
+		return peer.BootstrapPrimaryResult{}, peer.ErrInvalidCredential
+	}
+	return s.peers.BootstrapPrimary(s.boundary.authorize(ctx), request)
+}
+func (s *Service) BootstrapCandidates(ctx context.Context) ([]peer.TransportEvidence, error) {
+	if s.peers == nil {
+		return nil, peer.ErrInvalidCredential
+	}
+	return s.peers.Evidence(s.boundary.authorize(ctx))
 }
 
 func (s *Service) ListPending(ctx context.Context) ([]*enrollment.PendingEnrollment, error) {

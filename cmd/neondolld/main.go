@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -248,10 +247,12 @@ func run() int {
 		log.Error("store does not implement Peer identity Store")
 		return 1
 	}
-	peerOptions := []peer.ServiceOption{peer.WithRelationshipMaxTokens(cfg.Peers.RelationshipMaxTokens)}
-	if strings.TrimSpace(dollState.Owner.OwnerID) != "" {
-		peerOptions = append(peerOptions, peer.WithProtectedIdentity(peer.ID(dollState.Owner.OwnerID)))
+	credentialKey, err := peer.LoadOrCreateCredentialKey(filepath.Join(cfg.Paths.SecretsDir, "peer-credentials.key"))
+	if err != nil {
+		log.Error("Peer credential key setup error", map[string]any{"error": err.Error()})
+		return 1
 	}
+	peerOptions := []peer.ServiceOption{peer.WithRelationshipMaxTokens(cfg.Peers.RelationshipMaxTokens), peer.WithCredentialKey(credentialKey)}
 	peerService, err := peer.NewService(peerStore, dollID, peerOptions...)
 	if err != nil {
 		log.Error("Peer identity service setup error", map[string]any{"error": err.Error()})
@@ -384,12 +385,6 @@ func run() int {
 		return 1
 	}
 	permissionManager := permissionrequest.New(permissionStore, actionPolicy)
-	for _, rule := range cfg.Core.ActionPolicy {
-		if rule.Decision == actionpolicy.DecisionRequireApproval && strings.TrimSpace(dollState.Owner.OwnerID) == "" {
-			log.Error("approval-required action policy has no configured Doll Owner", map[string]any{"doll_id": dollState.Identity.DollID})
-			return 1
-		}
-	}
 	selfStore, ok := store.(selfstate.Store)
 	if !ok {
 		log.Error("store does not implement developing Self persistence")
@@ -430,7 +425,7 @@ func run() int {
 	cleanup.Add(func() error { return packageService.Close(context.Background()) })
 	log.Info("embedded local Package Source ready", map[string]any{"source": localPackageSource.ID()})
 	toolExecutorOptions := []dollmind.ToolExecutorOption{
-		dollmind.WithPermissionRequests(permissionManager, dollState.Owner.OwnerID, 15*time.Minute),
+		dollmind.WithPermissionRequests(permissionManager, "", 15*time.Minute),
 		dollmind.WithSelfManager(selfManager),
 		dollmind.WithPeerRelationships(peerService),
 	}
@@ -497,13 +492,8 @@ func run() int {
 		log.Error("store does not implement Session Event Store")
 		return 1
 	}
-	transitionalAuthority, err := sessionevent.NewTransitionalOwnerAuthority(ctx, dollState.Owner.OwnerID, peerService)
-	if err != nil && strings.TrimSpace(dollState.Owner.OwnerID) != "" {
-		log.Error("transitional permission authority setup error", map[string]any{"error": err.Error()})
-		return 1
-	}
 	gatewayRuntime, err := runtime.NewGatewayRuntime(ctx, coreServices, eventStore, permissionStore,
-		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(transitionalAuthority),
+		externalIdentityResolver, interactionRouter, actionPolicy, runtime.WithPermissionDecisionAuthority(sessionevent.NewPrimaryAuthority(peerService)),
 		runtime.WithPermissionManager(permissionManager), runtime.WithPermissionResolutionHandler(cognitionToolExecutor))
 	if err != nil {
 		log.Error("Gateway runtime setup error", map[string]any{"error": err.Error()})
@@ -588,7 +578,7 @@ func run() int {
 	log.Info("ws transport created", map[string]any{"listen": listenAddr})
 
 	adminSocket := filepath.Join(cfg.Paths.DataDir, "neondoll-admin.sock")
-	ownerService := ownercontrol.NewService(enrollmentService, invitationService, ownerBoundary)
+	ownerService := ownercontrol.NewService(enrollmentService, invitationService, ownerBoundary, peerService)
 	ownerServer, err := ownercontrol.NewServer(adminSocket, ownerService)
 	if err != nil {
 		log.Error("owner control setup error", map[string]any{"error": err.Error()})

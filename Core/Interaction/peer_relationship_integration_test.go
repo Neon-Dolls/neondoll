@@ -121,3 +121,63 @@ func TestUnknownGatewayParticipantCanBeAutonomouslyRecognizedInInteraction(t *te
 		t.Fatalf("revoked communication peers=%+v err=%v", listed, err)
 	}
 }
+
+func TestPrimaryDecisionUsesExactGatewayIngressInteraction(t *testing.T) {
+	store := openStore(t)
+	seedDoll(t, store, "primary-doll", "PrimaryDoll")
+	peerService, err := peer.NewService(store.(peer.Store), "primary-doll", peer.WithCredentialKey(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedAt := time.Now().UTC()
+	evidence, err := peerService.ObserveGateway(context.Background(), "gateway", "telegram", "candidate", observedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, _, _, err := peerService.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID, Provenance: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, err := peerService.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attribution := peer.NewInteractionAttribution(evidence)
+	attribution.SetInitialRecognized(identity.ID, resolution.Binding.BindingID)
+	if _, err = peerService.EnrollCredentialAuthenticated(peer.WithInteractionAttribution(context.Background(), attribution), peer.CredentialPassphrase, "a sufficiently long secret", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver, err := externalidentity.NewPeerResolver(peerService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.New(store.(session.Store))
+	created, err := sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway"}, ExternalConversationRef: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "establish", Name: "core.peers__primary_decision", Arguments: map[string]any{"operation": "establish", "expected_event_id": "", "credential": "a sufficiently long secret"}}}},
+		{Content: "Primary allegiance established."},
+	}}
+	registry := body.NewRegistry()
+	executor := dollmind.NewToolExecutor(registry, body.NewGuard(registry, body.NewRuleEvaluator()), actionpolicy.Default(), "primary-doll", dollmind.WithPeerRelationships(peerService))
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(executor), WithPeerRelationships(peerService))
+	router, err := NewRouter(sessions, service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingress, err := NewGatewayIngress("gateway", resolver, sessions, router)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := events.NewDollMessage("event", "primary-doll", "I explicitly confirm establishment with my passphrase.")
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, VerifiedExternalSender{Platform: "telegram", SubjectID: "candidate"}, &event); err != nil {
+		t.Fatal(err)
+	}
+	state, err := peerService.Primary(context.Background())
+	if err != nil || state.PeerID != identity.ID {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+}

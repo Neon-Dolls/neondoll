@@ -97,7 +97,18 @@ func (s *store) ApplyPrimaryEvent(ctx context.Context, dollID string, event peer
 		return peer.PrimaryState{}, err
 	}
 	defer write.rollback(context.Background())
-	rows, err := write.conn.QueryContext(ctx, `SELECT event_json FROM peer_primary_events WHERE doll_id=? ORDER BY sequence`, dollID)
+	next, err := applyPrimaryEventConn(ctx, write.conn, dollID, event, expectedLastEventID)
+	if err != nil {
+		return peer.PrimaryState{}, err
+	}
+	if err = write.commit(ctx); err != nil {
+		return peer.PrimaryState{}, err
+	}
+	return next, nil
+}
+
+func applyPrimaryEventConn(ctx context.Context, conn *sql.Conn, dollID string, event peer.PrimaryEvent, expectedLastEventID string) (peer.PrimaryState, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT event_json FROM peer_primary_events WHERE doll_id=? ORDER BY sequence`, dollID)
 	if err != nil {
 		return peer.PrimaryState{}, err
 	}
@@ -116,7 +127,7 @@ func (s *store) ApplyPrimaryEvent(ctx context.Context, dollID string, event peer
 	if len(events) > 0 && !event.At.After(events[len(events)-1].At) {
 		event.At = events[len(events)-1].At.Add(time.Nanosecond)
 	}
-	if err = requireActivePrimaryTarget(ctx, write.conn, dollID, event); err != nil {
+	if err = requireActivePrimaryTarget(ctx, conn, dollID, event); err != nil {
 		return peer.PrimaryState{}, err
 	}
 	nextEvents := append(append([]peer.PrimaryEvent(nil), events...), event)
@@ -125,15 +136,12 @@ func (s *store) ApplyPrimaryEvent(ctx context.Context, dollID string, event peer
 		return peer.PrimaryState{}, err
 	}
 	data, _ := json.Marshal(event)
-	if _, err = write.conn.ExecContext(ctx, `INSERT INTO peer_primary_events(doll_id,sequence,event_id,event_at,event_json) VALUES(?,?,?,?,?)`, dollID, len(events)+1, event.EventID, event.At.Format(time.RFC3339Nano), data); err != nil {
+	if _, err = conn.ExecContext(ctx, `INSERT INTO peer_primary_events(doll_id,sequence,event_id,event_at,event_json) VALUES(?,?,?,?,?)`, dollID, len(events)+1, event.EventID, event.At.Format(time.RFC3339Nano), data); err != nil {
 		return peer.PrimaryState{}, err
 	}
 	stateJSON, _ := json.Marshal(next)
-	if _, err = write.conn.ExecContext(ctx, `INSERT INTO peer_primary_state(doll_id,state_json,revision,last_event_id,last_event_at) VALUES(?,?,?,?,?)
+	if _, err = conn.ExecContext(ctx, `INSERT INTO peer_primary_state(doll_id,state_json,revision,last_event_id,last_event_at) VALUES(?,?,?,?,?)
 		ON CONFLICT(doll_id) DO UPDATE SET state_json=excluded.state_json,revision=excluded.revision,last_event_id=excluded.last_event_id,last_event_at=excluded.last_event_at`, dollID, stateJSON, next.Revision, next.LastEventID, event.At.Format(time.RFC3339Nano)); err != nil {
-		return peer.PrimaryState{}, err
-	}
-	if err = write.commit(ctx); err != nil {
 		return peer.PrimaryState{}, err
 	}
 	return next, nil
