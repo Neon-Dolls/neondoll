@@ -43,6 +43,10 @@ future-dated or revive an allowance already observed as expired. Failure to
 load or persist this evaluation checkpoint fails authority evaluation
 explicitly instead of falling back to default autonomy. Portable replay keeps
 its caller-supplied evaluation time and future-record filtering unchanged.
+Timed decisions are accepted only when their requested absolute expiry is
+strictly after this same live time floor inside the append transaction. Core
+rejects stale or equal expiries without appending a record; it never extends
+the requested expiry.
 
 ## Persistence and ordering
 

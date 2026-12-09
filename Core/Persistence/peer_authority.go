@@ -53,10 +53,11 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 		return peer.AuthorityDecision{}, err
 	}
 	decision.TieBreaker = fmt.Sprintf("%020d", sequence)
+	observedAt := decision.IssuedAt
 	// The append order is Core-owned. If the wall clock moved backwards,
 	// clamp to the latest committed timestamp so sequence remains the stable
 	// final replay tie-breaker without rewriting history.
-	latest, hasLatest, latestErr := latestAuthorityDecision(ctx, w.conn, dollID)
+	effectiveFloor, latest, hasLatest, latestErr := authorityTimeFloor(ctx, w.conn, dollID, observedAt)
 	if latestErr != nil {
 		return peer.AuthorityDecision{}, latestErr
 	}
@@ -64,6 +65,9 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 		if decision.IssuedAt.Before(latest.IssuedAt) {
 			decision.IssuedAt = latest.IssuedAt
 		}
+	}
+	if decision.ExpiresAt != nil && !decision.ExpiresAt.After(effectiveFloor) {
+		return peer.AuthorityDecision{}, fmt.Errorf("%w: expiry must be after live authority time floor %s", peer.ErrInvalidDecision, effectiveFloor.Format(time.RFC3339Nano))
 	}
 	if decision.Effect == peer.EffectRevoke {
 		var targetJSON []byte
@@ -115,6 +119,30 @@ func latestAuthorityDecision(ctx context.Context, conn *sql.Conn, dollID string)
 	return latest, found, rows.Err()
 }
 
+func authorityTimeFloor(ctx context.Context, conn *sql.Conn, dollID string, observed time.Time) (time.Time, peer.AuthorityDecision, bool, error) {
+	effective := observed.UTC()
+	var stored string
+	if err := conn.QueryRowContext(ctx, `SELECT high_water_at FROM peer_authority_clock WHERE doll_id=?`, dollID).Scan(&stored); err == nil {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, stored)
+		if parseErr != nil {
+			return time.Time{}, peer.AuthorityDecision{}, false, peer.ErrInvalidDecision
+		}
+		if effective.Before(parsed) {
+			effective = parsed
+		}
+	} else if err != sql.ErrNoRows {
+		return time.Time{}, peer.AuthorityDecision{}, false, err
+	}
+	latest, found, err := latestAuthorityDecision(ctx, conn, dollID)
+	if err != nil {
+		return time.Time{}, peer.AuthorityDecision{}, false, err
+	}
+	if found && effective.Before(latest.IssuedAt) {
+		effective = latest.IssuedAt
+	}
+	return effective, latest, found, nil
+}
+
 func authorityBefore(left, right peer.AuthorityDecision) bool {
 	if !left.IssuedAt.Equal(right.IssuedAt) {
 		return left.IssuedAt.Before(right.IssuedAt)
@@ -159,25 +187,9 @@ func (s *store) LoadAuthorityDecisionsAt(ctx context.Context, dollID string, obs
 		return nil, time.Time{}, err
 	}
 	defer w.rollback(context.Background())
-	effective := observed.UTC()
-	var stored string
-	if err = w.conn.QueryRowContext(ctx, `SELECT high_water_at FROM peer_authority_clock WHERE doll_id=?`, dollID).Scan(&stored); err == nil {
-		parsed, parseErr := time.Parse(time.RFC3339Nano, stored)
-		if parseErr != nil {
-			return nil, time.Time{}, peer.ErrInvalidDecision
-		}
-		if effective.Before(parsed) {
-			effective = parsed
-		}
-	} else if err != sql.ErrNoRows {
-		return nil, time.Time{}, err
-	}
-	latest, found, err := latestAuthorityDecision(ctx, w.conn, dollID)
+	effective, _, _, err := authorityTimeFloor(ctx, w.conn, dollID, observed)
 	if err != nil {
 		return nil, time.Time{}, err
-	}
-	if found && effective.Before(latest.IssuedAt) {
-		effective = latest.IssuedAt
 	}
 	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?) ON CONFLICT(doll_id) DO UPDATE SET high_water_at=excluded.high_water_at`, dollID, effective.Format(time.RFC3339Nano)); err != nil {
 		return nil, time.Time{}, err

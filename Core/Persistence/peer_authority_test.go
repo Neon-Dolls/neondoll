@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,5 +213,55 @@ func TestAuthorityAppendUsesChronologicalFractionalTimestampOrder(t *testing.T) 
 	result, err = restarted.Reconcile(context.Background(), peer.AuthorityQuery{Action: action, At: base.Add(time.Second)})
 	if err != nil || result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != latest.DecisionID {
 		t.Fatalf("reopened=%+v err=%v", result, err)
+	}
+}
+
+func TestAuthorityAppendRejectsExpiryAtOrBeforeLiveTimeFloor(t *testing.T) {
+	ten := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	clock := ten
+	key := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service := openWithOptions(t, path, "doll", peer.WithClock(func() time.Time { return clock }), peer.WithCredentialKey(key))
+	defer store.Close()
+	evidence := observeAt(t, service, "gateway", "primary", ten)
+	bootstrap, err := service.BootstrapPrimary(context.Background(), peer.BootstrapPrimaryRequest{EvidenceID: evidence.EvidenceID, Passphrase: "a sufficiently long bootstrap passphrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, _ := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	ctx := attributed(context.Background(), evidence, bootstrap.PeerID, resolution.Binding.BindingID)
+	baselineAction := peer.ActionScope{Capability: "core.test", Operation: "baseline"}
+	if _, err = service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: baselineAction}); err != nil {
+		t.Fatal(err)
+	}
+	clock = ten.Add(time.Hour)
+	if _, err = service.ReconcileCurrent(context.Background(), peer.AuthorityQuery{Action: baselineAction}); err != nil {
+		t.Fatal(err)
+	}
+	clock = ten.Add(15 * time.Minute)
+	tenThirty := ten.Add(30 * time.Minute)
+	eleven := ten.Add(time.Hour)
+	requests := []peer.PrimaryAuthorityRequest{
+		{Effect: peer.EffectProhibit, Action: peer.ActionScope{Capability: "core.test", Operation: "short-prohibition"}, ExpiresAt: &tenThirty},
+		{Effect: peer.EffectAllow, Action: peer.ActionScope{Capability: "core.test", Operation: "short-allowance"}, ExpiresAt: &tenThirty},
+		{Effect: peer.EffectProhibit, Action: peer.ActionScope{Capability: "core.test", Operation: "equal-floor"}, ExpiresAt: &eleven},
+	}
+	for _, request := range requests {
+		if _, issueErr := service.IssuePrimaryAuthorityAuthenticated(ctx, request); !errors.Is(issueErr, peer.ErrInvalidDecision) || !strings.Contains(issueErr.Error(), "live authority time floor") {
+			t.Fatalf("request=%+v err=%v", request, issueErr)
+		}
+	}
+	if records, listErr := service.AuthorityDecisions(context.Background()); listErr != nil || len(records) != 1 {
+		t.Fatalf("rejected append changed history: records=%+v err=%v", records, listErr)
+	}
+	elevenThirty := ten.Add(90 * time.Minute)
+	acceptedAction := peer.ActionScope{Capability: "core.test", Operation: "valid-timed-prohibition"}
+	accepted, err := service.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: acceptedAction, ExpiresAt: &elevenThirty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.ReconcileCurrent(context.Background(), peer.AuthorityQuery{Action: acceptedAction})
+	if err != nil || result.Effect != peer.EffectiveProhibit || result.BasisDecisionID != accepted.DecisionID {
+		t.Fatalf("accepted decision not immediately effective: result=%+v err=%v", result, err)
 	}
 }
