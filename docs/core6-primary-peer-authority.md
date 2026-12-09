@@ -35,6 +35,15 @@ interpreted as all recipients. ID-only revocation derives the recipient from
 its stored target. Empty-resource scope remains valid for operations that
 actually dispatch without a resource.
 
+Live dispatch uses a durable, Doll-scoped authority time high-water mark. Core
+advances it from its trusted clock and never moves it backward; the latest
+committed decision timestamp is also a lower bound. Consequently, wall-clock
+rollback—including across restart—cannot make a committed prohibition appear
+future-dated or revive an allowance already observed as expired. Failure to
+load or persist this evaluation checkpoint fails authority evaluation
+explicitly instead of falling back to default autonomy. Portable replay keeps
+its caller-supplied evaluation time and future-record filtering unchanged.
+
 ## Persistence and ordering
 
 SQLite assigns every committed record a monotonically increasing per-Doll
@@ -43,8 +52,8 @@ allegiance event, exact acting binding, and exact authenticated ingress
 observation. Reads order by trusted timestamp, sequence tie-breaker, and stable
 decision ID. This makes replay deterministic across restart. If the wall clock
 moves backwards, Core compares decoded timestamps at full nanosecond precision
-and clamps a new record to the latest committed instant so
-the sequence remains its final replay order. Revocation target existence,
+and clamps a new record to the latest committed instant so the sequence
+remains its final replay order. Revocation target existence,
 scope, and ordering are checked in that same transaction.
 
 This increment intentionally defers delegated ordinary-Peer issuance,

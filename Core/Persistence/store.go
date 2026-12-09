@@ -267,6 +267,11 @@ func createSchema(db *sql.DB) error {
 			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 		);
 		CREATE INDEX IF NOT EXISTS peer_authority_order ON peer_authority_decisions(doll_id, issued_at, tie_breaker, decision_id);
+		CREATE TABLE IF NOT EXISTS peer_authority_clock (
+			doll_id TEXT PRIMARY KEY,
+			high_water_at TEXT NOT NULL,
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
 	`)
 	if err != nil {
 		return fmt.Errorf("peer identity tables: %v", err)

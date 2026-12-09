@@ -145,3 +145,68 @@ func (s *store) ListAuthorityDecisions(ctx context.Context, dollID string) ([]pe
 	}
 	return values, rows.Err()
 }
+
+// LoadAuthorityDecisionsAt returns one transactionally consistent authority
+// snapshot and advances a durable, monotonic evaluation clock. The latest
+// committed decision is also a lower bound, covering restart during wall-clock
+// rollback before any prior evaluation was checkpointed.
+func (s *store) LoadAuthorityDecisionsAt(ctx context.Context, dollID string, observed time.Time) ([]peer.AuthorityDecision, time.Time, error) {
+	if observed.IsZero() {
+		return nil, time.Time{}, peer.ErrInvalidDecision
+	}
+	w, err := s.beginImmediatePeerWrite(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer w.rollback(context.Background())
+	effective := observed.UTC()
+	var stored string
+	if err = w.conn.QueryRowContext(ctx, `SELECT high_water_at FROM peer_authority_clock WHERE doll_id=?`, dollID).Scan(&stored); err == nil {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, stored)
+		if parseErr != nil {
+			return nil, time.Time{}, peer.ErrInvalidDecision
+		}
+		if effective.Before(parsed) {
+			effective = parsed
+		}
+	} else if err != sql.ErrNoRows {
+		return nil, time.Time{}, err
+	}
+	latest, found, err := latestAuthorityDecision(ctx, w.conn, dollID)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if found && effective.Before(latest.IssuedAt) {
+		effective = latest.IssuedAt
+	}
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?) ON CONFLICT(doll_id) DO UPDATE SET high_water_at=excluded.high_water_at`, dollID, effective.Format(time.RFC3339Nano)); err != nil {
+		return nil, time.Time{}, err
+	}
+	rows, err := w.conn.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY sequence`, dollID)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var records []peer.AuthorityDecision
+	for rows.Next() {
+		var data []byte
+		var record peer.AuthorityDecision
+		if err = rows.Scan(&data); err != nil {
+			rows.Close()
+			return nil, time.Time{}, err
+		}
+		if json.Unmarshal(data, &record) != nil {
+			rows.Close()
+			return nil, time.Time{}, peer.ErrInvalidDecision
+		}
+		records = append(records, record)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, time.Time{}, err
+	}
+	rows.Close()
+	if err = w.commit(ctx); err != nil {
+		return nil, time.Time{}, err
+	}
+	return records, effective, nil
+}

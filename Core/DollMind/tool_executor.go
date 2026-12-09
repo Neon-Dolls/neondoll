@@ -308,7 +308,7 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	// approval gates, Body Guard, or external authorization.
 	if executor.peers != nil && !(tool.CapabilityID == peerCapability && tool.OperationID == peerOperationAuthorityDecision) {
 		var authorityErr error
-		authority, authorityErr = executor.peers.Reconcile(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved, At: time.Now().UTC()})
+		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved})
 		if authorityErr != nil {
 			return failureResult(call.ID, "authority_unavailable", authorityErr.Error())
 		}

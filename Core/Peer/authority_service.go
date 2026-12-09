@@ -12,6 +12,7 @@ import (
 type authorityStore interface {
 	AppendPrimaryAuthorityDecision(context.Context, string, AuthorityDecision, string, InteractionAttributionSnapshot) (AuthorityDecision, error)
 	ListAuthorityDecisions(context.Context, string) ([]AuthorityDecision, error)
+	LoadAuthorityDecisionsAt(context.Context, string, time.Time) ([]AuthorityDecision, time.Time, error)
 }
 
 // PrimaryAuthorityRequest contains only the decision content the authenticated
@@ -90,5 +91,22 @@ func (s *Service) Reconcile(ctx context.Context, query AuthorityQuery) (Authorit
 		return AuthorityResult{}, err
 	}
 	query.Subject.DollID = s.dollID
+	return ReconcileAuthority(records, nil, nil, query)
+}
+
+// ReconcileCurrent is the live execution boundary. Unlike portable replay,
+// it uses a durable Core-owned high-water time so wall-clock rollback cannot
+// make already committed records appear to be from the future.
+func (s *Service) ReconcileCurrent(ctx context.Context, query AuthorityQuery) (AuthorityResult, error) {
+	store, ok := s.store.(authorityStore)
+	if s == nil || !ok {
+		return AuthorityResult{}, ErrInvalidDecision
+	}
+	records, effectiveAt, err := store.LoadAuthorityDecisionsAt(ctx, s.dollID, s.clock().UTC())
+	if err != nil {
+		return AuthorityResult{}, err
+	}
+	query.Subject.DollID = s.dollID
+	query.At = effectiveAt
 	return ReconcileAuthority(records, nil, nil, query)
 }
