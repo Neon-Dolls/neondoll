@@ -101,6 +101,17 @@ func (s *Service) resolveRecognitionEvidence(ctx context.Context, evidence Trans
 		return resolution, true, nil
 	}
 	if _, associationErr := s.store.LoadPeerBindingAssociation(ctx, s.dollID, evidence); associationErr == nil {
+		// A concurrent recognition may have committed between the verified
+		// lookup above and this association lookup. Re-run the complete
+		// resolution check: association existence alone never establishes
+		// freshness, scope, assurance, or revocation status.
+		resolution, err = s.Resolve(ctx, evidence, ScopeConversation, AssuranceAccount)
+		if err != nil {
+			return Resolution{}, false, err
+		}
+		if resolution.Status == ResolutionVerified {
+			return resolution, true, nil
+		}
 		return Resolution{}, false, ErrInsufficientAssurance
 	} else if !errors.Is(associationErr, ErrIdentityNotFound) {
 		return Resolution{}, false, associationErr
@@ -117,9 +128,6 @@ func (s *Service) ResolveEvidenceID(ctx context.Context, evidenceID string) (Res
 }
 
 func (s *Service) recognizeExistingPeer(ctx context.Context, request RecognitionRequest) (Identity, Relationship, *RelationshipDescription, error) {
-	if s.isProtected(request.PeerID) {
-		return Identity{}, Relationship{}, nil, ErrProtectedIdentity
-	}
 	if request.ExpectedStateRevision == nil {
 		return Identity{}, Relationship{}, nil, ErrInvalidRelationship
 	}
@@ -214,9 +222,6 @@ func (s *Service) ReviseRelationship(ctx context.Context, request RelationshipRe
 func (s *Service) EndRelationship(ctx context.Context, id ID, expectedRevision uint64) (Relationship, error) {
 	if s == nil || !validID(id) {
 		return Relationship{}, ErrInvalidRelationship
-	}
-	if s.isProtected(id) {
-		return Relationship{}, ErrProtectedIdentity
 	}
 	relationship, changed, err := s.store.EndPeerRelationship(ctx, s.dollID, id, expectedRevision, s.clock().UTC())
 	if err != nil {

@@ -425,7 +425,7 @@ func run() int {
 	cleanup.Add(func() error { return packageService.Close(context.Background()) })
 	log.Info("embedded local Package Source ready", map[string]any{"source": localPackageSource.ID()})
 	toolExecutorOptions := []dollmind.ToolExecutorOption{
-		dollmind.WithPermissionRequests(permissionManager, "", 15*time.Minute),
+		dollmind.WithPermissionRequests(permissionManager, 15*time.Minute),
 		dollmind.WithSelfManager(selfManager),
 		dollmind.WithPeerRelationships(peerService),
 	}

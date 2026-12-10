@@ -381,24 +381,6 @@ func runIntentionRestart(ctx context.Context) error {
 }
 func parseTime(value string) time.Time { parsed, _ := time.Parse(time.RFC3339, value); return parsed }
 
-type lifecycleOwnerBoundary struct {
-	owner      string
-	authorized bool
-}
-
-func (b lifecycleOwnerBoundary) AuthenticateOwner(context.Context) (permissionrequest.AuthenticatedOwner, error) {
-	if b.owner == "" {
-		return permissionrequest.AuthenticatedOwner{}, permissionrequest.ErrUnauthenticated
-	}
-	return permissionrequest.AuthenticatedOwner{ID: b.owner}, nil
-}
-func (b lifecycleOwnerBoundary) AuthorizeDoll(context.Context, permissionrequest.AuthenticatedOwner, string) error {
-	if !b.authorized {
-		return permissionrequest.ErrUnauthorized
-	}
-	return nil
-}
-
 func runPermissionRestart(ctx context.Context) error {
 	dir, err := os.MkdirTemp("", "neondoll-permission-restart-")
 	if err != nil {
@@ -411,6 +393,12 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_, primaryPeers, err := peerfixture.New(ctx, store, "lifecycle-doll",
+		peerfixture.Binding{PeerID: "owner", BindingID: "owner-binding", Gateway: "gateway", Platform: "acceptance", Subject: "owner", Protected: true},
+		peerfixture.Binding{PeerID: "intruder", BindingID: "intruder-binding", Gateway: "gateway", Platform: "acceptance", Subject: "intruder"})
+	if err != nil {
+		return err
+	}
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	registry := body.NewRegistry()
 	target := newSimulatedBody()
@@ -418,7 +406,7 @@ func runPermissionRestart(ctx context.Context) error {
 		return err
 	}
 	guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "lifecycle-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-	executor := dollmind.NewToolExecutor(registry, guard, policy, "lifecycle-doll", dollmind.WithPermissionRequests(requests, "owner", time.Hour))
+	executor := dollmind.NewToolExecutor(registry, guard, policy, "lifecycle-doll", dollmind.WithPeerRelationships(primaryPeers), dollmind.WithPermissionRequests(requests, time.Hour))
 	tool := &inference.Tool{Name: "acceptance.echo__echo", CapabilityID: "acceptance.echo", OperationID: "echo"}
 	result := executor.ExecuteCorrelatedCall(ctx, cognitiveexecution.ToolCorrelation{CognitiveRunID: "before-restart", IntentionID: "intention-1"}, inference.ToolCall{ID: "permission-call", Name: tool.Name, Arguments: map[string]any{"text": "durable"}}, tool)
 	if result.Error == nil || result.Error.PermissionRequestID == "" {
@@ -438,26 +426,17 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil || pending.Status != permissionrequest.StatusPending {
 		return fmt.Errorf("recovered permission=%#v: %v", pending, err)
 	}
-	unauthorized := permissionrequest.NewDecisionService(requests2, lifecycleOwnerBoundary{owner: "intruder", authorized: true})
-	if _, err = unauthorized.Resolve(ctx, permissionrequest.DecisionRequest{RequestID: id, Decision: permissionrequest.DecisionApprove}); !errors.Is(err, permissionrequest.ErrUnauthorized) {
-		return fmt.Errorf("unauthorized approval error=%v", err)
-	}
-	decision := permissionrequest.NewDecisionService(requests2, lifecycleOwnerBoundary{owner: "owner", authorized: true})
-	_, err = decision.Resolve(ctx, permissionrequest.DecisionRequest{RequestID: id, Decision: permissionrequest.DecisionApprove})
-	if err != nil {
-		return err
-	}
 	registry2 := body.NewRegistry()
 	target2 := newSimulatedBody()
 	if err = registry2.Register(target2); err != nil {
 		return err
 	}
 	guard2 := body.NewGuard(registry2, body.NewRuleEvaluator(body.AuthorityRule{Doll: "lifecycle-doll", Body: target2.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
-	executor2 := dollmind.NewToolExecutor(registry2, guard2, policy, "lifecycle-doll", dollmind.WithPermissionRequests(requests2, "owner", time.Hour))
 	resolver, peerService, err := peerfixture.New(ctx, reopened, "lifecycle-doll")
 	if err != nil {
 		return err
 	}
+	executor2 := dollmind.NewToolExecutor(registry2, guard2, policy, "lifecycle-doll", dollmind.WithPeerRelationships(peerService), dollmind.WithPermissionRequests(requests2, time.Hour))
 	services, err := coreruntime.NewServices(ctx, reopened.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(peerService))
 	if err != nil {
 		return err
@@ -466,13 +445,55 @@ func runPermissionRestart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	disabledAuthority, _ := sessionevent.NewTransitionalOwnerAuthority(ctx, "", nil)
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
+	if err != nil {
+		return err
+	}
 	productionRuntime, err := coreruntime.NewGatewayRuntime(ctx, services, reopened.(sessionevent.Store), reopened.(permissionrequest.Store), resolver, router, policy,
-		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(disabledAuthority))
+		coreruntime.WithPermissionManager(requests2), coreruntime.WithPermissionResolutionHandler(executor2), coreruntime.WithPermissionDecisionAuthority(authority))
 	if err != nil {
 		return err
 	}
 	defer productionRuntime.Shutdown(context.Background())
+	adapter := &simulatedGateway{id: "gateway"}
+	if err = productionRuntime.Register(ctx, adapter); err != nil {
+		return err
+	}
+	intruderMessage := events.NewDollMessage("permission-intruder-session", "lifecycle-doll", "hello")
+	intruderResponse, err := adapter.endpoint().HandlePlatformMessage(ctx, "acceptance/intruder", gateway.VerifiedSender{Platform: "acceptance", SubjectID: "intruder"}, &intruderMessage)
+	if err != nil {
+		return err
+	}
+	ownerMessage := events.NewDollMessage("permission-owner-session", "lifecycle-doll", "hello")
+	ownerResponse, err := adapter.endpoint().HandlePlatformMessage(ctx, "acceptance/owner", gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, &ownerMessage)
+	if err != nil {
+		return err
+	}
+	if err = productionRuntime.Unregister(ctx, "gateway"); err != nil {
+		return err
+	}
+	adapter = &simulatedGateway{id: "gateway"}
+	if err = productionRuntime.Register(ctx, adapter); err != nil {
+		return err
+	}
+	decisionPayload := sessionevent.PermissionDecidedPayload{RequestID: string(id), Decision: permissionrequest.DecisionApprove}
+	intruderDecision, err := sessionevent.NewEvent(intruderResponse.SessionID, sessionevent.TypePermissionDecided, decisionPayload, sessionevent.Correlation{RequestID: string(id)}, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if _, err = adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "intruder"}, intruderDecision); !errors.Is(err, permissionrequest.ErrUnauthorized) {
+		return fmt.Errorf("unrelated Peer decision error=%v", err)
+	}
+	ownerDecision, err := sessionevent.NewEvent(ownerResponse.SessionID, sessionevent.TypePermissionDecided, decisionPayload, sessionevent.Correlation{RequestID: string(id)}, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if _, err = adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, ownerDecision); err != nil {
+		return err
+	}
+	if _, replayErr := adapter.endpoint().HandleSessionEvent(ctx, gateway.VerifiedSender{Platform: "acceptance", SubjectID: "owner"}, ownerDecision); replayErr != nil {
+		return replayErr
+	}
 	target2.mu.Lock()
 	count := len(target2.requests)
 	target2.mu.Unlock()
@@ -506,7 +527,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router, _ := services.InteractionRouter(silentInteractionHandler{})
-	authority, err := peerfixture.TransitionalAuthority(ctx, peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(ctx, peerService, "owner")
 	if err != nil {
 		return err
 	}
@@ -574,7 +595,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	defer reopened.Close()
-	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll", peer.WithProtectedIdentity("owner"))
+	peerService2, err := peer.NewService(reopened.(peer.Store), "lifecycle-doll")
 	if err != nil {
 		return err
 	}
@@ -587,7 +608,7 @@ func runCommunicationRestart(ctx context.Context) error {
 		return err
 	}
 	router2, _ := services2.InteractionRouter(silentInteractionHandler{})
-	authority2, err := peerfixture.TransitionalAuthority(ctx, peerService2, "owner")
+	authority2, err := peerfixture.PrimaryAuthority(ctx, peerService2, "owner")
 	if err != nil {
 		return err
 	}

@@ -40,6 +40,22 @@ type ActionScope struct {
 	Resource   string `json:"resource,omitempty"`
 }
 
+// ValidateEnforceableActionScope rejects resource-scoped records for
+// operations whose dispatch target Core cannot derive canonically. Empty
+// resources remain exact, non-wildcard scopes for every operation.
+func ValidateEnforceableActionScope(scope ActionScope) error {
+	if scope.Capability == "core.communication" && scope.Operation == "send_text" {
+		if strings.TrimSpace(scope.Resource) == "" {
+			return fmt.Errorf("%w: send_text requires recipient resource", ErrInvalidDecision)
+		}
+		return nil
+	}
+	if strings.TrimSpace(scope.Resource) == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: operation has no enforceable resource mapping", ErrInvalidDecision)
+}
+
 // AuthorityDecision is a portable historical fact. IssuerRoleAtIssue and
 // Assurance are assertions whose provenance must be verified on import; they
 // are not derived from an untrusted request payload.

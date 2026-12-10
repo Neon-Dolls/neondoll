@@ -145,7 +145,6 @@ func TestDriveCanonicalRoundTrip(t *testing.T) {
 	state.Version = dollstate.CurrentStateVersion
 	state.Identity.CanonicalName = "CanonicalDriveDoll"
 	state.Soul.Content = "test soul"
-	state.Owner.Content = "test owner"
 
 	state.Drives.Items = []dollstate.DriveItem{
 		makeTestDriveWithDesc("canon-drive-1", "Primary Drive", "The main driving force of this doll"),
@@ -523,7 +522,6 @@ func TestDriveNilPreserves(t *testing.T) {
 		Version:  dollstate.CurrentStateVersion,
 		Identity: spark.Identity,
 		Soul:     spark.Soul,
-		Owner:    spark.Owner,
 		// Drives left as zero value → nil Items → preserve
 	}
 	if err := s.SaveDoll(ctx, fresh); err != nil {
@@ -639,7 +637,6 @@ func TestGoalNilPreserves(t *testing.T) {
 		Version:  dollstate.CurrentStateVersion,
 		Identity: spark.Identity,
 		Soul:     spark.Soul,
-		Owner:    spark.Owner,
 		// Goals left as zero value → nil Items → preserve
 	}
 	if err := s.SaveDoll(ctx, fresh); err != nil {

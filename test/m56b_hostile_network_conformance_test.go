@@ -142,7 +142,7 @@ func TestM56b_HostileNetworkConformance(t *testing.T) {
 		RouteCredential:    routeCred,
 		PerAttemptTimeout:  5 * time.Second,
 		OverlayAddress:     bodyOverlay,
-		OverlayPrefix: overlayPrefix,
+		OverlayPrefix:      overlayPrefix,
 		TLSConfig:          &tls.Config{InsecureSkipVerify: true},
 	}
 
@@ -330,8 +330,8 @@ func x25519ClampHex(t *testing.T, s string) string {
 	if err != nil || len(b) != 32 {
 		t.Fatalf("x25519ClampHex: invalid key %q: err=%v len=%d", s, err, len(b))
 	}
-	b[0] &= 248        // clear bits 0,1,2
-	b[31] &= 127       // clear bit 7
-	b[31] |= 64        // set bit 6
+	b[0] &= 248  // clear bits 0,1,2
+	b[31] &= 127 // clear bit 7
+	b[31] |= 64  // set bit 6
 	return hex.EncodeToString(b)
 }

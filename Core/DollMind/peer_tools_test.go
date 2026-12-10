@@ -48,7 +48,7 @@ func TestCredentialToolFailsClosedBeforeApprovalPersistence(t *testing.T) {
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	registry := body.NewRegistry()
 	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{}), policy, "doll",
-		WithPeerRelationships(service), WithPermissionRequests(requests, "primary", time.Hour))
+		WithPeerRelationships(service), WithPermissionRequests(requests, time.Hour))
 	var tool *inference.Tool
 	for i := range executor.Tools() {
 		candidate := executor.Tools()[i]

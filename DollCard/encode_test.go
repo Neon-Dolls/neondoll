@@ -38,11 +38,6 @@ func testSparkState(t *testing.T) *dollstate.DollState {
 			Pronouns:    "she/her",
 			Tagline:     "NeonDoll's first test doll",
 		},
-		Owner: dollstate.Owner{
-			OwnerID: "zero",
-			Name:    "Zero",
-			Content: "# Owner\n\nSpark's distinguished Owner is Zero.",
-		},
 		Memories: dollstate.Memories{
 			Items: []dollstate.MemoryItem{
 				{ID: "mem-001", InteractionID: "int-1", Kind: "human_message", Content: "Hello Spark", Sequence: 1, Timestamp: "2026-01-01T00:00:00Z"},
@@ -126,8 +121,8 @@ func TestRoundTrip_EncodeDecode(t *testing.T) {
 		!decoded.Self.UpdatedAt.Equal(original.Self.UpdatedAt) {
 		t.Errorf("AC4: developing Self mismatch: got %+v, want %+v", decoded.Self, original.Self)
 	}
-	if decoded.Owner.Content != original.Owner.Content {
-		t.Errorf("AC4: Owner.Content = %q, want %q", decoded.Owner.Content, original.Owner.Content)
+	if legacyOwnerContent(decoded) != legacyOwnerContent(original) {
+		t.Errorf("AC4: Owner.Content = %q, want %q", legacyOwnerContent(decoded), legacyOwnerContent(original))
 	}
 
 	// ── AC5: Memory records survive with semantic content, ordering, IDs, and interaction grouping ──
@@ -280,6 +275,9 @@ func TestDecodeMultiSegment_Ordering(t *testing.T) {
 	decoded, err := DecodeFromReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	if err != nil {
 		t.Fatalf("DecodeFromReader: %v", err)
+	}
+	if got := legacyOwnerContent(decoded); got != "# Owner\n\nTester." {
+		t.Fatalf("legacy Owner provenance = %q", got)
 	}
 
 	// Must have 3 memories.
@@ -459,12 +457,6 @@ func TestRoundTrip_ExistingDecode(t *testing.T) {
 	if decoded.Soul.Revision != 1 {
 		t.Errorf("Soul.Revision = %d, want 1", decoded.Soul.Revision)
 	}
-	if decoded.Owner.Content == "" {
-		t.Error("Owner content is empty")
-	}
-	if !strings.Contains(decoded.Owner.Content, "Zero") {
-		t.Error("Owner content does not mention Zero")
-	}
 }
 
 // TestRoundTrip_MinimalState proves that a DollState with only required fields
@@ -479,9 +471,6 @@ func TestRoundTrip_MinimalState(t *testing.T) {
 		Soul: dollstate.Soul{
 			Revision: 1,
 			Content:  "# Minimal Doll\n\nA bare-bones test.",
-		},
-		Owner: dollstate.Owner{
-			Content: "# Owner\n\nTest owner.",
 		},
 	}
 
@@ -504,8 +493,8 @@ func TestRoundTrip_MinimalState(t *testing.T) {
 	if decoded.Soul.Content != state.Soul.Content {
 		t.Errorf("Soul.Content = %q", decoded.Soul.Content)
 	}
-	if decoded.Owner.Content != state.Owner.Content {
-		t.Errorf("Owner.Content = %q", decoded.Owner.Content)
+	if legacyOwnerContent(decoded) != legacyOwnerContent(state) {
+		t.Errorf("Owner.Content = %q", legacyOwnerContent(decoded))
 	}
 
 	// Optional sections must be empty.
@@ -557,7 +546,16 @@ func TestRoundTrip_ExistingSparkCard(t *testing.T) {
 	if decoded.Soul.Content != original.Soul.Content {
 		t.Errorf("Soul.Content changed")
 	}
-	if decoded.Owner.Content != original.Owner.Content {
+	if legacyOwnerContent(decoded) != legacyOwnerContent(original) {
 		t.Errorf("Owner.Content changed")
 	}
+}
+
+func legacyOwnerContent(state *dollstate.DollState) string {
+	for _, provenance := range state.Provenance {
+		if provenance.Kind == "legacy_owner" {
+			return provenance.Content
+		}
+	}
+	return ""
 }

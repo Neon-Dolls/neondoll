@@ -14,8 +14,12 @@ type Origin string
 type Status string
 type ContinuationStatus string
 type NotificationStatus string
+type Decision string
 
 const (
+	DecisionApprove Decision = "approve"
+	DecisionDeny    Decision = "deny"
+
 	OriginPolicyRequired Origin = "policy_required"
 	OriginVoluntary      Origin = "voluntary"
 
@@ -43,8 +47,8 @@ var (
 	ErrNotFound            = errors.New("permission request: not found")
 	ErrInvalidRequest      = errors.New("permission request: invalid request")
 	ErrInvalidTransition   = errors.New("permission request: invalid lifecycle transition")
-	ErrUnauthenticated     = errors.New("permission request: unauthenticated owner")
-	ErrUnauthorized        = errors.New("permission request: unauthorized owner")
+	ErrUnauthenticated     = errors.New("permission request: unauthenticated peer")
+	ErrUnauthorized        = errors.New("permission request: unauthorized peer")
 	ErrExpired             = errors.New("permission request: expired")
 	ErrContinuationClaimed = errors.New("permission request: continuation already claimed")
 	ErrNotificationClaimed = errors.New("permission request: outcome notification already claimed")
@@ -63,7 +67,7 @@ type Correlation struct {
 type Request struct {
 	ID                      ID                 `json:"request_id"`
 	DollID                  string             `json:"doll_id"`
-	OwnerID                 string             `json:"owner_id"`
+	RecipientPeerID         string             `json:"recipient_peer_id"`
 	Origin                  Origin             `json:"origin"`
 	Action                  string             `json:"action,omitempty"`
 	Question                string             `json:"question,omitempty"`
@@ -95,16 +99,16 @@ type ContinuationOutcome struct {
 }
 
 type CreateRequest struct {
-	DollID      string
-	OwnerID     string
-	Origin      Origin
-	Action      string
-	Question    string
-	Capability  string
-	Operation   string
-	Arguments   json.RawMessage
-	ExpiresAt   time.Time
-	Correlation Correlation
+	DollID          string
+	RecipientPeerID string
+	Origin          Origin
+	Action          string
+	Question        string
+	Capability      string
+	Operation       string
+	Arguments       json.RawMessage
+	ExpiresAt       time.Time
+	Correlation     Correlation
 }
 
 type Service interface {

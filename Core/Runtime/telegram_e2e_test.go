@@ -103,7 +103,7 @@ func TestTelegramGatewayProductionInteractionPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority, err := peerfixture.TransitionalAuthority(context.Background(), peerService, "owner")
+	authority, err := peerfixture.PrimaryAuthority(context.Background(), peerService, "owner")
 	if err != nil {
 		t.Fatal(err)
 	}

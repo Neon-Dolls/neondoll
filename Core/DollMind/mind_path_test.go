@@ -491,7 +491,6 @@ func TestScheduler_Enter_InternalWake_NoHumanMessageFabricated(t *testing.T) {
 	log := logger.New(logger.DebugLevel, nil)
 	mindAPI := &enterMockAPI{s: &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "TestDoll"},
-		Owner:    dollstate.Owner{Name: "Zero"},
 		Intentions: dollstate.Intentions{
 			Items: []dollstate.IntentionItem{{
 				ID:          "wake-ctx",

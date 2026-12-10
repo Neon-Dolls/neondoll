@@ -38,7 +38,6 @@ type ToolExecutor struct {
 	preferences         map[body.BodyID]int
 	ownerPolicy         bodyresolver.OwnerPolicy
 	requests            *permissionrequest.Manager
-	ownerID             string
 	approvalTTL         time.Duration
 	notifier            PermissionResolutionNotifier
 	communication       communication.Sender
@@ -77,10 +76,9 @@ func WithBodyOwnerPolicy(policy bodyresolver.OwnerPolicy) ToolExecutorOption {
 	return func(executor *ToolExecutor) { executor.ownerPolicy = policy }
 }
 
-func WithPermissionRequests(requests *permissionrequest.Manager, ownerID string, ttl time.Duration) ToolExecutorOption {
+func WithPermissionRequests(requests *permissionrequest.Manager, ttl time.Duration) ToolExecutorOption {
 	return func(executor *ToolExecutor) {
 		executor.requests = requests
-		executor.ownerID = strings.TrimSpace(ownerID)
 		executor.approvalTTL = ttl
 	}
 }
@@ -208,7 +206,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.peers != nil {
-		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool())
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool(), peerAuthorityDecisionTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -297,12 +295,33 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	decision := executor.actionPolicy.Evaluate(actionpolicy.Request{
 		Doll: executor.dollID, Capability: tool.CapabilityID, Operation: tool.OperationID, Arguments: call.Arguments,
 	})
+	if decision.Decision == actionpolicy.DecisionDeny {
+		return failureResult(call.ID, "action_denied", decision.Message)
+	}
+	scope, scopeErr := authorityScope(tool, call.Arguments)
+	if scopeErr != nil {
+		return failureResult(call.ID, "invalid_arguments", scopeErr.Error())
+	}
+	authority := peer.AuthorityResult{Effect: peer.EffectiveAllow, DefaultAutonomy: true}
+	// Canonical interpersonal authority is reconciled at the existing
+	// pre-dispatch policy boundary. It cannot bypass configured Core policy,
+	// approval gates, Body Guard, or external authorization.
+	if executor.peers != nil && !(tool.CapabilityID == peerCapability && tool.OperationID == peerOperationAuthorityDecision) {
+		var authorityErr error
+		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved})
+		if authorityErr != nil {
+			return failureResult(call.ID, "authority_unavailable", authorityErr.Error())
+		}
+		if authority.Effect == peer.EffectiveProhibit {
+			return failureResult(call.ID, "action_denied", "prohibited by Primary Peer authority decision "+authority.BasisDecisionID)
+		}
+	}
 	switch decision.Decision {
 	case actionpolicy.DecisionAllow:
 	case actionpolicy.DecisionDeny:
 		return failureResult(call.ID, "action_denied", decision.Message)
 	case actionpolicy.DecisionRequireApproval:
-		if !approved {
+		if !approved && (authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy) {
 			if len(cognitiveexecution.SensitiveToolValues(call, tool)) > 0 {
 				return failureResult(call.ID, "approval_unavailable_for_secret", "credential-bearing operations cannot be serialized into approval requests")
 			}
@@ -387,6 +406,18 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	return toolOutcome(call.ID, outcome, rejections, executionErr)
 }
 
+func authorityScope(tool *inference.Tool, arguments map[string]any) (peer.ActionScope, error) {
+	scope := peer.ActionScope{Capability: tool.CapabilityID, Operation: tool.OperationID}
+	if tool.CapabilityID == communication.Capability && tool.OperationID == communication.OperationSendText {
+		recipient, _, err := parseSendTextArguments(arguments)
+		if err != nil {
+			return peer.ActionScope{}, err
+		}
+		scope.Resource = recipient
+	}
+	return scope, nil
+}
+
 func communicationPeersTool() inference.Tool {
 	return inference.Tool{Name: communication.Capability + inference.ToolNameDelimiter + communication.OperationListPeers,
 		Description:  "List trusted Core principals known to the Doll, their authority classification, identity platforms, and whether an eligible active Gateway Session can carry a message.",
@@ -420,10 +451,9 @@ func (executor *ToolExecutor) sendCommunication(ctx context.Context, correlation
 	if executor.communication == nil {
 		return failureResult(call.ID, "communication_unavailable", "communication service is unavailable")
 	}
-	recipient, recipientOK := call.Arguments["recipient_principal_id"].(string)
-	text, textOK := call.Arguments["text"].(string)
-	if !recipientOK || !textOK || strings.TrimSpace(recipient) == "" || strings.TrimSpace(text) == "" {
-		return failureResult(call.ID, "invalid_arguments", "recipient_principal_id and text are required")
+	recipient, text, parseErr := parseSendTextArguments(call.Arguments)
+	if parseErr != nil {
+		return failureResult(call.ID, "invalid_arguments", parseErr.Error())
 	}
 	result, err := executor.communication.SendText(ctx, communication.SendTextRequest{RecipientPrincipalID: recipient, Text: text, Correlation: communication.Correlation{
 		SessionID: string(correlation.SessionID), TurnID: string(correlation.TurnID), ToolCallID: call.ID,
@@ -452,8 +482,18 @@ func (executor *ToolExecutor) sendCommunication(ctx context.Context, correlation
 	return toolResult
 }
 
+func parseSendTextArguments(arguments map[string]any) (string, string, error) {
+	recipient, recipientOK := arguments["recipient_principal_id"].(string)
+	text, textOK := arguments["text"].(string)
+	recipient = strings.TrimSpace(recipient)
+	if !recipientOK || !textOK || recipient == "" || strings.TrimSpace(text) == "" {
+		return "", "", errors.New("recipient_principal_id and text are required")
+	}
+	return recipient, text, nil
+}
+
 func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, decision actionpolicy.Result) inference.ToolResult {
-	authorityID := executor.ownerID
+	authorityID := ""
 	if executor.peers != nil {
 		if primary, err := executor.peers.Primary(ctx); err == nil {
 			authorityID = string(primary.PeerID)
@@ -475,7 +515,7 @@ func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation c
 		question = "May I execute " + tool.CapabilityID + "/" + tool.OperationID + "?"
 	}
 	request, err := executor.requests.Create(ctx, permissionrequest.CreateRequest{
-		DollID: executor.dollID, OwnerID: authorityID, Origin: permissionrequest.OriginPolicyRequired,
+		DollID: executor.dollID, RecipientPeerID: authorityID, Origin: permissionrequest.OriginPolicyRequired,
 		Action: tool.Name, Question: question, Capability: tool.CapabilityID, Operation: tool.OperationID,
 		Arguments: arguments, ExpiresAt: time.Now().Add(ttl),
 		Correlation: permissionrequest.Correlation{CognitiveRunID: correlation.CognitiveRunID, SessionID: string(correlation.SessionID), TurnID: string(correlation.TurnID), ToolCallID: call.ID, IntentionID: correlation.IntentionID},
@@ -489,7 +529,7 @@ func (executor *ToolExecutor) requestApproval(ctx context.Context, correlation c
 }
 
 // HandlePermissionResolution is the durable continuation boundary invoked by
-// authenticated Owner decisions. The claim is persisted before dispatch, so
+// authenticated Primary Peer decisions. The claim is persisted before dispatch, so
 // replayed decisions and restarts cannot execute the action twice.
 func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, request *permissionrequest.Request) error {
 	if request == nil || executor.requests == nil {
@@ -509,7 +549,7 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 		return err
 	}
 	if claimed.Status == permissionrequest.StatusDenied {
-		outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "owner_denied", Error: "Owner denied the requested action"}
+		outcome := permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "primary_denied", Error: "Primary Peer denied the requested action"}
 		completed, completeErr := executor.requests.CompleteContinuation(ctx, claimed.ID, outcome)
 		if completeErr != nil {
 			return completeErr

@@ -30,7 +30,7 @@ import (
 //  8. Only the exported Doll Card is supplied to destination import.
 //  9. Destination LoadDoll reconstructs Spark from its own persistence.
 //  10. DollID is unchanged.
-//  11. Identity, Soul, Self, Owner, Memories, Drives, Goals, and pending
+//  11. Identity, Soul, Self, legacy provenance, Memories, Drives, Goals, and pending
 //     Intention semantics match the exported Doll.
 //  12. Core-local artifacts are not expected to survive.
 func TestSparkSurvivesDestruction(t *testing.T) {
@@ -93,10 +93,10 @@ func TestSparkSurvivesDestruction(t *testing.T) {
 			Pronouns:    wantPronouns,
 			Tagline:     wantTagline,
 		},
-		Owner:    dollstate.Owner{Content: wantOwnerContent},
-		Memories: dollstate.Memories{Items: originalMemories},
-		Drives:   dollstate.Drives{Items: originalDrives},
-		Goals:    dollstate.Goals{Items: originalGoals},
+		Provenance: []dollstate.Provenance{{Kind: "legacy_owner", Source: "test", Content: wantOwnerContent}},
+		Memories:   dollstate.Memories{Items: originalMemories},
+		Drives:     dollstate.Drives{Items: originalDrives},
+		Goals:      dollstate.Goals{Items: originalGoals},
 		Intentions: dollstate.Intentions{
 			Items: []dollstate.IntentionItem{{
 				ID:          wantIntentionID,
@@ -227,8 +227,8 @@ func TestSparkSurvivesDestruction(t *testing.T) {
 		t.Errorf("Self.Tagline: got %q, want %q", restored.Self.Tagline, wantTagline)
 	}
 
-	if restored.Owner.Content != wantOwnerContent {
-		t.Errorf("Owner.Content: got %q, want %q", restored.Owner.Content, wantOwnerContent)
+	if len(restored.Provenance) != 1 || restored.Provenance[0].Content != wantOwnerContent {
+		t.Errorf("legacy provenance: got %#v, want %q", restored.Provenance, wantOwnerContent)
 	}
 
 	// Memories — verify count and ordering
@@ -307,7 +307,7 @@ func TestSparkSurvivesDestruction(t *testing.T) {
 	}
 	t.Log("AC10 ✓ — DollID is unchanged")
 	// AC11 assertions are interleaved with AC10 above; the consolidated log:
-	t.Log("AC11 ✓ — Identity, Soul, Self, Owner, Memories, Drives, Goals, and pending Intention semantics match the exported Doll")
+	t.Log("AC11 ✓ — Identity, Soul, Self, legacy provenance, Memories, Drives, Goals, and pending Intention semantics match the exported Doll")
 
 	// ── AC12: Core-local artifacts are not expected to survive ──
 	// The source DB was deleted. The destination DB has its own row IDs,

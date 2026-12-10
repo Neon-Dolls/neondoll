@@ -13,7 +13,7 @@ import (
 
 var _ permissionrequest.Store = (*store)(nil)
 
-const permissionRequestColumns = `request_id, doll_id, owner_id, origin, action, question, capability, operation,
+const permissionRequestColumns = `request_id, doll_id, recipient_peer_id, origin, action, question, capability, operation,
 	arguments_json, status, created_at, expires_at, resolved_at, resolving_authority, correlation_json,
 	continuation_status, continuation_result_json, continuation_updated_at,
 	notification_status, notification_lease_until, notification_delivered_at, notification_attempts, notification_error`
@@ -24,7 +24,7 @@ func (s *store) CreatePermissionRequest(ctx context.Context, value *permissionre
 		return fmt.Errorf("encode permission request correlation: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO permission_requests (`+permissionRequestColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, 0, '')`, value.ID, value.DollID, value.OwnerID,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, 0, '')`, value.ID, value.DollID, value.RecipientPeerID,
 		value.Origin, value.Action, value.Question, value.Capability, value.Operation, string(value.Arguments),
 		value.Status, formatTime(value.CreatedAt), formatTime(value.ExpiresAt), value.ResolvingAuthority, string(correlation),
 		value.ContinuationStatus, string(value.ContinuationResult), value.NotificationStatus)
@@ -235,7 +235,7 @@ func scanPermissionRequest(row rowScanner) (*permissionrequest.Request, error) {
 	var value permissionrequest.Request
 	var arguments, createdAt, expiresAt, correlation, continuationResult string
 	var resolvedAt, continuationUpdatedAt, notificationLeaseUntil, notificationDeliveredAt sql.NullString
-	err := row.Scan(&value.ID, &value.DollID, &value.OwnerID, &value.Origin, &value.Action, &value.Question,
+	err := row.Scan(&value.ID, &value.DollID, &value.RecipientPeerID, &value.Origin, &value.Action, &value.Question,
 		&value.Capability, &value.Operation, &arguments, &value.Status, &createdAt, &expiresAt, &resolvedAt,
 		&value.ResolvingAuthority, &correlation, &value.ContinuationStatus, &continuationResult, &continuationUpdatedAt,
 		&value.NotificationStatus, &notificationLeaseUntil, &notificationDeliveredAt, &value.NotificationAttempts, &value.NotificationError)

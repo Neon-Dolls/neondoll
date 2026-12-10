@@ -43,10 +43,10 @@ func TestDecodeSpark(t *testing.T) {
 	}
 
 	// 5. Owner information is loaded.
-	if state.Owner.Content == "" {
+	if legacyOwnerContent(state) == "" {
 		t.Error("Owner content is empty")
 	}
-	if !strings.Contains(state.Owner.Content, "Zero") {
+	if !strings.Contains(legacyOwnerContent(state), "Zero") {
 		t.Error("Owner content does not mention Zero")
 	}
 }

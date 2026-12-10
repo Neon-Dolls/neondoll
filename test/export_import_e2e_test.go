@@ -53,9 +53,7 @@ func representativeSparkState(t *testing.T) *dollstate.DollState {
 			Pronouns:    "she/her",
 			Tagline:     "A little spark of curiosity~",
 		},
-		Owner: dollstate.Owner{
-			Content: "Master Zero is a senior engineer and creator of Dolls.",
-		},
+		Provenance: []dollstate.Provenance{{Kind: "legacy_owner", Source: "test", Content: "Master Zero is a senior engineer and creator of Dolls."}},
 		Memories: dollstate.Memories{
 			Items: []dollstate.MemoryItem{
 				{
@@ -268,9 +266,9 @@ func TestExportImportBoundary(t *testing.T) {
 		t.Errorf("Self.Tagline: got %q, want %q", restored.Self.Tagline, original.Self.Tagline)
 	}
 
-	// Owner
-	if restored.Owner.Content != original.Owner.Content {
-		t.Errorf("Owner.Content: got %q, want %q", restored.Owner.Content, original.Owner.Content)
+	// Legacy Owner material is portable provenance only.
+	if len(restored.Provenance) != 1 || restored.Provenance[0].Content != original.Provenance[0].Content {
+		t.Errorf("Provenance: got %#v, want %#v", restored.Provenance, original.Provenance)
 	}
 
 	// Memories — count and ordering

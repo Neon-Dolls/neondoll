@@ -10,7 +10,7 @@ type DollState struct {
 	Version       int            `json:"version"`
 	Identity      Identity       `json:"identity,omitempty"`
 	Soul          Soul           `json:"soul,omitempty"`
-	Owner         Owner          `json:"owner,omitempty"`
+	Provenance    []Provenance   `json:"provenance,omitempty"`
 	Self          Self           `json:"self,omitempty"`
 	Memories      Memories       `json:"memories,omitempty"`
 	Drives        Drives         `json:"drives,omitempty"`
@@ -35,10 +35,12 @@ type Soul struct {
 	Content  string `json:"content"`
 }
 
-// Owner — the Doll's distinguished owner
-type Owner struct {
-	OwnerID string `json:"owner_id"`
-	Name    string `json:"name"`
+// Provenance preserves non-authoritative source material imported from older
+// portable formats. It never establishes Peer identity, allegiance, or
+// technical authority.
+type Provenance struct {
+	Kind    string `json:"kind"`
+	Source  string `json:"source"`
 	Content string `json:"content,omitempty"`
 }
 

@@ -21,7 +21,6 @@ func TestBuildPlanPrompt_IncludesStateAndOrientation(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious little AI girl."},
-		Owner:    dollstate.Owner{Name: "Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{ID: "d1", Name: "Learn", Description: "Always explore new things"},
@@ -44,7 +43,6 @@ func TestBuildPlanPrompt_IncludesStateAndOrientation(t *testing.T) {
 	wants := []string{
 		"Spark",
 		"A curious little AI girl",
-		"Zero",
 		"Learn",
 		"Always explore",
 		"Phase 3",
@@ -322,7 +320,6 @@ func TestPlan_ContextIncludesOrientation(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious AI."},
-		Owner:    dollstate.Owner{Name: "Master Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{ID: "d-plan", Name: "plan effectively", Description: "Produce actionable plans"},
@@ -354,7 +351,7 @@ func TestPlan_ContextIncludesOrientation(t *testing.T) {
 	}
 	sysMsg := provider.lastReq.Messages[0].Content
 	for _, want := range []string{
-		"Spark", "A curious AI", "Master Zero",
+		"Spark", "A curious AI",
 		"plan effectively", "complete Phase 3", "active",
 		"User discussing Phase 3", "Milestone work needs",
 		"PLANNING", "proposed_action", "should_reorient",
@@ -392,7 +389,6 @@ func TestPlan_ContinuityDriveAcceptance(t *testing.T) {
 	state := &dollstate.DollState{
 		Identity: dollstate.Identity{CanonicalName: "Spark"},
 		Soul:     dollstate.Soul{Content: "A curious little AI girl who loves learning and serving her Master."},
-		Owner:    dollstate.Owner{Name: "Zero"},
 		Drives: dollstate.Drives{
 			Items: []dollstate.DriveItem{
 				{

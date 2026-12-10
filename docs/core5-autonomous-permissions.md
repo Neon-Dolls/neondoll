@@ -6,13 +6,13 @@ existing Body Resolver and Guard path, `deny` is terminal, and
 any Body. Body-local denial, unavailability, and failure remain eligible for
 resolver fallback and never become an action-wide prohibition.
 
-The request records the Doll and configured Owner IDs, capability, operation,
+The request records the Doll and canonical recipient Peer IDs, capability, operation,
 arguments, tool-call ID, and ephemeral Cognitive Run ID. The original
 Cognitive Run is not persisted. Its tool loop receives a correlated
 `approval_required` result containing the permission request ID and may finish
-normally while the Owner decides.
+normally while the current Primary Peer decides.
 
-An authenticated Owner decision still enters through the existing
+An authenticated Primary Peer decision still enters through the existing
 PermissionBridge and presented Session. Approval atomically makes the stored
 action ready. A continuation claim is persisted before execution; the action
 is then re-evaluated against current ActionPolicy and executed through the same
@@ -27,9 +27,11 @@ re-entering Body execution. The stable notification identity
 `permission-outcome:<request-id>` and the original Session, Turn, Cognitive
 Run, and tool-call correlations accompany every handoff.
 
-Production uses `DollState.Owner.OwnerID` as the intended Core Owner principal.
-It must match an Owner principal configured for trusted Gateway identity
-resolution so PermissionBridge can select an eligible active Owner Session.
+Production uses the active canonical Primary Peer as the permission recipient.
+Local administration, Session routing ownership, and configuration possession
+do not supply interpersonal decision authority.
+It must match the canonical Primary Peer resolved from trusted Gateway identity
+so PermissionBridge can select an eligible active participant Session.
 
 ## Failure boundary
 

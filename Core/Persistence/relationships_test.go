@@ -14,6 +14,28 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type recognitionLookupRaceStore struct {
+	peer.Store
+	firstLookup chan struct{}
+	release     chan struct{}
+	once        sync.Once
+}
+
+func (s *recognitionLookupRaceStore) ResolvePeerBinding(ctx context.Context, dollID string, evidence peer.TransportEvidence) (peer.Binding, error) {
+	intercepted := false
+	s.once.Do(func() {
+		intercepted = true
+		close(s.firstLookup)
+	})
+	if intercepted {
+		<-s.release
+		// Model the first SELECT's earlier snapshot even though the competing
+		// recognition committed before the following association lookup.
+		return peer.Binding{}, peer.ErrIdentityNotFound
+	}
+	return s.Store.ResolvePeerBinding(ctx, dollID, evidence)
+}
+
 func TestRelationshipRecognitionRevisionEndingAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "core.db")
 	store, service := openWithOptions(t, path, "doll", peer.WithRelationshipMaxTokens(20))
@@ -223,6 +245,43 @@ func TestConcurrentRelationshipRecognitionKeepsOneCanonicalIdentity(t *testing.T
 	}
 }
 
+func TestRecognitionRechecksAssuranceWhenAssociationAppearsBetweenLookups(t *testing.T) {
+	store, canonicalService := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
+	defer store.Close()
+	evidence := observe(t, canonicalService, "gateway", "snapshot-race")
+	racingStore := &recognitionLookupRaceStore{Store: store.(peer.Store), firstLookup: make(chan struct{}), release: make(chan struct{})}
+	racingService, err := peer.NewService(racingStore, "doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		identity peer.Identity
+		err      error
+	}
+	concurrent := make(chan result, 1)
+	go func() {
+		identity, _, _, recognizeErr := racingService.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID})
+		concurrent <- result{identity: identity, err: recognizeErr}
+	}()
+	<-racingStore.firstLookup
+	canonical, _, _, err := canonicalService.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(racingStore.release)
+	other := <-concurrent
+	if other.err != nil {
+		t.Fatalf("concurrent recognition: %v", other.err)
+	}
+	if other.identity.ID != canonical.ID {
+		t.Fatalf("canonical Peer split: first=%s concurrent=%s", canonical.ID, other.identity.ID)
+	}
+	resolution, err := canonicalService.Resolve(context.Background(), evidence, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || resolution.Status != peer.ResolutionVerified || resolution.PeerID != canonical.ID {
+		t.Fatalf("resolution=%+v err=%v", resolution, err)
+	}
+}
+
 func TestConcurrentRelationshipMutationsAdvanceStateOnce(t *testing.T) {
 	store, service := open(t, filepath.Join(t.TempDir(), "core.db"), "doll")
 	defer store.Close()
@@ -262,20 +321,5 @@ func TestConcurrentRelationshipMutationsAdvanceStateOnce(t *testing.T) {
 	}
 	if successes != 1 || current.StateRevision != relationship.StateRevision+1 {
 		t.Fatalf("successes=%d current=%+v", successes, current)
-	}
-}
-
-func TestProtectedIdentityRelationshipCannotBeEnded(t *testing.T) {
-	store, service := openWithOptions(t, filepath.Join(t.TempDir(), "core.db"), "doll", peer.WithProtectedIdentity("protected"))
-	defer store.Close()
-	evidence := observe(t, service, "gateway", "protected")
-	if _, err := service.EstablishProtected(context.Background(), identity("protected"), peer.BindingRequest{BindingID: "protected-binding", PeerID: "protected", EvidenceID: evidence.EvidenceID}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := store.(peer.Store).EstablishPeerRelationship(context.Background(), "doll", peer.Relationship{PeerID: "protected", RecognizedAt: time.Now().UTC(), Provenance: "trusted-setup"}, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.EndRelationship(context.Background(), "protected", 1); !errors.Is(err, peer.ErrProtectedIdentity) {
-		t.Fatalf("end protected=%v", err)
 	}
 }
