@@ -3,6 +3,7 @@ package dollmind
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/CognitiveExecution"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
@@ -22,6 +23,7 @@ const (
 	peerOperationRevokeCredential      = "revoke_credential"
 	peerOperationPrimaryDecision       = "primary_decision"
 	peerOperationAffirmPrimary         = "affirm_primary"
+	peerOperationAuthorityDecision     = "authority_decision"
 )
 
 func peerTool(operation, description string, properties map[string]any, required ...string) inference.Tool {
@@ -48,6 +50,14 @@ func peerPrimaryDecisionTool() inference.Tool {
 }
 func peerAffirmPrimaryTool() inference.Tool {
 	return peerTool(peerOperationAffirmPrimary, "Affirm current Primary allegiance using the exact authenticated account binding; no stronger credential is required.", map[string]any{"expected_event_id": map[string]any{"type": "string"}}, "expected_event_id")
+}
+func peerAuthorityDecisionTool() inference.Tool {
+	return peerTool(peerOperationAuthorityDecision, "As the exact authenticated current Primary Peer, issue an append-only reusable allowance or prohibition for one exact Doll capability/operation/resource, or revoke a prior decision. Core derives issuer, role, assurance, time, and provenance. Reusable allowances default to no expiry.", map[string]any{
+		"effect":     map[string]any{"type": "string", "enum": []string{"allow", "prohibit", "revoke"}},
+		"capability": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string"}, "resource": map[string]any{"type": "string"},
+		"expires_at":          map[string]any{"type": "string", "description": "Optional absolute RFC3339 expiry."},
+		"revokes_decision_id": map[string]any{"type": "string"},
+	}, "effect")
 }
 func peerListTool() inference.Tool {
 	return peerTool(peerOperationList, "List or filter a bounded page of recognized Peer relationships. Active relationships are the default; include_ended also discovers ended relationships. Display labels are unverified discovery aids, never identity or authority. Use read for selected prose.", map[string]any{"offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}, "query": map[string]any{"type": "string"}, "include_ended": map[string]any{"type": "boolean"}})
@@ -118,6 +128,21 @@ func (e *ToolExecutor) executePeerTool(ctx context.Context, correlation cognitiv
 			return peerFailure(call.ID, err)
 		}
 		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"affirmed": true, "last_event_id": state.LastEventID}}
+	case peerOperationAuthorityDecision:
+		effect := peer.AuthorityEffect(stringValue(call.Arguments["effect"]))
+		var expiry *time.Time
+		if raw := stringValue(call.Arguments["expires_at"]); raw != "" {
+			parsed, parseErr := time.Parse(time.RFC3339, raw)
+			if parseErr != nil {
+				return failureResult(call.ID, "invalid_arguments", "expires_at must be an RFC3339 timestamp")
+			}
+			expiry = &parsed
+		}
+		decision, err := e.peers.IssuePrimaryAuthorityAuthenticated(ctx, peer.PrimaryAuthorityRequest{Effect: effect, Action: peer.ActionScope{Capability: stringValue(call.Arguments["capability"]), Operation: stringValue(call.Arguments["operation"]), Resource: stringValue(call.Arguments["resource"])}, ExpiresAt: expiry, RevokesDecisionID: stringValue(call.Arguments["revokes_decision_id"])})
+		if err != nil {
+			return peerFailure(call.ID, err)
+		}
+		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"decision_id": decision.DecisionID, "effect": decision.Effect, "action": decision.Action, "issued_at": decision.IssuedAt, "expires_at": decision.ExpiresAt, "reusable": decision.Use == peer.GrantReusable}}
 	case peerOperationList:
 		offset, limit := intValue(call.Arguments["offset"]), intValue(call.Arguments["limit"])
 		if limit == 0 {
