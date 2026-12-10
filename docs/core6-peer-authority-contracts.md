@@ -80,6 +80,16 @@ floor. Delegation changes consume accepted TOTP steps in the same SQLite
 transaction as the append; failed or stale allegiance/binding checks publish
 neither the delegation event nor the credential consumption.
 
+The three interpersonal authority-management operations themselves
+(`core.peers/authority_decision`, `delegate_authority`, and
+`revoke_delegation`) are reserved scopes. Live dispatch deliberately exempts
+them from interpersonal reconciliation while configured policy and their own
+authentication remain authoritative. The same Core predicate rejects new
+allowances, prohibitions, and delegation grants targeting those scopes, so a
+write cannot claim to control an operation that dispatch will not reconcile.
+Portable replay remains unchanged, and an existing decision can still be
+revoked by ID.
+
 One-time approval consumption is an append-only portable record containing the
 approval decision, correlation, stable execution-attempt ID, and consumption
 time. Reconciliation returns a pending consumption record on first use. Core

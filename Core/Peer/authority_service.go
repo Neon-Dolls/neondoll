@@ -69,6 +69,11 @@ func (s *Service) IssuePrimaryAuthorityAuthenticated(ctx context.Context, reques
 	if err = ValidateEnforceableActionScope(action); err != nil {
 		return AuthorityDecision{}, err
 	}
+	if request.Effect != EffectRevoke {
+		if err = ValidateNonReservedAuthorityTarget(action); err != nil {
+			return AuthorityDecision{}, err
+		}
+	}
 	id := uuid.NewString()
 	decision := AuthorityDecision{SchemaVersion: SchemaVersion, DecisionID: id, IssuerPeerID: actor.PeerID, IssuerRoleAtIssue: IssuerPrimaryPeer,
 		Subject: AuthoritySubject{DollID: s.dollID}, Action: action, Effect: request.Effect, RevokesDecisionID: strings.TrimSpace(request.RevokesDecisionID),
@@ -128,6 +133,11 @@ func (s *Service) IssueAuthorityAuthenticated(ctx context.Context, request Prima
 	if err = ValidateEnforceableActionScope(action); err != nil {
 		return AuthorityDecision{}, err
 	}
+	if request.Effect != EffectRevoke {
+		if err = ValidateNonReservedAuthorityTarget(action); err != nil {
+			return AuthorityDecision{}, err
+		}
+	}
 	now, id := s.clock().UTC(), uuid.NewString()
 	decision := AuthorityDecision{SchemaVersion: SchemaVersion, DecisionID: id, IssuerPeerID: actor.PeerID, IssuerRoleAtIssue: IssuerPeer,
 		Subject: AuthoritySubject{DollID: s.dollID}, Action: action, Effect: request.Effect,
@@ -186,6 +196,11 @@ func (s *Service) changeDelegationAuthenticated(ctx context.Context, kind Delega
 	action := ActionScope{Capability: strings.TrimSpace(request.Action.Capability), Operation: strings.TrimSpace(request.Action.Operation), Resource: strings.TrimSpace(request.Action.Resource)}
 	if err = ValidateEnforceableActionScope(action); err != nil {
 		return DelegationEvent{}, err
+	}
+	if kind == DelegationGranted {
+		if err = ValidateNonReservedAuthorityTarget(action); err != nil {
+			return DelegationEvent{}, err
+		}
 	}
 	verified, step, err := s.verifyCredential(ctx, actor.PeerID, credential)
 	if err != nil {

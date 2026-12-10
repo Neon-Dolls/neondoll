@@ -3,6 +3,7 @@ package dollmind
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +134,66 @@ func TestDelegationGrantAcceptsTOTPAndConsumesStepAtomically(t *testing.T) {
 	}
 	delegations, err := service.AuthorityDelegations(context.Background())
 	if err != nil || len(delegations) != 1 {
+		t.Fatalf("delegations=%+v err=%v", delegations, err)
+	}
+}
+
+func TestReservedAuthorityManagementScopesCannotBeRecorded(t *testing.T) {
+	clock := time.Unix(1_853_000_000, 0).UTC()
+	store, service, primaryCtx, _, _ := delegatedAuthorityFixture(t, filepath.Join(t.TempDir(), "core.db"), &clock, true)
+	defer store.Close()
+	executor := NewToolExecutor(body.NewRegistry(), body.NewGuard(body.NewRegistry(), &recordingAuthority{}), actionpolicy.Default(), "doll", WithPeerRelationships(service))
+	authorityTool, delegationTool := peerAuthorityDecisionTool(), peerDelegateAuthorityTool()
+	reserved := []struct{ name, operation string }{
+		{"authority decision", peer.AuthorityManagementDecisionOperation},
+		{"delegation grant", peer.AuthorityManagementDelegateOperation},
+		{"delegation revocation", peer.AuthorityManagementRevocationOperation},
+	}
+	for _, scope := range reserved {
+		for _, effect := range []string{"allow", "prohibit"} {
+			t.Run(scope.name+"/"+effect, func(t *testing.T) {
+				result := executor.ExecuteCall(primaryCtx, inference.ToolCall{ID: scope.operation + "-" + effect, Name: authorityTool.Name, Arguments: map[string]any{
+					"effect": effect, "capability": peer.AuthorityManagementCapability, "operation": scope.operation,
+				}}, &authorityTool)
+				if result.Status != inference.ToolResultFailure || result.Error == nil || !strings.Contains(result.Error.Message, "reserved for authority management") {
+					t.Fatalf("result=%+v", result)
+				}
+			})
+		}
+		t.Run(scope.name+"/delegate", func(t *testing.T) {
+			result := executor.ExecuteCall(primaryCtx, inference.ToolCall{ID: scope.operation + "-delegate", Name: delegationTool.Name, Arguments: map[string]any{
+				"grantee_peer_id": "ordinary", "capability": peer.AuthorityManagementCapability, "operation": scope.operation,
+				"credential": "a sufficiently long bootstrap passphrase",
+			}}, &delegationTool)
+			if result.Status != inference.ToolResultFailure || result.Error == nil || !strings.Contains(result.Error.Message, "reserved for authority management") {
+				t.Fatalf("result=%+v", result)
+			}
+		})
+	}
+	if decisions, err := service.AuthorityDecisions(context.Background()); err != nil || len(decisions) != 0 {
+		t.Fatalf("decisions=%+v err=%v", decisions, err)
+	}
+	if delegations, err := service.AuthorityDelegations(context.Background()); err != nil || len(delegations) != 0 {
+		t.Fatalf("delegations=%+v err=%v", delegations, err)
+	}
+
+	positive := executor.ExecuteCall(primaryCtx, inference.ToolCall{ID: "supported-grant", Name: delegationTool.Name, Arguments: map[string]any{
+		"grantee_peer_id": "ordinary", "capability": communication.Capability, "operation": communication.OperationSendText,
+		"resource": "recipient", "credential": "a sufficiently long bootstrap passphrase",
+	}}, &delegationTool)
+	if positive.Status != inference.ToolResultSuccess {
+		t.Fatalf("positive grant=%+v", positive)
+	}
+	delegationID := positive.Result["delegation_id"].(string)
+	revokeTool := peerRevokeDelegationTool()
+	revoked := executor.ExecuteCall(primaryCtx, inference.ToolCall{ID: "supported-revoke", Name: revokeTool.Name, Arguments: map[string]any{
+		"delegation_id": delegationID, "credential": "a sufficiently long bootstrap passphrase",
+	}}, &revokeTool)
+	if revoked.Status != inference.ToolResultSuccess {
+		t.Fatalf("positive revoke=%+v", revoked)
+	}
+	delegations, err := service.AuthorityDelegations(context.Background())
+	if err != nil || len(delegations) != 1 || delegations[0].RevokedAt == nil {
 		t.Fatalf("delegations=%+v err=%v", delegations, err)
 	}
 }

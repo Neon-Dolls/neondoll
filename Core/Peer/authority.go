@@ -1,11 +1,21 @@
 package peer
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 )
+
+const (
+	AuthorityManagementCapability          = "core.peers"
+	AuthorityManagementDecisionOperation   = "authority_decision"
+	AuthorityManagementDelegateOperation   = "delegate_authority"
+	AuthorityManagementRevocationOperation = "revoke_delegation"
+)
+
+var ErrReservedAuthorityManagementScope = errors.New("peer: operation is reserved for authority management")
 
 type AuthorityEffect string
 
@@ -38,6 +48,29 @@ type ActionScope struct {
 	Capability string `json:"capability"`
 	Operation  string `json:"operation"`
 	Resource   string `json:"resource,omitempty"`
+}
+
+// IsReservedAuthorityManagementScope is the single definition shared by live
+// dispatch and trusted writes. These operations remain subject to configured
+// policy and their own authentication, but interpersonal authority history
+// cannot prohibit or authorize the mechanisms that manage that history.
+func IsReservedAuthorityManagementScope(scope ActionScope) bool {
+	if strings.TrimSpace(scope.Capability) != AuthorityManagementCapability {
+		return false
+	}
+	switch strings.TrimSpace(scope.Operation) {
+	case AuthorityManagementDecisionOperation, AuthorityManagementDelegateOperation, AuthorityManagementRevocationOperation:
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateNonReservedAuthorityTarget(scope ActionScope) error {
+	if IsReservedAuthorityManagementScope(scope) {
+		return fmt.Errorf("%w: %s/%s", ErrReservedAuthorityManagementScope, scope.Capability, scope.Operation)
+	}
+	return nil
 }
 
 // ValidateEnforceableActionScope rejects resource-scoped records for

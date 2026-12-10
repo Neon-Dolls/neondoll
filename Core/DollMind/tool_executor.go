@@ -306,7 +306,7 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	// Canonical interpersonal authority is reconciled at the existing
 	// pre-dispatch policy boundary. It cannot bypass configured Core policy,
 	// approval gates, Body Guard, or external authorization.
-	if executor.peers != nil && !(tool.CapabilityID == peerCapability && (tool.OperationID == peerOperationAuthorityDecision || tool.OperationID == peerOperationDelegateAuthority || tool.OperationID == peerOperationRevokeDelegation)) {
+	if executor.peers != nil && !peer.IsReservedAuthorityManagementScope(scope) {
 		var authorityErr error
 		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved})
 		if authorityErr != nil {

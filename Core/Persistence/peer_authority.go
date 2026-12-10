@@ -21,6 +21,11 @@ func (s *store) AppendPrimaryAuthorityDecision(ctx context.Context, dollID strin
 	if err := peer.ValidateEnforceableActionScope(decision.Action); err != nil {
 		return peer.AuthorityDecision{}, err
 	}
+	if decision.Effect != peer.EffectRevoke {
+		if err := peer.ValidateNonReservedAuthorityTarget(decision.Action); err != nil {
+			return peer.AuthorityDecision{}, err
+		}
+	}
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return peer.AuthorityDecision{}, err
@@ -122,6 +127,11 @@ func (s *store) AppendOrdinaryAuthorityDecision(ctx context.Context, dollID stri
 	if err := peer.ValidateEnforceableActionScope(decision.Action); err != nil {
 		return peer.AuthorityDecision{}, err
 	}
+	if decision.Effect != peer.EffectRevoke {
+		if err := peer.ValidateNonReservedAuthorityTarget(decision.Action); err != nil {
+			return peer.AuthorityDecision{}, err
+		}
+	}
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return peer.AuthorityDecision{}, err
@@ -217,6 +227,11 @@ func (s *store) AppendPrimaryDelegationEvent(ctx context.Context, dollID string,
 	}
 	if err := peer.ValidateEnforceableActionScope(event.Action); err != nil {
 		return peer.DelegationEvent{}, err
+	}
+	if event.Type == peer.DelegationGranted {
+		if err := peer.ValidateNonReservedAuthorityTarget(event.Action); err != nil {
+			return peer.DelegationEvent{}, err
+		}
 	}
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
