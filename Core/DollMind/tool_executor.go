@@ -206,7 +206,7 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 		tools = append(tools, selfReadTool(), selfRevisionTool())
 	}
 	if executor.peers != nil {
-		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool(), peerAuthorityDecisionTool())
+		tools = append(tools, peerListTool(), peerReadTool(), peerRecognizeTool(), peerReviseTool(), peerEndTool(), peerPrimaryTool(), peerRequestPrimaryReleaseTool(), peerEnrollCredentialTool(), peerRevokeCredentialTool(), peerPrimaryDecisionTool(), peerAffirmPrimaryTool(), peerAuthorityDecisionTool(), peerDelegateAuthorityTool(), peerRevokeDelegationTool())
 	}
 	if executor.skills != nil {
 		tools = append(tools, skillListTool(), skillReadTool())
@@ -306,7 +306,7 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	// Canonical interpersonal authority is reconciled at the existing
 	// pre-dispatch policy boundary. It cannot bypass configured Core policy,
 	// approval gates, Body Guard, or external authorization.
-	if executor.peers != nil && !(tool.CapabilityID == peerCapability && tool.OperationID == peerOperationAuthorityDecision) {
+	if executor.peers != nil && !(tool.CapabilityID == peerCapability && (tool.OperationID == peerOperationAuthorityDecision || tool.OperationID == peerOperationDelegateAuthority || tool.OperationID == peerOperationRevokeDelegation)) {
 		var authorityErr error
 		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved})
 		if authorityErr != nil {

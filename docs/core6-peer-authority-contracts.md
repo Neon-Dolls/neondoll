@@ -60,6 +60,26 @@ minimum reconciliation boundary, not a full delegation-management lifecycle.
 Authentication or Peer recognition alone never supplies authority. Primary
 Peer decisions require no delegation and retain unconditional precedence.
 
+Core 6 M8.2 makes that boundary operational. Delegation grants and revocations
+are append-only Core records. The current Primary must act through the exact
+authenticated binding and freshly re-verify with an enrolled passphrase or
+TOTP; Core derives the issuer, reverified assurance, time, and provenance.
+Each grant creates a new delegation generation. Ordinary decisions are valid
+only under the exact scope and lifetime of the generation that covered their
+issuance. Revoking or expiring it immediately removes those decisions from
+live reconciliation, and a later same-scope grant does not reactivate them.
+The current Primary can always supersede an ordinary decision with a Primary
+decision, and Primary decisions win regardless of cross-issuer timestamps.
+The production tool boundary currently supports the exact Doll subject used by
+dispatch. It does not accept Peer-subject records that no live operation can
+enforce.
+
+The live delegation and decision append paths share the rollback-safe Core
+authority clock. Expiry is absolute and must be later than the effective clock
+floor. Delegation changes consume accepted TOTP steps in the same SQLite
+transaction as the append; failed or stale allegiance/binding checks publish
+neither the delegation event nor the credential consumption.
+
 One-time approval consumption is an append-only portable record containing the
 approval decision, correlation, stable execution-attempt ID, and consumption
 time. Reconciliation returns a pending consumption record on first use. Core
@@ -120,7 +140,6 @@ status.
   integration design.
 - Atomic persistence of one-time consumption with production execution
   continuation is deferred; M1.2 deliberately fails closed after consumption.
-- Ordinary-Peer delegation management remains deferred. M7.2 adds bounded
-  current relationship-description storage without treating prose as authority.
-- Equal-timestamp tie-breaker production generation must be standardized when
-  persisted authority writes are introduced.
+- Portable one-time approval consumption and DollCard authority import/export
+  remain deferred; M8.2 does not turn a one-time continuation into a reusable
+  decision.
