@@ -267,6 +267,19 @@ func createSchema(db *sql.DB) error {
 			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 		);
 		CREATE INDEX IF NOT EXISTS peer_authority_order ON peer_authority_decisions(doll_id, issued_at, tie_breaker, decision_id);
+		CREATE TABLE IF NOT EXISTS peer_authority_delegation_events (
+			doll_id TEXT NOT NULL,
+			sequence INTEGER NOT NULL,
+			event_id TEXT NOT NULL,
+			delegation_id TEXT NOT NULL,
+			event_at TEXT NOT NULL,
+			tie_breaker TEXT NOT NULL,
+			event_json TEXT NOT NULL,
+			PRIMARY KEY (doll_id, sequence),
+			UNIQUE (doll_id, event_id),
+			FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+		);
+		CREATE INDEX IF NOT EXISTS peer_authority_delegation_order ON peer_authority_delegation_events(doll_id, event_at, tie_breaker, event_id);
 		CREATE TABLE IF NOT EXISTS peer_authority_clock (
 			doll_id TEXT PRIMARY KEY,
 			high_water_at TEXT NOT NULL,

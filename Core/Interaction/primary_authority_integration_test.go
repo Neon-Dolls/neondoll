@@ -13,6 +13,7 @@ import (
 	externalidentity "github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	inference "github.com/Neon-Dolls/neondoll/Core/Inference"
 	interaction "github.com/Neon-Dolls/neondoll/Core/Interaction"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	persistence "github.com/Neon-Dolls/neondoll/Core/Persistence"
 	session "github.com/Neon-Dolls/neondoll/Core/Session"
@@ -33,6 +34,31 @@ type authorityToolHandler struct {
 
 type recordingCommunication struct {
 	requests []communication.SendTextRequest
+}
+
+type delegatedAuthorityHandler struct {
+	executor *dollmind.ToolExecutor
+	toolName string
+	args     map[string]any
+	result   inference.ToolResult
+}
+
+func (h *delegatedAuthorityHandler) HandleInteraction(ctx context.Context, _ *session.InteractionSession, event *events.Event) (*events.Event, error) {
+	var selected *inference.Tool
+	for _, candidate := range h.executor.Tools() {
+		if candidate.Name == h.toolName {
+			copy := candidate
+			selected = &copy
+			break
+		}
+	}
+	if selected == nil {
+		t := events.NewResponse(event.ID, event.DollID, "missing tool")
+		return &t, nil
+	}
+	h.result = h.executor.ExecuteCall(ctx, inference.ToolCall{ID: "delegated-authority", Name: selected.Name, Arguments: h.args}, selected)
+	response := events.NewResponse(event.ID, event.DollID, "authority processed")
+	return &response, nil
 }
 
 func (s *recordingCommunication) ListPeers(context.Context) ([]communication.Peer, error) {
@@ -198,6 +224,65 @@ func TestPrimaryAuthorityDecisionUsesAuthenticatedGatewayToolPath(t *testing.T) 
 	}
 	if handler.result.Status != inference.ToolResultFailure {
 		t.Fatalf("ordinary Peer result=%+v", handler.result)
+	}
+}
+
+func TestDelegatedAuthorityUsesAuthenticatedGatewayToolPath(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	resolver, peers, err := peerfixture.New(context.Background(), store, "doll",
+		peerfixture.Binding{PeerID: "primary", BindingID: "primary-binding", Gateway: "gateway", Platform: "telegram", Subject: "primary-account", Protected: true},
+		peerfixture.Binding{PeerID: "ordinary", BindingID: "ordinary-binding", Gateway: "gateway", Platform: "telegram", Subject: "ordinary-account"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryEvidence, err := store.(peer.Store).LoadPeerEvidence(context.Background(), "doll", peer.GatewayEvidenceID("gateway", "telegram", "primary-account"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryAttribution := peer.NewInteractionAttribution(primaryEvidence)
+	primaryAttribution.SetInitialRecognized("primary", "primary-binding")
+	if _, err = peers.EnrollCredentialAuthenticated(peer.WithInteractionAttribution(context.Background(), primaryAttribution), peer.CredentialPassphrase, "a sufficiently long delegation passphrase", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ordinaryEvidenceID := peer.GatewayEvidenceID("gateway", "telegram", "ordinary-account")
+	if _, _, _, err = peers.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: ordinaryEvidenceID, Provenance: "gateway-integration"}); err != nil {
+		t.Fatal(err)
+	}
+
+	registry := body.NewRegistry()
+	actionBody := &authorityTestBody{}
+	if err = registry.Register(actionBody); err != nil {
+		t.Fatal(err)
+	}
+	executor := dollmind.NewToolExecutor(registry, body.NewGuard(registry, allowBodyAuthority{}), actionpolicy.Default(), "doll", dollmind.WithPeerRelationships(peers))
+	handler := &delegatedAuthorityHandler{executor: executor, toolName: "core.peers__delegate_authority", args: map[string]any{
+		"grantee_peer_id": "ordinary", "capability": "test.echo", "operation": "run", "credential": "a sufficiently long delegation passphrase",
+	}}
+	sessions := session.New(store.(session.Store))
+	created, err := sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway"}, ExternalConversationRef: "delegated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, _ := interaction.NewRouter(sessions, handler)
+	ingress, _ := interaction.NewGatewayIngress(externalidentity.GatewayInstanceID("gateway"), resolver, sessions, router)
+	event := events.NewDollMessage("delegate", "doll", "delegate this action")
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "primary-account"}, &event); err != nil || handler.result.Status != inference.ToolResultSuccess {
+		t.Fatalf("delegate ingress err=%v result=%+v", err, handler.result)
+	}
+	handler.toolName = "core.peers__authority_decision"
+	handler.args = map[string]any{"effect": "prohibit", "capability": "test.echo", "operation": "run"}
+	event = events.NewDollMessage("ordinary-decision", "doll", "prohibit this action")
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "ordinary-account"}, &event); err != nil || handler.result.Status != inference.ToolResultSuccess {
+		t.Fatalf("ordinary ingress err=%v result=%+v", err, handler.result)
+	}
+	actionTool := inference.Tool{Name: "test.echo__run", CapabilityID: "test.echo", OperationID: "run", InputSchema: map[string]any{"type": "object"}}
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "delegated-prohibition", Name: actionTool.Name}, &actionTool)
+	if result.Status != inference.ToolResultFailure || result.Error == nil || result.Error.Code != "action_denied" || actionBody.executions != 0 {
+		t.Fatalf("dispatch=%+v executions=%d", result, actionBody.executions)
 	}
 }
 

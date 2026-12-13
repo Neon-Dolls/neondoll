@@ -1,11 +1,21 @@
 package peer
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 )
+
+const (
+	AuthorityManagementCapability          = "core.peers"
+	AuthorityManagementDecisionOperation   = "authority_decision"
+	AuthorityManagementDelegateOperation   = "delegate_authority"
+	AuthorityManagementRevocationOperation = "revoke_delegation"
+)
+
+var ErrReservedAuthorityManagementScope = errors.New("peer: operation is reserved for authority management")
 
 type AuthorityEffect string
 
@@ -40,6 +50,29 @@ type ActionScope struct {
 	Resource   string `json:"resource,omitempty"`
 }
 
+// IsReservedAuthorityManagementScope is the single definition shared by live
+// dispatch and trusted writes. These operations remain subject to configured
+// policy and their own authentication, but interpersonal authority history
+// cannot prohibit or authorize the mechanisms that manage that history.
+func IsReservedAuthorityManagementScope(scope ActionScope) bool {
+	if strings.TrimSpace(scope.Capability) != AuthorityManagementCapability {
+		return false
+	}
+	switch strings.TrimSpace(scope.Operation) {
+	case AuthorityManagementDecisionOperation, AuthorityManagementDelegateOperation, AuthorityManagementRevocationOperation:
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateNonReservedAuthorityTarget(scope ActionScope) error {
+	if IsReservedAuthorityManagementScope(scope) {
+		return fmt.Errorf("%w: %s/%s", ErrReservedAuthorityManagementScope, scope.Capability, scope.Operation)
+	}
+	return nil
+}
+
 // ValidateEnforceableActionScope rejects resource-scoped records for
 // operations whose dispatch target Core cannot derive canonically. Empty
 // resources remain exact, non-wildcard scopes for every operation.
@@ -64,6 +97,7 @@ type AuthorityDecision struct {
 	DecisionID        string           `json:"decision_id"`
 	IssuerPeerID      ID               `json:"issuer_peer_id"`
 	IssuerRoleAtIssue IssuerRole       `json:"issuer_role_at_issue"`
+	DelegationID      string           `json:"delegation_id,omitempty"`
 	Subject           AuthoritySubject `json:"subject"`
 	Action            ActionScope      `json:"action"`
 	Effect            AuthorityEffect  `json:"effect"`
@@ -87,6 +121,9 @@ func (d AuthorityDecision) Validate() error {
 	}
 	if d.ExpiresAt != nil && !d.ExpiresAt.After(d.IssuedAt) {
 		return fmt.Errorf("%w: expiry", ErrInvalidDecision)
+	}
+	if d.IssuerRoleAtIssue == IssuerPrimaryPeer && d.DelegationID != "" {
+		return ErrInvalidDecision
 	}
 	switch d.Effect {
 	case EffectAllow:
@@ -159,6 +196,108 @@ type Delegation struct {
 	VerifiedAt         time.Time        `json:"verified_at"`
 	Assurance          Assurance        `json:"assurance"`
 	Provenance         string           `json:"provenance"`
+}
+
+type DelegationEventType string
+
+const (
+	DelegationGranted DelegationEventType = "grant"
+	DelegationRevoked DelegationEventType = "revoke"
+)
+
+// DelegationEvent is the append-only portable history from which active
+// delegation generations are projected. A later grant always has a new
+// DelegationID, so revoking an older generation cannot make its decisions
+// effective again when a similarly scoped delegation is granted later.
+type DelegationEvent struct {
+	SchemaVersion int                 `json:"schema_version"`
+	EventID       string              `json:"event_id"`
+	Type          DelegationEventType `json:"type"`
+	DelegationID  string              `json:"delegation_id"`
+	GrantorPeerID ID                  `json:"grantor_peer_id"`
+	GranteePeerID ID                  `json:"grantee_peer_id"`
+	Subject       AuthoritySubject    `json:"subject"`
+	Action        ActionScope         `json:"action"`
+	At            time.Time           `json:"at"`
+	ExpiresAt     *time.Time          `json:"expires_at,omitempty"`
+	TieBreaker    string              `json:"tie_breaker"`
+	VerifiedAt    time.Time           `json:"verified_at"`
+	Assurance     Assurance           `json:"assurance"`
+	Provenance    string              `json:"provenance"`
+}
+
+func (e DelegationEvent) Validate() error {
+	if e.SchemaVersion != SchemaVersion || strings.TrimSpace(e.EventID) == "" || strings.TrimSpace(e.DelegationID) == "" ||
+		!validID(e.GrantorPeerID) || !validID(e.GranteePeerID) ||
+		strings.TrimSpace(e.Subject.DollID) == "" || strings.TrimSpace(e.Action.Capability) == "" || strings.TrimSpace(e.Action.Operation) == "" ||
+		e.At.IsZero() || e.VerifiedAt.IsZero() || strings.TrimSpace(e.TieBreaker) == "" || e.Assurance != AssuranceReverified || strings.TrimSpace(e.Provenance) == "" {
+		return ErrInvalidDecision
+	}
+	if e.Type != DelegationGranted && e.Type != DelegationRevoked {
+		return ErrInvalidDecision
+	}
+	if e.Type == DelegationGranted {
+		if e.GrantorPeerID == e.GranteePeerID || e.ExpiresAt != nil && !e.ExpiresAt.After(e.At) {
+			return fmt.Errorf("%w: delegation expiry", ErrInvalidDecision)
+		}
+	} else if e.ExpiresAt != nil {
+		return ErrInvalidDecision
+	}
+	return nil
+}
+
+// ReplayDelegations validates and projects append-only delegation history.
+func ReplayDelegations(events []DelegationEvent) ([]Delegation, error) {
+	ordered := append([]DelegationEvent(nil), events...)
+	for _, event := range ordered {
+		if err := event.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if !ordered[i].At.Equal(ordered[j].At) {
+			return ordered[i].At.Before(ordered[j].At)
+		}
+		if ordered[i].TieBreaker != ordered[j].TieBreaker {
+			return ordered[i].TieBreaker < ordered[j].TieBreaker
+		}
+		return ordered[i].EventID < ordered[j].EventID
+	})
+	byID := make(map[string]int)
+	seenEvents := make(map[string]bool)
+	values := make([]Delegation, 0)
+	for _, event := range ordered {
+		if seenEvents[event.EventID] {
+			return nil, fmt.Errorf("%w: duplicate delegation event", ErrInvalidDecision)
+		}
+		seenEvents[event.EventID] = true
+		switch event.Type {
+		case DelegationGranted:
+			if _, exists := byID[event.DelegationID]; exists {
+				return nil, fmt.Errorf("%w: duplicate delegation", ErrInvalidDecision)
+			}
+			value := Delegation{SchemaVersion: SchemaVersion, DelegationID: event.DelegationID, GrantorPeerID: event.GrantorPeerID,
+				GrantorRoleAtIssue: IssuerPrimaryPeer, GranteePeerID: event.GranteePeerID, Subject: event.Subject, Action: event.Action,
+				IssuedAt: event.At, ExpiresAt: event.ExpiresAt, VerifiedAt: event.VerifiedAt, Assurance: event.Assurance, Provenance: event.Provenance}
+			if err := value.Validate(); err != nil {
+				return nil, err
+			}
+			values = append(values, value)
+			byID[event.DelegationID] = len(values) - 1
+		case DelegationRevoked:
+			index, exists := byID[event.DelegationID]
+			if !exists {
+				return nil, fmt.Errorf("%w: invalid delegation revocation", ErrInvalidDecision)
+			}
+			target := &values[index]
+			if target.RevokedAt != nil || target.GranteePeerID != event.GranteePeerID || target.Subject != event.Subject || target.Action != event.Action || event.At.Before(target.IssuedAt) {
+				return nil, fmt.Errorf("%w: invalid delegation revocation", ErrInvalidDecision)
+			}
+			at := event.At
+			target.RevokedAt = &at
+		}
+	}
+	return values, nil
 }
 
 func (d Delegation) Validate() error {
@@ -235,6 +374,9 @@ func ReconcileAuthority(records []AuthorityDecision, delegations []Delegation, c
 			if !ok || target.Subject != record.Subject || target.Action != record.Action {
 				return AuthorityResult{}, fmt.Errorf("%w: invalid revocation target", ErrInvalidDecision)
 			}
+			if record.IssuerRoleAtIssue == IssuerPeer && target.DelegationID != record.DelegationID {
+				return AuthorityResult{}, fmt.Errorf("%w: delegation generation mismatch", ErrInvalidDecision)
+			}
 			if record.IssuerRoleAtIssue != IssuerPrimaryPeer && (target.IssuerRoleAtIssue == IssuerPrimaryPeer || target.IssuerPeerID != record.IssuerPeerID) {
 				return AuthorityResult{}, fmt.Errorf("%w: unauthorized revocation", ErrInvalidDecision)
 			}
@@ -292,7 +434,7 @@ func validateDelegations(delegations []Delegation) error {
 
 func hasDelegation(record AuthorityDecision, delegations []Delegation, at time.Time) bool {
 	for _, delegation := range delegations {
-		if delegation.GranteePeerID == record.IssuerPeerID && delegation.Subject == record.Subject && delegation.Action == record.Action &&
+		if (record.DelegationID == "" || delegation.DelegationID == record.DelegationID) && delegation.GranteePeerID == record.IssuerPeerID && delegation.Subject == record.Subject && delegation.Action == record.Action &&
 			!record.IssuedAt.Before(delegation.IssuedAt) && !record.IssuedAt.After(at) && !delegation.VerifiedAt.After(at) &&
 			(delegation.ExpiresAt == nil || delegation.ExpiresAt.After(at)) && (delegation.RevokedAt == nil || delegation.RevokedAt.After(at)) {
 			return true

@@ -49,6 +49,8 @@ const (
 	OperationPrimaryEstablish ProtectedOperation = "primary.establish"
 	OperationPrimaryRelease   ProtectedOperation = "primary.release"
 	OperationPrimaryTransfer  ProtectedOperation = "primary.transfer"
+	OperationDelegationGrant  ProtectedOperation = "authority.delegation.grant"
+	OperationDelegationRevoke ProtectedOperation = "authority.delegation.revoke"
 )
 
 func (s *Service) AffirmPrimaryAuthenticated(ctx context.Context, expected string) (PrimaryState, error) {
