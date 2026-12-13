@@ -160,6 +160,18 @@ func (g *Guard) Execute(req ExecutionRequest) ExecutionResult {
 // cancellation and deadlines to Bodies that support context-aware execution.
 // Authority, resolution, and correlation semantics are otherwise identical.
 func (g *Guard) ExecuteContext(ctx context.Context, req ExecutionRequest) ExecutionResult {
+	return g.executeContext(ctx, req, nil)
+}
+
+// ExecuteContextBeforeInvoke preserves Guard's indivisible authorization and
+// invocation path while allowing Core to durably cross an execution boundary
+// after every final Guard check and immediately before Body invocation.
+// Returning an error prevents invocation.
+func (g *Guard) ExecuteContextBeforeInvoke(ctx context.Context, req ExecutionRequest, beforeInvoke func() error) ExecutionResult {
+	return g.executeContext(ctx, req, beforeInvoke)
+}
+
+func (g *Guard) executeContext(ctx context.Context, req ExecutionRequest, beforeInvoke func() error) ExecutionResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -210,6 +222,11 @@ func (g *Guard) ExecuteContext(ctx context.Context, req ExecutionRequest) Execut
 		result := terminal(req, StatusDenied, authRes.Reason, authRes.Message)
 		result.DenialScope = authRes.Scope
 		return result
+	}
+	if beforeInvoke != nil {
+		if err := beforeInvoke(); err != nil {
+			return terminal(req, StatusFailed, "pre_invocation_failed", err.Error())
+		}
 	}
 
 	// 5. Invoke the Body operation with the same request that was

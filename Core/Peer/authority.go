@@ -164,6 +164,24 @@ type AuthorityQuery struct {
 	At                      time.Time
 }
 
+// CanonicalActionScope derives the enforceable resource from the same
+// operation arguments that dispatch consumes. Unknown operations are
+// resource-less; model-supplied generic resource fields are never trusted.
+func CanonicalActionScope(capability, operation string, arguments map[string]any) (ActionScope, error) {
+	scope := ActionScope{Capability: strings.TrimSpace(capability), Operation: strings.TrimSpace(operation)}
+	if scope.Capability == "core.communication" && scope.Operation == "send_text" {
+		value, ok := arguments["recipient_principal_id"].(string)
+		scope.Resource = strings.TrimSpace(value)
+		if !ok || scope.Resource == "" {
+			return ActionScope{}, fmt.Errorf("%w: recipient_principal_id is required", ErrInvalidDecision)
+		}
+	}
+	if err := ValidateEnforceableActionScope(scope); err != nil {
+		return ActionScope{}, err
+	}
+	return scope, nil
+}
+
 type EffectiveEffect string
 
 const (

@@ -22,6 +22,10 @@ type ExecutionRequest struct {
 	ExecutionID string
 	Doll        string
 	Arguments   map[string]any
+	// BeforeFirstInvoke runs after a candidate passes Guard's final checks
+	// and immediately before the first Body invocation. It is called at most
+	// once successfully across fallback candidates.
+	BeforeFirstInvoke func() error
 }
 
 // Attempt is one independently guarded, correlated Body execution.
@@ -67,19 +71,30 @@ func (coordinator *Coordinator) Execute(ctx context.Context, resolved Result, re
 	}
 
 	outcome := ExecutionOutcome{Attempts: make([]Attempt, 0, len(resolved.Eligible))}
+	committed := request.BeforeFirstInvoke == nil
+	beforeInvoke := func() error {
+		if committed {
+			return nil
+		}
+		if err := request.BeforeFirstInvoke(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
 	for index, candidate := range resolved.Eligible {
 		if err := ctx.Err(); err != nil {
 			return outcome, err
 		}
 		attemptID := fmt.Sprintf("%s/attempt/%d", request.ExecutionID, index+1)
-		result := coordinator.guard.ExecuteContext(ctx, body.ExecutionRequest{
+		result := coordinator.guard.ExecuteContextBeforeInvoke(ctx, body.ExecutionRequest{
 			ExecutionID: attemptID,
 			Doll:        request.Doll,
 			Body:        candidate.Body.ID(),
 			Capability:  resolved.Requirement.Capability,
 			Operation:   resolved.Requirement.Operation,
 			Arguments:   request.Arguments,
-		})
+		}, beforeInvoke)
 		outcome.Attempts = append(outcome.Attempts, Attempt{BodyID: candidate.Body.ID(), ExecutionID: attemptID, Result: result})
 		outcome.Result = &outcome.Attempts[len(outcome.Attempts)-1].Result
 
@@ -99,6 +114,9 @@ func (coordinator *Coordinator) Execute(ctx context.Context, resolved Result, re
 				return outcome, ErrTerminalExecution
 			}
 		case body.StatusUnavailable, body.StatusFailed:
+			if result.ErrorCode == "pre_invocation_failed" {
+				return outcome, ErrTerminalExecution
+			}
 			continue
 		default:
 			return outcome, ErrTerminalExecution

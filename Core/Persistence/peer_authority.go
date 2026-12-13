@@ -457,29 +457,29 @@ func (s *store) ListAuthorityDelegationEvents(ctx context.Context, dollID string
 // committed decision is also a lower bound, covering restart during wall-clock
 // rollback before any prior evaluation was checkpointed.
 func (s *store) LoadAuthorityDecisionsAt(ctx context.Context, dollID string, observed time.Time) ([]peer.AuthorityDecision, time.Time, error) {
-	records, _, effective, err := s.LoadAuthorityStateAt(ctx, dollID, observed)
+	records, _, _, effective, err := s.LoadAuthorityStateAt(ctx, dollID, observed)
 	return records, effective, err
 }
 
-func (s *store) LoadAuthorityStateAt(ctx context.Context, dollID string, observed time.Time) ([]peer.AuthorityDecision, []peer.Delegation, time.Time, error) {
+func (s *store) LoadAuthorityStateAt(ctx context.Context, dollID string, observed time.Time) ([]peer.AuthorityDecision, []peer.Delegation, []peer.ApprovalConsumption, time.Time, error) {
 	if observed.IsZero() {
-		return nil, nil, time.Time{}, peer.ErrInvalidDecision
+		return nil, nil, nil, time.Time{}, peer.ErrInvalidDecision
 	}
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	defer w.rollback(context.Background())
 	effective, _, _, err := authorityTimeFloor(ctx, w.conn, dollID, observed)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?) ON CONFLICT(doll_id) DO UPDATE SET high_water_at=excluded.high_water_at`, dollID, effective.Format(time.RFC3339Nano)); err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	rows, err := w.conn.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY sequence`, dollID)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	var records []peer.AuthorityDecision
 	for rows.Next() {
@@ -487,29 +487,54 @@ func (s *store) LoadAuthorityStateAt(ctx context.Context, dollID string, observe
 		var record peer.AuthorityDecision
 		if err = rows.Scan(&data); err != nil {
 			rows.Close()
-			return nil, nil, time.Time{}, err
+			return nil, nil, nil, time.Time{}, err
 		}
 		if json.Unmarshal(data, &record) != nil {
 			rows.Close()
-			return nil, nil, time.Time{}, peer.ErrInvalidDecision
+			return nil, nil, nil, time.Time{}, peer.ErrInvalidDecision
 		}
 		records = append(records, record)
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	rows.Close()
 	events, err := listDelegationEventsConn(ctx, w.conn, dollID)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	delegations, err := peer.ReplayDelegations(events)
 	if err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
+	}
+	consumptions, err := listApprovalConsumptionsConn(ctx, w.conn, dollID)
+	if err != nil {
+		return nil, nil, nil, time.Time{}, err
 	}
 	if err = w.commit(ctx); err != nil {
-		return nil, nil, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
-	return records, delegations, effective, nil
+	return records, delegations, consumptions, effective, nil
+}
+
+func listApprovalConsumptionsConn(ctx context.Context, conn *sql.Conn, dollID string) ([]peer.ApprovalConsumption, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT consumption_json FROM peer_approval_consumptions WHERE doll_id=? ORDER BY consumed_at,consumption_id`, dollID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var values []peer.ApprovalConsumption
+	for rows.Next() {
+		var data []byte
+		var value peer.ApprovalConsumption
+		if err = rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(data, &value) != nil || value.Validate() != nil {
+			return nil, peer.ErrInvalidDecision
+		}
+		values = append(values, value)
+	}
+	return values, rows.Err()
 }

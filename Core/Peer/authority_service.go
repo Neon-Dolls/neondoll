@@ -15,7 +15,7 @@ type authorityStore interface {
 	AppendPrimaryDelegationEvent(context.Context, string, DelegationEvent, string, InteractionAttributionSnapshot, CredentialAuthorization) (DelegationEvent, error)
 	ListAuthorityDecisions(context.Context, string) ([]AuthorityDecision, error)
 	ListAuthorityDelegationEvents(context.Context, string) ([]DelegationEvent, error)
-	LoadAuthorityStateAt(context.Context, string, time.Time) ([]AuthorityDecision, []Delegation, time.Time, error)
+	LoadAuthorityStateAt(context.Context, string, time.Time) ([]AuthorityDecision, []Delegation, []ApprovalConsumption, time.Time, error)
 }
 
 // PrimaryAuthorityRequest contains only the decision content the authenticated
@@ -265,11 +265,11 @@ func (s *Service) ReconcileCurrent(ctx context.Context, query AuthorityQuery) (A
 	if s == nil || !ok {
 		return AuthorityResult{}, ErrInvalidDecision
 	}
-	records, delegations, effectiveAt, err := store.LoadAuthorityStateAt(ctx, s.dollID, s.clock().UTC())
+	records, delegations, consumptions, effectiveAt, err := store.LoadAuthorityStateAt(ctx, s.dollID, s.clock().UTC())
 	if err != nil {
 		return AuthorityResult{}, err
 	}
 	query.Subject.DollID = s.dollID
 	query.At = effectiveAt
-	return ReconcileAuthority(records, delegations, nil, query)
+	return ReconcileAuthority(records, delegations, consumptions, query)
 }

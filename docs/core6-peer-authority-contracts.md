@@ -90,18 +90,50 @@ write cannot claim to control an operation that dispatch will not reconcile.
 Portable replay remains unchanged, and an existing decision can still be
 revoked by ID.
 
-One-time approval consumption is an append-only portable record containing the
+Core 6 M8.3 makes one-time approval consumption operational. The append-only
+record contains the
 approval decision, correlation, stable execution-attempt ID, and consumption
-time. Reconciliation returns a pending consumption record on first use. Core
-must durably commit that record before dispatching the attempt. Once present,
+time. The IDs and exact action scope are derived from the persisted permission
+request and its canonical dispatch arguments, never from a resumed tool call.
+For Body execution, resolver eligibility is only a precheck. Body Guard repeats
+capability availability and authority checks for each candidate. Immediately
+after the first candidate passes those final checks, Core atomically appends
+the one-time decision and consumption and advances the durable continuation
+past its dispatch point; only then may Guard invoke that Body. Fallback Bodies
+within the same logical action reuse the committed consumption rather than
+requiring another approval. Built-in side effects cross the same durable
+boundary immediately before their dispatch. Once present,
 the approval cannot authorize another attempt—including a replay using the
 same attempt ID or a retry using a different one. This fail-closed ordering
-avoids duplicate execution across retries, restart, and DollCard migration. A
-crash after consumption but before dispatch can strand the approval; resolving
-that ambiguous boundary requires operational continuation state and remains
-outside this contract-only milestone. Approval-gated queries report
+avoids duplicate execution across retries and restart. Approval-gated queries report
 `require_approval` after consumption rather than falling through to autonomy.
 Ordinary queries retain the autonomy default.
+
+Continuation recovery distinguishes a safe, pre-dispatch claim from the
+committed dispatch boundary. Missing Body availability—including a Body that
+becomes unavailable between resolver selection and Guard—or a transaction that
+definitely rolls back before dispatch returns the claim to `ready` without
+spending the approval. If commit returns an uncertain result, Core reads the
+persisted continuation before deciding whether it is safe to requeue. A restart after the
+atomic commit records an explicit ambiguous terminal outcome and never retries
+the side effect; outcome notification has its own durable retry lifecycle.
+Configured policy and live prohibitions are rechecked on resume. Body Guard and
+external authorization remain independent boundaries and cannot be bypassed by
+the one-time record. A persistence failure at the atomic commit leaves both the
+continuation and authority history uncommitted, so dispatch cannot begin.
+If the approving Peer is no longer the current Primary at commit time, Core
+durably rejects that continuation, queues its normal outcome notification, and
+continues replaying later requests. It appends no decision or consumption for
+the stale approval. Notification transport failure is distinct from durable
+queue failure: once a failed delivery is successfully returned to the pending
+queue, Gateway startup and continuation replay proceed. The normal retry loop
+delivers it later without repeating action dispatch. Failure to persist that
+requeue remains an operational error and is surfaced.
+
+Only a successful Primary-state read showing no active Primary or a different
+Primary is classified as stale. SQL and state-decoding failures retain the
+pre-dispatch claim semantics: Core inspects the persisted continuation, safely
+requeues a definitely rolled-back claim, and spends no approval.
 
 Reconciliation is deterministic:
 
@@ -148,8 +180,5 @@ status.
 - Trusted import verification of historical issuer role, delegation
   provenance, and consumption history needs a later persistence/DollCard
   integration design.
-- Atomic persistence of one-time consumption with production execution
-  continuation is deferred; M1.2 deliberately fails closed after consumption.
-- Portable one-time approval consumption and DollCard authority import/export
-  remain deferred; M8.2 does not turn a one-time continuation into a reusable
-  decision.
+- DollCard authority import/export remains deferred. Operational consumption
+  is durable in Core SQLite but is not yet part of a portable archive pipeline.
