@@ -161,11 +161,11 @@ func (s *store) CommitPermissionContinuationDispatch(ctx context.Context, id per
 	}
 	var stateJSON []byte
 	if err = w.conn.QueryRowContext(ctx, `SELECT state_json FROM peer_primary_state WHERE doll_id=?`, request.DollID).Scan(&stateJSON); err != nil {
-		return nil, peer.ErrInsufficientAssurance
+		return nil, peer.ErrStalePrimary
 	}
 	var state peer.PrimaryState
 	if json.Unmarshal(stateJSON, &state) != nil || string(state.PeerID) != request.RecipientPeerID {
-		return nil, peer.ErrInsufficientAssurance
+		return nil, peer.ErrStalePrimary
 	}
 	effective, _, _, err := authorityTimeFloor(ctx, w.conn, request.DollID, observed)
 	if err != nil {

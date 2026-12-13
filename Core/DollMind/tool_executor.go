@@ -278,7 +278,22 @@ func (executor *ToolExecutor) recordReflectiveOutcome(correlation cognitiveexecu
 	}
 }
 
-func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, approval *peer.ApprovalConsumption) inference.ToolResult {
+type continuationApproval struct {
+	requests    *permissionrequest.Manager
+	requestID   permissionrequest.ID
+	consumption *peer.ApprovalConsumption
+	err         error
+}
+
+func (approval *continuationApproval) commit(ctx context.Context) error {
+	if approval == nil || approval.consumption != nil {
+		return nil
+	}
+	approval.consumption, approval.err = approval.requests.CommitContinuationDispatch(ctx, approval.requestID)
+	return approval.err
+}
+
+func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, approval *continuationApproval) inference.ToolResult {
 	if tool == nil {
 		return failureResult(call.ID, "unknown_tool", "tool definition not found")
 	}
@@ -329,6 +344,11 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		}
 	default:
 		return failureResult(call.ID, "invalid_configuration", "action policy returned an invalid decision")
+	}
+	if approval != nil && executor.isBuiltinTool(tool) {
+		if err := approval.commit(ctx); err != nil {
+			return failureResult(call.ID, "approval_commit_failed", err.Error())
+		}
 	}
 	if tool.CapabilityID == communication.Capability {
 		switch tool.OperationID {
@@ -402,6 +422,12 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		ExecutionID: "tool_" + call.ID,
 		Doll:        executor.dollID,
 		Arguments:   call.Arguments,
+		BeforeFirstInvoke: func() error {
+			if approval == nil {
+				return nil
+			}
+			return approval.commit(ctx)
+		},
 	})
 	return toolOutcome(call.ID, outcome, rejections, executionErr)
 }
@@ -592,21 +618,18 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 			return releaseErr
 		}
 	}
-	consumption, err := executor.requests.CommitContinuationDispatch(ctx, claimed.ID)
-	if err != nil {
-		if errors.Is(err, permissionrequest.ErrUnauthorized) {
-			completed, completeErr := executor.requests.CompleteContinuation(ctx, claimed.ID, permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "action_denied", Error: err.Error()})
-			if completeErr != nil {
-				return completeErr
-			}
-			return executor.notifyCompletedOutcome(ctx, completed)
-		}
-		return err
-	}
+	approval := &continuationApproval{requests: executor.requests, requestID: claimed.ID}
 	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{
 		SessionID: session.ID(claimed.Correlation.SessionID), TurnID: session.TurnID(claimed.Correlation.TurnID), CognitiveRunID: claimed.Correlation.CognitiveRunID, IntentionID: claimed.Correlation.IntentionID,
 		OperationStartedAt: claimed.CreatedAt,
-	}, inference.ToolCall{ID: callID, Name: tool.Name, Arguments: arguments}, tool, consumption)
+	}, inference.ToolCall{ID: callID, Name: tool.Name, Arguments: arguments}, tool, approval)
+	if approval.err != nil {
+		return executor.handleDispatchCommitFailure(ctx, claimed, approval.err)
+	}
+	if approval.consumption == nil && result.Error != nil && (result.Error.Code == "no_eligible_body" || result.Error.Code == "unavailable") {
+		_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
+		return releaseErr
+	}
 	outcome := permissionrequest.ContinuationOutcome{Success: result.Status == inference.ToolResultSuccess, ExecutionID: result.ExecutionID}
 	if result.Result != nil {
 		outcome.Output, _ = json.Marshal(result.Result)
@@ -619,6 +642,42 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 		return err
 	}
 	return executor.notifyCompletedOutcome(ctx, completed)
+}
+
+func (executor *ToolExecutor) handleDispatchCommitFailure(ctx context.Context, claimed *permissionrequest.Request, commitErr error) error {
+	if errors.Is(commitErr, peer.ErrStalePrimary) {
+		completed, err := executor.requests.CompleteContinuation(ctx, claimed.ID, permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "stale_primary", Error: "the approving Primary Peer is no longer current"})
+		if err != nil {
+			return err
+		}
+		// The durable notification remains queued if immediate delivery fails;
+		// a stale request must not block later startup replay.
+		_ = executor.notifyCompletedOutcome(ctx, completed)
+		return nil
+	}
+	current, loadErr := executor.requests.Get(ctx, claimed.ID)
+	if loadErr != nil {
+		return errors.Join(commitErr, loadErr)
+	}
+	switch current.ContinuationStatus {
+	case permissionrequest.ContinuationClaimed:
+		_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
+		if releaseErr != nil {
+			return errors.Join(commitErr, releaseErr)
+		}
+		return nil
+	case permissionrequest.ContinuationRunning:
+		completed, err := executor.requests.CompleteContinuation(ctx, claimed.ID, permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "dispatch_commit_ambiguous", Error: "approval dispatch commit status was uncertain; the action was not retried"})
+		if err != nil {
+			return errors.Join(commitErr, err)
+		}
+		_ = executor.notifyCompletedOutcome(ctx, completed)
+		return nil
+	case permissionrequest.ContinuationSucceeded, permissionrequest.ContinuationFailed:
+		return executor.notifyCompletedOutcome(ctx, current)
+	default:
+		return commitErr
+	}
 }
 
 const permissionNotificationLease = 5 * time.Minute

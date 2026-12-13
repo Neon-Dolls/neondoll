@@ -95,9 +95,14 @@ record contains the
 approval decision, correlation, stable execution-attempt ID, and consumption
 time. The IDs and exact action scope are derived from the persisted permission
 request and its canonical dispatch arguments, never from a resumed tool call.
-Core atomically appends the one-time decision and consumption and advances the
-durable continuation past its dispatch point before invoking any Body, Gateway,
-or other side effect. Once present,
+For Body execution, resolver eligibility is only a precheck. Body Guard repeats
+capability availability and authority checks for each candidate. Immediately
+after the first candidate passes those final checks, Core atomically appends
+the one-time decision and consumption and advances the durable continuation
+past its dispatch point; only then may Guard invoke that Body. Fallback Bodies
+within the same logical action reuse the committed consumption rather than
+requiring another approval. Built-in side effects cross the same durable
+boundary immediately before their dispatch. Once present,
 the approval cannot authorize another attempt—including a replay using the
 same attempt ID or a retry using a different one. This fail-closed ordering
 avoids duplicate execution across retries and restart. Approval-gated queries report
@@ -105,14 +110,21 @@ avoids duplicate execution across retries and restart. Approval-gated queries re
 Ordinary queries retain the autonomy default.
 
 Continuation recovery distinguishes a safe, pre-dispatch claim from the
-committed dispatch boundary. Missing Body availability before that commit may
-return the claim to `ready` without spending the approval. A restart after the
+committed dispatch boundary. Missing Body availability—including a Body that
+becomes unavailable between resolver selection and Guard—or a transaction that
+definitely rolls back before dispatch returns the claim to `ready` without
+spending the approval. If commit returns an uncertain result, Core reads the
+persisted continuation before deciding whether it is safe to requeue. A restart after the
 atomic commit records an explicit ambiguous terminal outcome and never retries
 the side effect; outcome notification has its own durable retry lifecycle.
 Configured policy and live prohibitions are rechecked on resume. Body Guard and
 external authorization remain independent boundaries and cannot be bypassed by
 the one-time record. A persistence failure at the atomic commit leaves both the
 continuation and authority history uncommitted, so dispatch cannot begin.
+If the approving Peer is no longer the current Primary at commit time, Core
+durably rejects that continuation, queues its normal outcome notification, and
+continues replaying later requests. It appends no decision or consumption for
+the stale approval.
 
 Reconciliation is deterministic:
 
