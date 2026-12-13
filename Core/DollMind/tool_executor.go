@@ -230,13 +230,13 @@ func (executor *ToolExecutor) Tools() []inference.Tool {
 // ExecuteCall authorizes an action before discovery, resolves candidates from
 // trusted Registry state, then executes resolver ordering through Guard.
 func (executor *ToolExecutor) ExecuteCall(ctx context.Context, call inference.ToolCall, tool *inference.Tool) inference.ToolResult {
-	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{}, call, tool, false)
+	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{}, call, tool, nil)
 	executor.recordReflectiveOutcome(cognitiveexecution.ToolCorrelation{}, call, tool, result)
 	return result
 }
 
 func (executor *ToolExecutor) ExecuteCorrelatedCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool) inference.ToolResult {
-	result := executor.executeCall(ctx, correlation, call, tool, false)
+	result := executor.executeCall(ctx, correlation, call, tool, nil)
 	executor.recordReflectiveOutcome(correlation, call, tool, result)
 	return result
 }
@@ -278,7 +278,7 @@ func (executor *ToolExecutor) recordReflectiveOutcome(correlation cognitiveexecu
 	}
 }
 
-func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, approved bool) inference.ToolResult {
+func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cognitiveexecution.ToolCorrelation, call inference.ToolCall, tool *inference.Tool, approval *peer.ApprovalConsumption) inference.ToolResult {
 	if tool == nil {
 		return failureResult(call.ID, "unknown_tool", "tool definition not found")
 	}
@@ -308,7 +308,7 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	// approval gates, Body Guard, or external authorization.
 	if executor.peers != nil && !peer.IsReservedAuthorityManagementScope(scope) {
 		var authorityErr error
-		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !approved})
+		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && approval == nil})
 		if authorityErr != nil {
 			return failureResult(call.ID, "authority_unavailable", authorityErr.Error())
 		}
@@ -321,7 +321,7 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	case actionpolicy.DecisionDeny:
 		return failureResult(call.ID, "action_denied", decision.Message)
 	case actionpolicy.DecisionRequireApproval:
-		if !approved && (authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy) {
+		if approval == nil && (authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy) {
 			if len(cognitiveexecution.SensitiveToolValues(call, tool)) > 0 {
 				return failureResult(call.ID, "approval_unavailable_for_secret", "credential-bearing operations cannot be serialized into approval requests")
 			}
@@ -407,15 +407,19 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 }
 
 func authorityScope(tool *inference.Tool, arguments map[string]any) (peer.ActionScope, error) {
-	scope := peer.ActionScope{Capability: tool.CapabilityID, Operation: tool.OperationID}
-	if tool.CapabilityID == communication.Capability && tool.OperationID == communication.OperationSendText {
-		recipient, _, err := parseSendTextArguments(arguments)
-		if err != nil {
-			return peer.ActionScope{}, err
-		}
-		scope.Resource = recipient
+	return peer.CanonicalActionScope(tool.CapabilityID, tool.OperationID, arguments)
+}
+
+func (executor *ToolExecutor) isBuiltinTool(tool *inference.Tool) bool {
+	if tool == nil {
+		return false
 	}
-	return scope, nil
+	switch tool.CapabilityID {
+	case communication.Capability, memoryCapability, selfCapability, peerCapability, skillCapability, packageSourceCapability, cognitionCapability:
+		return true
+	default:
+		return false
+	}
 }
 
 func communicationPeersTool() inference.Tool {
@@ -560,19 +564,49 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 	if len(claimed.Arguments) > 0 && json.Unmarshal(claimed.Arguments, &arguments) != nil {
 		arguments = nil
 	}
-	callID := claimed.Correlation.ToolCallID
-	if callID == "" {
-		callID = "permission_" + string(claimed.ID)
-	}
+	callID := permissionrequest.ExecutionAttemptID(claimed.ID)
 	tool := &inference.Tool{Name: claimed.Action, CapabilityID: claimed.Capability, OperationID: claimed.Operation}
+	policyDecision := executor.actionPolicy.Evaluate(actionpolicy.Request{Doll: executor.dollID, Capability: tool.CapabilityID, Operation: tool.OperationID, Arguments: arguments})
+	if policyDecision.Decision == actionpolicy.DecisionDeny {
+		completed, completeErr := executor.requests.CompleteContinuation(ctx, claimed.ID, permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "action_denied", Error: policyDecision.Message})
+		if completeErr != nil {
+			return completeErr
+		}
+		return executor.notifyCompletedOutcome(ctx, completed)
+	}
+	// Resolve Body availability before spending the one-time approval. This is
+	// the only retryable claimed state; after the atomic commit below, recovery
+	// is deliberately ambiguous and never redispatches.
+	if !executor.isBuiltinTool(tool) {
+		if executor.registry == nil || executor.coordinator == nil {
+			_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
+			return releaseErr
+		}
+		constraints := bodyresolver.TaskConstraints{}
+		if tool.TargetBodyID != "" {
+			constraints.AllowedBodyIDs = []body.BodyID{body.BodyID(tool.TargetBodyID)}
+		}
+		_, resolveErr := bodyresolver.Resolve(bodyresolver.ActionRequirement{Capability: tool.CapabilityID, Operation: tool.OperationID}, constraints, executor.ownerPolicy, executor.registryCandidates())
+		if resolveErr != nil {
+			_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
+			return releaseErr
+		}
+	}
+	consumption, err := executor.requests.CommitContinuationDispatch(ctx, claimed.ID)
+	if err != nil {
+		if errors.Is(err, permissionrequest.ErrUnauthorized) {
+			completed, completeErr := executor.requests.CompleteContinuation(ctx, claimed.ID, permissionrequest.ContinuationOutcome{Success: false, ErrorCode: "action_denied", Error: err.Error()})
+			if completeErr != nil {
+				return completeErr
+			}
+			return executor.notifyCompletedOutcome(ctx, completed)
+		}
+		return err
+	}
 	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{
 		SessionID: session.ID(claimed.Correlation.SessionID), TurnID: session.TurnID(claimed.Correlation.TurnID), CognitiveRunID: claimed.Correlation.CognitiveRunID, IntentionID: claimed.Correlation.IntentionID,
 		OperationStartedAt: claimed.CreatedAt,
-	}, inference.ToolCall{ID: callID, Name: tool.Name, Arguments: arguments}, tool, true)
-	if result.Error != nil && (result.Error.Code == "no_eligible_body" || result.Error.Code == "unavailable") {
-		_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
-		return releaseErr
-	}
+	}, inference.ToolCall{ID: callID, Name: tool.Name, Arguments: arguments}, tool, consumption)
 	outcome := permissionrequest.ContinuationOutcome{Success: result.Status == inference.ToolResultSuccess, ExecutionID: result.ExecutionID}
 	if result.Result != nil {
 		outcome.Output, _ = json.Marshal(result.Result)

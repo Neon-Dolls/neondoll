@@ -18,6 +18,7 @@ type resolverBody struct {
 	unavailableOnGuard bool
 	executionError     error
 	executions         int
+	lastArguments      map[string]any
 }
 
 func (candidate *resolverBody) ID() body.BodyID     { return candidate.id }
@@ -42,6 +43,7 @@ func (candidate *resolverBody) ResolveCapability(capability, operation string) e
 }
 func (candidate *resolverBody) Execute(request body.ExecutionRequest) (*body.ExecutionResult, error) {
 	candidate.executions++
+	candidate.lastArguments = request.Arguments
 	if candidate.executionError != nil {
 		return nil, candidate.executionError
 	}

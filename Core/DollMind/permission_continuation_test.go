@@ -13,6 +13,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Body"
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -23,6 +24,69 @@ import (
 type permissionPolicy struct {
 	mu       sync.Mutex
 	decision actionpolicy.Decision
+}
+
+func TestOneTimeApprovalConsumptionBindsPersistedRequestAndSurvivesRestart(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "one-time"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"one-time": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "caller-tool-id", Arguments: map[string]any{"value": "persisted"}}, echoTool(""))
+	if result.Error == nil || result.Error.PermissionRequestID == "" {
+		t.Fatalf("approval result=%#v", result)
+	}
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A caller-controlled continuation copy cannot change the persisted action.
+	approved.Arguments = json.RawMessage(`{"value":"altered"}`)
+	approved.Correlation.ToolCallID = "altered-attempt"
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 || candidate.lastArguments["value"] != "persisted" {
+		t.Fatalf("executions=%d arguments=%#v", candidate.executions, candidate.lastArguments)
+	}
+	decisions, err := primary.AuthorityDecisions(context.Background())
+	if err != nil || len(decisions) != 1 || decisions[0].Use != peer.GrantOneTime || decisions[0].CorrelationID != string(id) {
+		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+	authority, err := primary.ReconcileCurrent(context.Background(), peer.AuthorityQuery{Action: peer.ActionScope{Capability: "test.echo", Operation: "run"}, CorrelationID: string(id), AttemptID: "another-attempt", RequireExplicitApproval: true})
+	if err != nil || authority.Effect != peer.EffectiveRequireApproval {
+		t.Fatalf("spent authority=%#v error=%v", authority, err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := persistence.NewStore(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	restartedRequests := permissionrequest.New(reopened.(permissionrequest.Store), policy)
+	restartedPrimary, err := peer.NewService(reopened.(peer.Store), "doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"one-time": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(restartedPrimary), WithPermissionRequests(restartedRequests, time.Hour))
+	if err = restarted.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("restart replay dispatched %d times", candidate.executions)
+	}
 }
 
 func (policy *permissionPolicy) Evaluate(actionpolicy.Request) actionpolicy.Result {
@@ -269,6 +333,9 @@ func TestRestartMarksClaimedApprovedContinuationAmbiguousWithoutReexecution(t *t
 	if _, err = requests.ClaimContinuation(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = requests.CommitContinuationDispatch(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
 	if err = store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +490,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 		bodyFixture.id: {Decision: body.AuthorityAllow},
 	}}
 	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "autonomous-doll",
-		WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
+		WithPeerRelationships(testPrimaryService(t, store, "autonomous-doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{Content: `{"summary":"act autonomously","matters":true,"reason":"goal requires action"}`},
 		{ToolCalls: []inference.ToolCall{{ID: "pulse-action", Name: "test.echo__run", Arguments: map[string]any{"value": "hello"}}}},
@@ -458,7 +525,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 		t.Fatalf("approval tool result=%#v", toolResult)
 	}
 
-	approved, err := requests.Approve(context.Background(), request.ID, "owner-1")
+	approved, err := requests.Approve(context.Background(), request.ID, "owner")
 	if err != nil || approved.ContinuationStatus != permissionrequest.ContinuationReady {
 		t.Fatalf("approved=%#v error=%v", approved, err)
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/google/uuid"
 )
 
@@ -124,6 +125,18 @@ func (m *Manager) ReleaseContinuation(ctx context.Context, id ID) (*Request, err
 		return nil, ErrInvalidTransition
 	}
 	return clone(current), nil
+}
+
+// CommitContinuationDispatch atomically spends the persisted approval and
+// crosses the point after which external execution may have occurred.
+func (m *Manager) CommitContinuationDispatch(ctx context.Context, id ID) (*peer.ApprovalConsumption, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	store, ok := m.store.(DispatchStore)
+	if !ok {
+		return nil, ErrInvalidTransition
+	}
+	return store.CommitPermissionContinuationDispatch(ctx, id, m.clock.Now().UTC())
 }
 
 func (m *Manager) CompleteContinuation(ctx context.Context, id ID, outcome ContinuationOutcome) (*Request, error) {

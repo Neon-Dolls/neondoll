@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 )
 
 type ID string
@@ -32,6 +34,7 @@ const (
 	ContinuationNone      ContinuationStatus = ""
 	ContinuationWaiting   ContinuationStatus = "waiting"
 	ContinuationReady     ContinuationStatus = "ready"
+	ContinuationClaimed   ContinuationStatus = "claimed"
 	ContinuationRunning   ContinuationStatus = "running"
 	ContinuationSucceeded ContinuationStatus = "succeeded"
 	ContinuationFailed    ContinuationStatus = "failed"
@@ -138,6 +141,10 @@ type Store interface {
 	HasUnresolvedPermissionForIntention(context.Context, string, ID) (bool, error)
 }
 
+type DispatchStore interface {
+	CommitPermissionContinuationDispatch(context.Context, ID, time.Time) (*peer.ApprovalConsumption, error)
+}
+
 // ResolutionHandler continues a durable decision after the authenticated
 // boundary records it. Implementations must be idempotent across replay.
 type ResolutionHandler interface {
@@ -149,3 +156,7 @@ type ResolutionReplayer interface {
 }
 
 func OutcomeNotificationID(id ID) string { return "permission-outcome:" + string(id) }
+
+func ApprovalDecisionID(id ID) string    { return "permission-approval:" + string(id) }
+func ExecutionAttemptID(id ID) string    { return "permission-attempt:" + string(id) }
+func ApprovalConsumptionID(id ID) string { return "permission-consumption:" + string(id) }
