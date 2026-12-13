@@ -652,8 +652,7 @@ func (executor *ToolExecutor) handleDispatchCommitFailure(ctx context.Context, c
 		}
 		// The durable notification remains queued if immediate delivery fails;
 		// a stale request must not block later startup replay.
-		_ = executor.notifyCompletedOutcome(ctx, completed)
-		return nil
+		return executor.notifyCompletedOutcome(ctx, completed)
 	}
 	current, loadErr := executor.requests.Get(ctx, claimed.ID)
 	if loadErr != nil {
@@ -671,8 +670,7 @@ func (executor *ToolExecutor) handleDispatchCommitFailure(ctx context.Context, c
 		if err != nil {
 			return errors.Join(commitErr, err)
 		}
-		_ = executor.notifyCompletedOutcome(ctx, completed)
-		return nil
+		return executor.notifyCompletedOutcome(ctx, completed)
 	case permissionrequest.ContinuationSucceeded, permissionrequest.ContinuationFailed:
 		return executor.notifyCompletedOutcome(ctx, current)
 	default:

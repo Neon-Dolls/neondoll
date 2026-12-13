@@ -385,6 +385,81 @@ type recoveryStore struct {
 	release   chan struct{}
 }
 
+var errInjectedNotificationRequeue = errors.New("injected notification requeue persistence failure")
+
+type dispatchNotificationFailureStore struct {
+	permissionrequest.Store
+	branch      string
+	failRequeue bool
+}
+
+func (store *dispatchNotificationFailureStore) CommitPermissionContinuationDispatch(ctx context.Context, id permissionrequest.ID, at time.Time) (*peer.ApprovalConsumption, error) {
+	if store.branch == "stale" {
+		return nil, peer.ErrStalePrimary
+	}
+	consumption, err := store.Store.(permissionrequest.DispatchStore).CommitPermissionContinuationDispatch(ctx, id, at)
+	if err != nil {
+		return nil, err
+	}
+	return consumption, errors.New("injected uncertain commit result")
+}
+
+func (store *dispatchNotificationFailureStore) ReleasePermissionOutcomeNotification(ctx context.Context, id permissionrequest.ID, message string, at time.Time) (bool, error) {
+	if store.failRequeue {
+		return false, errInjectedNotificationRequeue
+	}
+	return store.Store.ReleasePermissionOutcomeNotification(ctx, id, message, at)
+}
+
+func TestDispatchFailureNotificationReplayClassification(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		branch      string
+		failRequeue bool
+	}{
+		{name: "stale durably requeued", branch: "stale"},
+		{name: "stale requeue persistence failure", branch: "stale", failRequeue: true},
+		{name: "ambiguous durably requeued", branch: "ambiguous"},
+		{name: "ambiguous requeue persistence failure", branch: "ambiguous", failRequeue: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer base.Close()
+			policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+			wrapped := &dispatchNotificationFailureStore{Store: base.(permissionrequest.Store), branch: test.branch, failRequeue: test.failRequeue}
+			requests := permissionrequest.New(wrapped, policy)
+			primary := testPrimaryService(t, base, "doll", "owner")
+			candidate := &resolverBody{id: body.BodyID("never-dispatch-" + test.branch)}
+			registry := body.NewRegistry()
+			if err = registry.Register(candidate); err != nil {
+				t.Fatal(err)
+			}
+			authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{candidate.id: {Decision: body.AuthorityAllow}}}
+			executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+			executor.SetPermissionResolutionNotifier(&permissionNotifier{failures: 100})
+			result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "notification-" + test.branch}, echoTool(""))
+			id := permissionrequest.ID(result.Error.PermissionRequestID)
+			if _, err = requests.Approve(context.Background(), id, "owner"); err != nil {
+				t.Fatal(err)
+			}
+			err = executor.ReplayPermissionResolutions(context.Background())
+			if test.failRequeue {
+				if !errors.Is(err, errInjectedNotificationRequeue) {
+					t.Fatalf("error=%v, want persistence failure", err)
+				}
+			} else if err != nil {
+				t.Fatalf("durably requeued delivery blocked replay: %v", err)
+			}
+			if candidate.executions != 0 {
+				t.Fatalf("action dispatched %d times", candidate.executions)
+			}
+		})
+	}
+}
+
 func (store *recoveryStore) RecoverInterruptedPermissionContinuations(ctx context.Context, result json.RawMessage, at time.Time) (int64, error) {
 	store.mu.Lock()
 	store.calls++
