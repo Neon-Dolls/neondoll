@@ -52,6 +52,26 @@ tie-breaker, provenance, assurance, and optional absolute expiry. Reusable
 allowances default to no expiry. One-time approvals require an exact
 correlation ID and never become reusable. There is no session-duration grant.
 
+### Permission choices
+
+Core 6 M8.4 presents three choices on the existing permission request: deny,
+approve once, and approve for future use. Reusable approval uses the same
+authenticated Gateway decision boundary and durable continuation as the other
+choices. In one SQLite transaction Core loads the persisted request, derives
+its Doll, capability, operation, and canonical resource, revalidates the exact
+acting binding and current Primary, appends the reusable authority decision,
+and resolves the request.
+
+The reusable grant has no expiry unless the Primary explicitly provides an
+absolute expiry later than the rollback-safe authority clock. Unsupported or
+reserved scopes are rejected; Core never widens them or silently falls back to
+approve-once. The original action resumes through ordinary live reconciliation
+and crosses the durable dispatch boundary without creating an
+`ApprovalConsumption`. If the grant expires or is revoked before that boundary,
+it cannot satisfy the approval gate. Replayed decisions use the stable
+request-derived decision ID and cannot append another grant or repeat a
+completed continuation.
+
 An ordinary Peer decision is effective only when accompanied by a verified,
 currently applicable delegation from the Primary Peer for the exact subject,
 capability, operation, and resource. Delegations record stable identities,

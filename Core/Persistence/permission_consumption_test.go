@@ -70,3 +70,68 @@ func TestPermissionDispatchConsumptionRollbackIsAtomic(t *testing.T) {
 		t.Fatalf("spent authority=%#v error=%v", authority, err)
 	}
 }
+
+func TestReusablePermissionGrantRollbackIsAtomic(t *testing.T) {
+	store, service, authenticated, now, path := authorityFixture(t)
+	defer store.Close()
+	primary, err := service.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := permissionrequest.New(store.(permissionrequest.Store), approvalPolicy{})
+	arguments, _ := json.Marshal(map[string]any{"value": "kept"})
+	request, err := manager.Create(context.Background(), permissionrequest.CreateRequest{DollID: "doll", RecipientPeerID: string(primary.PeerID), Origin: permissionrequest.OriginPolicyRequired,
+		Action: "test.echo__run", Capability: "test.echo", Operation: "run", Arguments: arguments, ExpiresAt: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER reject_reusable_permission BEFORE INSERT ON peer_authority_decisions BEGIN SELECT RAISE(FAIL,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.ApprovePermissionForFutureAuthenticated(authenticated, string(request.ID), nil); err == nil {
+		t.Fatal("injected reusable grant succeeded")
+	}
+	stored, err := manager.Get(context.Background(), request.ID)
+	if err != nil || stored.Status != permissionrequest.StatusPending || stored.ApprovalUse != "" {
+		t.Fatalf("stored=%#v error=%v", stored, err)
+	}
+	if records, _ := service.AuthorityDecisions(context.Background()); len(records) != 0 {
+		t.Fatalf("partial authority records=%#v", records)
+	}
+}
+
+func TestReusablePermissionExplicitExpiryStopsApprovalReuse(t *testing.T) {
+	store, service, authenticated, now, _ := authorityFixture(t)
+	defer store.Close()
+	primary, err := service.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := permissionrequest.New(store.(permissionrequest.Store), approvalPolicy{})
+	arguments, _ := json.Marshal(map[string]any{"value": "kept"})
+	request, err := manager.Create(context.Background(), permissionrequest.CreateRequest{DollID: "doll", RecipientPeerID: string(primary.PeerID), Origin: permissionrequest.OriginPolicyRequired,
+		Action: "test.echo__run", Capability: "test.echo", Operation: "run", Arguments: arguments, ExpiresAt: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := now.Add(30 * time.Minute)
+	grant, err := service.ApprovePermissionForFutureAuthenticated(authenticated, string(request.ID), &expires)
+	if err != nil || grant.ExpiresAt == nil || !grant.ExpiresAt.Equal(expires) {
+		t.Fatalf("grant=%#v error=%v", grant, err)
+	}
+	query := peer.AuthorityQuery{Action: peer.ActionScope{Capability: "test.echo", Operation: "run"}, RequireExplicitApproval: true, At: now}
+	result, err := service.Reconcile(context.Background(), query)
+	if err != nil || result.Effect != peer.EffectiveAllow || result.DefaultAutonomy {
+		t.Fatalf("active=%#v error=%v", result, err)
+	}
+	query.At = expires
+	result, err = service.Reconcile(context.Background(), query)
+	if err != nil || result.Effect != peer.EffectiveRequireApproval {
+		t.Fatalf("expired=%#v error=%v", result, err)
+	}
+}

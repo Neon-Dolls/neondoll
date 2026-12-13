@@ -235,7 +235,7 @@ func (a *GatewayAdapter) handleInbound(ctx context.Context, in gatewayIncoming) 
 	conversation := a.manifest.Gateway.ConversationPrefix + strconv.FormatInt(in.ChatID, 10)
 	sender := gateway.VerifiedSender{Platform: a.manifest.Gateway.Platform, SubjectID: strconv.FormatInt(in.SenderID, 10)}
 	fields := strings.Fields(in.Text)
-	if len(fields) == 2 && (strings.EqualFold(fields[0], "/approve") || strings.EqualFold(fields[0], "/deny")) {
+	if (len(fields) == 2 || len(fields) == 3) && (strings.EqualFold(fields[0], "/approve") || strings.EqualFold(fields[0], "/approve_future") || strings.EqualFold(fields[0], "/deny")) {
 		sid, err := a.routes.ResolvePlatformSession(ctx, conversation)
 		if err != nil {
 			return err
@@ -243,8 +243,21 @@ func (a *GatewayAdapter) handleInbound(ctx context.Context, in gatewayIncoming) 
 		decision := permissionrequest.DecisionApprove
 		if strings.EqualFold(fields[0], "/deny") {
 			decision = permissionrequest.DecisionDeny
+		} else if strings.EqualFold(fields[0], "/approve_future") {
+			decision = permissionrequest.DecisionApproveFuture
 		}
-		event, err := sessionevent.NewEvent(sid, sessionevent.TypePermissionDecided, sessionevent.PermissionDecidedPayload{RequestID: fields[1], Decision: decision}, sessionevent.Correlation{RequestID: fields[1]}, time.Now())
+		payload := sessionevent.PermissionDecidedPayload{RequestID: fields[1], Decision: decision}
+		if len(fields) == 3 {
+			if decision != permissionrequest.DecisionApproveFuture {
+				return sessionevent.ErrInvalidEvent
+			}
+			expires, parseErr := time.Parse(time.RFC3339, fields[2])
+			if parseErr != nil {
+				return parseErr
+			}
+			payload.ExpiresAt = &expires
+		}
+		event, err := sessionevent.NewEvent(sid, sessionevent.TypePermissionDecided, payload, sessionevent.Correlation{RequestID: fields[1]}, time.Now())
 		if err != nil {
 			return err
 		}

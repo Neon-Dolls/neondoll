@@ -16,6 +16,29 @@ type authorityStore interface {
 	ListAuthorityDecisions(context.Context, string) ([]AuthorityDecision, error)
 	ListAuthorityDelegationEvents(context.Context, string) ([]DelegationEvent, error)
 	LoadAuthorityStateAt(context.Context, string, time.Time) ([]AuthorityDecision, []Delegation, []ApprovalConsumption, time.Time, error)
+	AppendPermissionReusableAuthority(context.Context, string, string, *time.Time, string, InteractionAttributionSnapshot, time.Time) (AuthorityDecision, error)
+}
+
+func PermissionReusableDecisionID(requestID string) string {
+	return "permission-reusable:" + strings.TrimSpace(requestID)
+}
+
+// ApprovePermissionForFutureAuthenticated atomically resolves the persisted
+// permission request and appends its exact-scope reusable Primary grant.
+func (s *Service) ApprovePermissionForFutureAuthenticated(ctx context.Context, requestID string, expiresAt *time.Time) (AuthorityDecision, error) {
+	store, ok := s.store.(authorityStore)
+	if s == nil || !ok || strings.TrimSpace(requestID) == "" {
+		return AuthorityDecision{}, ErrInvalidDecision
+	}
+	actor, err := s.authenticatedCredentialActor(ctx)
+	if err != nil {
+		return AuthorityDecision{}, err
+	}
+	state, err := s.Primary(ctx)
+	if err != nil || state.PeerID == "" || state.PeerID != actor.PeerID {
+		return AuthorityDecision{}, ErrInsufficientAssurance
+	}
+	return store.AppendPermissionReusableAuthority(ctx, s.dollID, requestID, expiresAt, state.LastEventID, actor, s.clock().UTC())
 }
 
 // PrimaryAuthorityRequest contains only the decision content the authenticated

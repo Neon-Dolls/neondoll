@@ -90,6 +90,97 @@ func TestOneTimeApprovalConsumptionBindsPersistedRequestAndSurvivesRestart(t *te
 	}
 }
 
+func TestReusableApprovalSurvivesRestartAndRemainsExactScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	service := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "reusable"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"reusable": {Decision: body.AuthorityAllow}}}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(service), WithPermissionRequests(requests, time.Hour))
+	first := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "first"}, echoTool(""))
+	id := permissionrequest.ID(first.Error.PermissionRequestID)
+	now := time.Now().UTC()
+	evidence, err := service.ObserveGateway(context.Background(), "gateway", "test", "owner", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := service.ResolveEvidenceID(context.Background(), evidence.EvidenceID)
+	if err != nil || resolved.Binding == nil {
+		t.Fatalf("resolution=%#v error=%v", resolved, err)
+	}
+	attribution := peer.NewInteractionAttribution(evidence)
+	attribution.SetInitialRecognized("owner", resolved.Binding.BindingID)
+	authenticated := peer.WithInteractionAttribution(context.Background(), attribution)
+	grant, err := service.ApprovePermissionForFutureAuthenticated(authenticated, string(id), nil)
+	if err != nil || grant.Use != peer.GrantReusable || grant.ExpiresAt != nil {
+		t.Fatalf("grant=%#v error=%v", grant, err)
+	}
+	approved, err := requests.Get(context.Background(), id)
+	if err != nil || approved.ApprovalUse != peer.GrantReusable {
+		t.Fatalf("approved=%#v error=%v", approved, err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("initial executions=%d", candidate.executions)
+	}
+	if records, listErr := service.AuthorityDecisions(context.Background()); listErr != nil || len(records) != 1 || records[0].DecisionID != grant.DecisionID {
+		t.Fatalf("reusable continuation created extra authority records: %#v error=%v", records, listErr)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	restartedService, err := peer.NewService(reopened.(peer.Store), "doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartedRequests := permissionrequest.New(reopened.(permissionrequest.Store), policy)
+	restarted := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(restartedService), WithPermissionRequests(restartedRequests, time.Hour))
+	second := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "second"}, echoTool(""))
+	if second.Status != inference.ToolResultSuccess || candidate.executions != 2 {
+		t.Fatalf("second=%#v executions=%d", second, candidate.executions)
+	}
+	different := echoTool("")
+	different.OperationID = "other"
+	different.Name = "test.echo__other"
+	result := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "different"}, different)
+	if result.Error == nil || result.Error.Code != "approval_required" {
+		t.Fatalf("different scope=%#v", result)
+	}
+	refreshed, err := restartedService.ObserveGateway(context.Background(), "gateway", "test", "owner", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution, err := restartedService.ResolveEvidenceID(context.Background(), refreshed.EvidenceID)
+	if err != nil || resolution.Binding == nil {
+		t.Fatal(err)
+	}
+	restartedAttribution := peer.NewInteractionAttribution(refreshed)
+	restartedAttribution.SetInitialRecognized("owner", resolution.Binding.BindingID)
+	if _, err = restartedService.IssuePrimaryAuthorityAuthenticated(peer.WithInteractionAttribution(context.Background(), restartedAttribution), peer.PrimaryAuthorityRequest{Effect: peer.EffectRevoke, RevokesDecisionID: grant.DecisionID}); err != nil {
+		t.Fatal(err)
+	}
+	afterRevoke := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "after-revoke"}, echoTool(""))
+	if afterRevoke.Error == nil || afterRevoke.Error.Code != "approval_required" {
+		t.Fatalf("revoked grant result=%#v", afterRevoke)
+	}
+}
+
 func TestApprovedContinuationBodyUnavailableAtGuardDoesNotSpendApproval(t *testing.T) {
 	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
 	if err != nil {
@@ -402,6 +493,10 @@ func (store *dispatchNotificationFailureStore) CommitPermissionContinuationDispa
 		return nil, err
 	}
 	return consumption, errors.New("injected uncertain commit result")
+}
+
+func (store *dispatchNotificationFailureStore) CommitReusablePermissionContinuationDispatch(ctx context.Context, id permissionrequest.ID, at time.Time) error {
+	return store.Store.(permissionrequest.DispatchStore).CommitReusablePermissionContinuationDispatch(ctx, id, at)
 }
 
 func (store *dispatchNotificationFailureStore) ReleasePermissionOutcomeNotification(ctx context.Context, id permissionrequest.ID, message string, at time.Time) (bool, error) {

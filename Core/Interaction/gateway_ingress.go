@@ -82,6 +82,9 @@ func (i *GatewayIngress) HandleSessionEvent(ctx context.Context, sender Verified
 	if err != nil {
 		return nil, permissionrequest.ErrUnauthorized
 	}
+	attribution := peer.NewInteractionAttribution(principal.Authentication)
+	attribution.SetInitialRecognized(peer.ID(principal.ID), principal.BindingID)
+	ctx = peer.WithInteractionAttribution(ctx, attribution)
 	ctx = withResolvedPrincipal(ctx, principal)
 	owner := session.Owner{Kind: session.OwnerGateway, InstanceID: string(i.gateway)}
 	_, err = i.authorizer.AuthorizeSession(ctx, event.SessionID, owner, func(ctx context.Context, resolved *session.InteractionSession) error {

@@ -545,6 +545,7 @@ func createSchema(db *sql.DB) error {
 			expires_at TEXT NOT NULL,
 			resolved_at TEXT,
 			resolving_authority TEXT NOT NULL DEFAULT '',
+			approval_use TEXT NOT NULL DEFAULT '',
 			correlation_json TEXT NOT NULL DEFAULT '{}',
 			continuation_status TEXT NOT NULL DEFAULT '',
 			continuation_result_json TEXT NOT NULL DEFAULT '',
@@ -573,6 +574,7 @@ func createSchema(db *sql.DB) error {
 		{"notification_delivered_at", "ALTER TABLE permission_requests ADD COLUMN notification_delivered_at TEXT"},
 		{"notification_attempts", "ALTER TABLE permission_requests ADD COLUMN notification_attempts INTEGER NOT NULL DEFAULT 0"},
 		{"notification_error", "ALTER TABLE permission_requests ADD COLUMN notification_error TEXT NOT NULL DEFAULT ''"},
+		{"approval_use", "ALTER TABLE permission_requests ADD COLUMN approval_use TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, column := range permissionColumns {
 		exists, inspectErr := columnExists(db, "permission_requests", column.name)

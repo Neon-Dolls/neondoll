@@ -19,8 +19,9 @@ type NotificationStatus string
 type Decision string
 
 const (
-	DecisionApprove Decision = "approve"
-	DecisionDeny    Decision = "deny"
+	DecisionApprove       Decision = "approve"
+	DecisionApproveFuture Decision = "approve_future"
+	DecisionDeny          Decision = "deny"
 
 	OriginPolicyRequired Origin = "policy_required"
 	OriginVoluntary      Origin = "voluntary"
@@ -82,6 +83,7 @@ type Request struct {
 	ExpiresAt               time.Time          `json:"expires_at"`
 	ResolvedAt              *time.Time         `json:"resolved_at,omitempty"`
 	ResolvingAuthority      string             `json:"resolving_authority,omitempty"`
+	ApprovalUse             peer.GrantUse      `json:"approval_use,omitempty"`
 	Correlation             Correlation        `json:"correlation,omitempty"`
 	ContinuationStatus      ContinuationStatus `json:"continuation_status,omitempty"`
 	ContinuationResult      json.RawMessage    `json:"continuation_result,omitempty"`
@@ -143,6 +145,7 @@ type Store interface {
 
 type DispatchStore interface {
 	CommitPermissionContinuationDispatch(context.Context, ID, time.Time) (*peer.ApprovalConsumption, error)
+	CommitReusablePermissionContinuationDispatch(context.Context, ID, time.Time) error
 }
 
 // ResolutionHandler continues a durable decision after the authenticated

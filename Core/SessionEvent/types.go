@@ -85,16 +85,18 @@ type ActionDetails struct {
 }
 
 type PermissionRequestedPayload struct {
-	RequestID string        `json:"request_id"`
-	Question  string        `json:"question"`
-	Origin    string        `json:"origin"`
-	Action    ActionDetails `json:"action,omitempty"`
-	ExpiresAt time.Time     `json:"expires_at"`
+	RequestID string                       `json:"request_id"`
+	Question  string                       `json:"question"`
+	Origin    string                       `json:"origin"`
+	Action    ActionDetails                `json:"action,omitempty"`
+	ExpiresAt time.Time                    `json:"expires_at"`
+	Choices   []permissionrequest.Decision `json:"choices,omitempty"`
 }
 
 type PermissionDecidedPayload struct {
 	RequestID string                     `json:"request_id"`
 	Decision  permissionrequest.Decision `json:"decision"`
+	ExpiresAt *time.Time                 `json:"expires_at,omitempty"`
 }
 
 type StatusPayload struct {
@@ -166,7 +168,10 @@ func (event Event) Validate() error {
 		}
 	case TypePermissionDecided:
 		var payload PermissionDecidedPayload
-		if json.Unmarshal(event.Payload, &payload) != nil || strings.TrimSpace(payload.RequestID) == "" || (payload.Decision != permissionrequest.DecisionApprove && payload.Decision != permissionrequest.DecisionDeny) {
+		if json.Unmarshal(event.Payload, &payload) != nil || strings.TrimSpace(payload.RequestID) == "" || (payload.Decision != permissionrequest.DecisionApprove && payload.Decision != permissionrequest.DecisionApproveFuture && payload.Decision != permissionrequest.DecisionDeny) {
+			return ErrInvalidEvent
+		}
+		if payload.ExpiresAt != nil && (payload.Decision != permissionrequest.DecisionApproveFuture || payload.ExpiresAt.IsZero()) {
 			return ErrInvalidEvent
 		}
 		if event.Correlation.RequestID != "" && event.Correlation.RequestID != payload.RequestID {
