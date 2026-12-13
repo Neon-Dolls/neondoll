@@ -234,6 +234,8 @@ func TestStartupReplayStalePrimaryDoesNotBlockLaterApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"valid-after-stale": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(service), WithPermissionRequests(requests, time.Hour))
+	notifier := &permissionNotifier{failures: 100}
+	executor.SetPermissionResolutionNotifier(notifier)
 	staleResult := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "stale"}, echoTool(""))
 	staleID := permissionrequest.ID(staleResult.Error.PermissionRequestID)
 	if _, err = requests.Approve(context.Background(), staleID, "owner"); err != nil {
@@ -275,6 +277,80 @@ func TestStartupReplayStalePrimaryDoesNotBlockLaterApproval(t *testing.T) {
 	decisions, err := service.AuthorityDecisions(context.Background())
 	if err != nil || len(decisions) != 1 || decisions[0].CorrelationID != string(validID) {
 		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+	notifier.mu.Lock()
+	notifier.failures = 0
+	notifier.mu.Unlock()
+	if err = executor.ReplayPermissionResolutions(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("notification retry redispatched action %d times", candidate.executions)
+	}
+	delivered := false
+	notifier.mu.Lock()
+	deliveredRequests := append([]permissionrequest.ID(nil), notifier.requests...)
+	notifier.mu.Unlock()
+	for _, id := range deliveredRequests {
+		delivered = delivered || id == staleID
+	}
+	if !delivered {
+		t.Fatalf("stale outcome was not delivered after notifier recovery: %#v", deliveredRequests)
+	}
+}
+
+func TestTransientPrimaryStateReadFailureLeavesApprovalRetryable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "primary-read-retry"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"primary-read-retry": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "primary-read"}, echoTool(""))
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var stateJSON string
+	if err = db.QueryRow(`SELECT state_json FROM peer_primary_state WHERE doll_id='doll'`).Scan(&stateJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE peer_primary_state SET state_json='{' WHERE doll_id='doll'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := requests.Get(context.Background(), id)
+	if err != nil || stored.ContinuationStatus != permissionrequest.ContinuationReady || stored.NotificationStatus != permissionrequest.NotificationNone || candidate.executions != 0 {
+		t.Fatalf("stored=%#v executions=%d error=%v", stored, candidate.executions, err)
+	}
+	if decisions, _ := primary.AuthorityDecisions(context.Background()); len(decisions) != 0 {
+		t.Fatalf("read failure spent approval: %#v", decisions)
+	}
+	if _, err = db.Exec(`UPDATE peer_primary_state SET state_json=? WHERE doll_id='doll'`, stateJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("executions=%d", candidate.executions)
 	}
 }
 

@@ -682,6 +682,8 @@ func (executor *ToolExecutor) handleDispatchCommitFailure(ctx context.Context, c
 
 const permissionNotificationLease = 5 * time.Minute
 
+var errPermissionNotificationRequeued = errors.New("permission outcome notification delivery failed and was durably requeued")
+
 func (executor *ToolExecutor) notifyCompletedOutcome(ctx context.Context, request *permissionrequest.Request) error {
 	if executor.notifier == nil {
 		return nil
@@ -702,7 +704,7 @@ func (executor *ToolExecutor) notifyCompletedOutcome(ctx context.Context, reques
 		if _, releaseErr := executor.requests.ReleaseOutcomeNotification(ctx, request.ID, err.Error()); releaseErr != nil {
 			return errors.Join(err, releaseErr)
 		}
-		return err
+		return fmt.Errorf("%w: %v", errPermissionNotificationRequeued, err)
 	}
 	_, err = executor.requests.CompleteOutcomeNotification(ctx, request.ID)
 	return err
@@ -725,6 +727,9 @@ func (executor *ToolExecutor) ReplayPermissionResolutions(ctx context.Context) e
 	}
 	for _, request := range ready {
 		if err := executor.HandlePermissionResolution(ctx, request); err != nil {
+			if errors.Is(err, errPermissionNotificationRequeued) {
+				continue
+			}
 			return err
 		}
 	}
@@ -734,6 +739,9 @@ func (executor *ToolExecutor) ReplayPermissionResolutions(ctx context.Context) e
 	}
 	for _, request := range pending {
 		if err := executor.notifyCompletedOutcome(ctx, request); err != nil {
+			if errors.Is(err, errPermissionNotificationRequeued) {
+				continue
+			}
 			return err
 		}
 	}

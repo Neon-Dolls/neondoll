@@ -124,7 +124,16 @@ continuation and authority history uncommitted, so dispatch cannot begin.
 If the approving Peer is no longer the current Primary at commit time, Core
 durably rejects that continuation, queues its normal outcome notification, and
 continues replaying later requests. It appends no decision or consumption for
-the stale approval.
+the stale approval. Notification transport failure is distinct from durable
+queue failure: once a failed delivery is successfully returned to the pending
+queue, Gateway startup and continuation replay proceed. The normal retry loop
+delivers it later without repeating action dispatch. Failure to persist that
+requeue remains an operational error and is surfaced.
+
+Only a successful Primary-state read showing no active Primary or a different
+Primary is classified as stale. SQL and state-decoding failures retain the
+pre-dispatch claim semantics: Core inspects the persisted continuation, safely
+requeues a definitely rolled-back claim, and spends no approval.
 
 Reconciliation is deterministic:
 
