@@ -62,6 +62,12 @@ its Doll, capability, operation, and canonical resource, revalidates the exact
 acting binding and current Primary, appends the reusable authority decision,
 and resolves the request.
 
+Core advertises the reusable choice only after deriving an enforceable exact
+scope from the persisted request. Gateway presentations render that advertised
+choice; older payloads without `choices`, and requests whose scope Core cannot
+enforce, retain the deny/approve-once presentation. This is a presentation
+compatibility rule, not a fallback from a rejected reusable decision.
+
 The reusable grant has no expiry unless the Primary explicitly provides an
 absolute expiry later than the rollback-safe authority clock. Unsupported or
 reserved scopes are rejected; Core never widens them or silently falls back to
@@ -71,6 +77,16 @@ and crosses the durable dispatch boundary without creating an
 it cannot satisfy the approval gate. Replayed decisions use the stable
 request-derived decision ID and cannot append another grant or repeat a
 completed continuation.
+
+Approved M8.3 rows created before the additive `approval_use` column are read
+as approve-once. Their durable continuation and consumption boundary therefore
+survive an in-place SQLite upgrade; they do not become reusable grants.
+
+The final reusable pre-dispatch check advances the persisted monotonic
+authority-clock high-water mark even when the grant is rejected as expired or
+revoked. That rejected continuation dispatches nothing. Persisting the observed
+floor prevents a wall-clock rollback or restart from making the expired grant
+appear usable again.
 
 An ordinary Peer decision is effective only when accompanied by a verified,
 currently applicable delegation from the Primary Peer for the exact subject,

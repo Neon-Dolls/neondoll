@@ -122,7 +122,7 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 	payload := PermissionRequestedPayload{
 		RequestID: string(request.ID), Question: question, Origin: string(request.Origin), ExpiresAt: request.ExpiresAt,
 		Action:  ActionDetails{Action: request.Action, Capability: request.Capability, Operation: request.Operation, Arguments: request.Arguments},
-		Choices: []permissionrequest.Decision{permissionrequest.DecisionDeny, permissionrequest.DecisionApprove, permissionrequest.DecisionApproveFuture},
+		Choices: permissionChoices(request),
 	}
 	correlation := Correlation{RequestID: string(request.ID), TurnID: request.Correlation.TurnID,
 		ToolCallID: request.Correlation.ToolCallID, CognitiveRunID: request.Correlation.CognitiveRunID}
@@ -131,6 +131,22 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 		return nil, err
 	}
 	return b.delivery.EmitPermission(ctx, event, request.RecipientPeerID, string(request.ID))
+}
+
+func permissionChoices(request *permissionrequest.Request) []permissionrequest.Decision {
+	choices := []permissionrequest.Decision{permissionrequest.DecisionDeny, permissionrequest.DecisionApprove}
+	if request == nil || request.Capability == "" || request.Operation == "" {
+		return choices
+	}
+	var arguments map[string]any
+	if len(request.Arguments) == 0 || json.Unmarshal(request.Arguments, &arguments) != nil {
+		return choices
+	}
+	scope, err := peer.CanonicalActionScope(request.Capability, request.Operation, arguments)
+	if err != nil || peer.ValidateNonReservedAuthorityTarget(scope) != nil {
+		return choices
+	}
+	return append(choices, permissionrequest.DecisionApproveFuture)
 }
 
 // Decide records one structured decision. When production supplies a

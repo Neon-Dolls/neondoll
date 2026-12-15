@@ -27,6 +27,20 @@ type permissionPolicy struct {
 	decision actionpolicy.Decision
 }
 
+type mutablePermissionClock struct{ now *time.Time }
+
+func (clock mutablePermissionClock) Now() time.Time { return *clock.now }
+
+type advanceClockAuthority struct {
+	now *time.Time
+	to  time.Time
+}
+
+func (authority *advanceClockAuthority) Evaluate(body.AuthorityRequest) body.AuthorityResult {
+	*authority.now = authority.to
+	return body.AuthorityResult{Decision: body.AuthorityAllow}
+}
+
 func TestOneTimeApprovalConsumptionBindsPersistedRequestAndSurvivesRestart(t *testing.T) {
 	database := filepath.Join(t.TempDir(), "core.db")
 	store, err := persistence.NewStore(database)
@@ -178,6 +192,60 @@ func TestReusableApprovalSurvivesRestartAndRemainsExactScope(t *testing.T) {
 	afterRevoke := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "after-revoke"}, echoTool(""))
 	if afterRevoke.Error == nil || afterRevoke.Error.Code != "approval_required" {
 		t.Fatalf("revoked grant result=%#v", afterRevoke)
+	}
+}
+
+func TestReusableFinalDispatchExpiryPersistsAuthorityClockAcrossRollbackAndRestart(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	clock := base
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, service, authenticated := rollbackAuthorityService(t, path, &clock, true)
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.NewWithClock(store.(permissionrequest.Store), policy, mutablePermissionClock{now: &clock})
+	candidate := &resolverBody{id: "expiry-race"}
+	registry := body.NewRegistry()
+	if err := registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	expires := base.Add(30 * time.Minute)
+	guardAuthority := &advanceClockAuthority{now: &clock, to: expires.Add(time.Minute)}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, guardAuthority), policy, "doll", WithPeerRelationships(service), WithPermissionRequests(requests, time.Hour))
+	first := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "expiry-race-request"}, echoTool(""))
+	if first.Error == nil || first.Error.PermissionRequestID == "" {
+		t.Fatalf("request=%#v", first)
+	}
+	id := permissionrequest.ID(first.Error.PermissionRequestID)
+	grant, err := service.ApprovePermissionForFutureAuthenticated(authenticated, string(id), &expires)
+	if err != nil || grant.ExpiresAt == nil {
+		t.Fatalf("grant=%#v error=%v", grant, err)
+	}
+	approved, err := requests.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 0 {
+		t.Fatalf("expired final check dispatched %d times", candidate.executions)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	clock = base.Add(-time.Hour)
+	reopened, restartedService, _ := rollbackAuthorityService(t, path, &clock, false)
+	defer reopened.Close()
+	restartedRequests := permissionrequest.NewWithClock(reopened.(permissionrequest.Store), policy, mutablePermissionClock{now: &clock})
+	restarted := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{candidate.id: {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(restartedService), WithPermissionRequests(restartedRequests, time.Hour))
+	rolledBack := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "after-rollback"}, echoTool(""))
+	if rolledBack.Error == nil || rolledBack.Error.Code != "approval_required" || candidate.executions != 0 {
+		t.Fatalf("rollback result=%#v executions=%d", rolledBack, candidate.executions)
+	}
+	clock = expires.Add(time.Minute)
+	advanced := restarted.ExecuteCall(context.Background(), inference.ToolCall{ID: "after-catch-up"}, echoTool(""))
+	if advanced.Error == nil || advanced.Error.Code != "approval_required" || candidate.executions != 0 {
+		t.Fatalf("advanced result=%#v executions=%d", advanced, candidate.executions)
 	}
 }
 

@@ -232,6 +232,11 @@ func TestAuthenticatedReusablePermissionDecisionIsAtomicAndIdempotent(t *testing
 	if _, err = f.bridge.Present(context.Background(), request.ID); err != nil {
 		t.Fatal(err)
 	}
+	presented, _ := f.transport.last()
+	var presentation sessionevent.PermissionRequestedPayload
+	if err = json.Unmarshal(presented.Event.Payload, &presentation); err != nil || len(presentation.Choices) != 3 || presentation.Choices[2] != permissionrequest.DecisionApproveFuture {
+		t.Fatalf("enforceable permission choices=%#v error=%v", presentation.Choices, err)
+	}
 	decision, err := sessionevent.NewEvent(f.session.ID, sessionevent.TypePermissionDecided,
 		sessionevent.PermissionDecidedPayload{RequestID: string(request.ID), Decision: permissionrequest.DecisionApproveFuture},
 		sessionevent.Correlation{RequestID: string(request.ID)}, time.Now())
@@ -328,7 +333,7 @@ func TestCoreInitiatedPermissionDeliveryAndOwnerDecisions(t *testing.T) {
 		t.Fatalf("transport delivery=%#v owner=%#v", got, owner)
 	}
 	var presentation sessionevent.PermissionRequestedPayload
-	if err = json.Unmarshal(got.Event.Payload, &presentation); err != nil || len(presentation.Choices) != 3 || presentation.Choices[2] != permissionrequest.DecisionApproveFuture {
+	if err = json.Unmarshal(got.Event.Payload, &presentation); err != nil || len(presentation.Choices) != 2 {
 		t.Fatalf("permission choices=%#v error=%v", presentation.Choices, err)
 	}
 

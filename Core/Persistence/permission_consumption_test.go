@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -68,6 +69,82 @@ func TestPermissionDispatchConsumptionRollbackIsAtomic(t *testing.T) {
 	authority, err := service.ReconcileCurrent(context.Background(), peer.AuthorityQuery{Action: peer.ActionScope{Capability: "test.echo", Operation: "run"}, CorrelationID: string(request.ID), AttemptID: permissionrequest.ExecutionAttemptID(request.ID), RequireExplicitApproval: true})
 	if err != nil || authority.Effect != peer.EffectiveRequireApproval {
 		t.Fatalf("spent authority=%#v error=%v", authority, err)
+	}
+}
+
+func TestPreM84ApprovedContinuationsRemainOneTimeAcrossMigration(t *testing.T) {
+	store, service, _, now, path := authorityFixture(t)
+	primary, err := service.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := permissionrequest.New(store.(permissionrequest.Store), approvalPolicy{})
+	createApproved := func(name string) *permissionrequest.Request {
+		t.Helper()
+		arguments, _ := json.Marshal(map[string]any{"value": name})
+		request, createErr := manager.Create(context.Background(), permissionrequest.CreateRequest{DollID: "doll", RecipientPeerID: string(primary.PeerID),
+			Origin: permissionrequest.OriginPolicyRequired, Action: "test.echo__run", Capability: "test.echo", Operation: "run",
+			Arguments: arguments, ExpiresAt: now.Add(time.Hour)})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		if _, createErr = manager.Approve(context.Background(), request.ID, string(primary.PeerID)); createErr != nil {
+			t.Fatal(createErr)
+		}
+		return request
+	}
+	ready := createApproved("ready")
+	running := createApproved("running")
+	if _, err = manager.ClaimContinuation(context.Background(), running.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manager.CommitContinuationDispatch(context.Background(), running.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacy.Exec(`ALTER TABLE permission_requests DROP COLUMN approval_use`); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if err = legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := openStore(t, path)
+	defer reopened.Close()
+	restarted := permissionrequest.New(reopened.(permissionrequest.Store), approvalPolicy{})
+	loaded, err := restarted.Get(context.Background(), ready.ID)
+	if err != nil || loaded.ApprovalUse != peer.GrantOneTime || loaded.ContinuationStatus != permissionrequest.ContinuationReady {
+		t.Fatalf("migrated ready=%#v error=%v", loaded, err)
+	}
+	if _, err = restarted.ClaimContinuation(context.Background(), ready.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restarted.CommitContinuationDispatch(context.Background(), ready.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restarted.CommitContinuationDispatch(context.Background(), ready.ID); !errors.Is(err, permissionrequest.ErrInvalidTransition) {
+		t.Fatalf("replayed migrated approval error=%v", err)
+	}
+	if _, err = restarted.RecoverInterruptedContinuations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runningState, err := restarted.Get(context.Background(), running.ID)
+	if err != nil || runningState.ContinuationStatus != permissionrequest.ContinuationFailed {
+		t.Fatalf("migrated running=%#v error=%v", runningState, err)
+	}
+	decisions, err := reopened.(interface {
+		ListAuthorityDecisions(context.Context, string) ([]peer.AuthorityDecision, error)
+	}).ListAuthorityDecisions(context.Background(), "doll")
+	if err != nil || len(decisions) != 2 {
+		t.Fatalf("one-time decisions=%#v error=%v", decisions, err)
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
+	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/DollState"
 
 	_ "modernc.org/sqlite"
@@ -586,6 +588,12 @@ func createSchema(db *sql.DB) error {
 				return fmt.Errorf("permission_requests migration %s: %v", column.name, alterErr)
 			}
 		}
+	}
+	// M8.3 approved rows predate approval_use and are necessarily approve-once.
+	// Materialize that meaning during the additive upgrade so replay and
+	// continuation dispatch remain durable across subsequent opens.
+	if _, err = db.Exec(`UPDATE permission_requests SET approval_use = ? WHERE status = ? AND approval_use = ''`, peer.GrantOneTime, permissionrequest.StatusApproved); err != nil {
+		return fmt.Errorf("permission_requests approval-use migration: %v", err)
 	}
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS permission_request_presentations (

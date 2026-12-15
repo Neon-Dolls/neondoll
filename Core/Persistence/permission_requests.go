@@ -301,6 +301,9 @@ func (s *store) CommitReusablePermissionContinuationDispatch(ctx context.Context
 	if err != nil {
 		return err
 	}
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?) ON CONFLICT(doll_id) DO UPDATE SET high_water_at=excluded.high_water_at`, request.DollID, effective.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
 	var decisions []peer.AuthorityDecision
 	rows, err := w.conn.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY sequence`, request.DollID)
 	if err != nil {
@@ -337,6 +340,11 @@ func (s *store) CommitReusablePermissionContinuationDispatch(ctx context.Context
 		return err
 	}
 	if authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy {
+		// Persist the final observation even on rejection. Otherwise a later
+		// wall-clock rollback, including after restart, could revive this grant.
+		if err = w.commit(ctx); err != nil {
+			return err
+		}
 		return permissionrequest.ErrUnauthorized
 	}
 	result, err := w.conn.ExecContext(ctx, `UPDATE permission_requests SET continuation_status=?,continuation_updated_at=? WHERE request_id=? AND continuation_status=?`, permissionrequest.ContinuationRunning, formatTime(effective), request.ID, permissionrequest.ContinuationClaimed)
@@ -471,6 +479,12 @@ func scanPermissionRequest(row rowScanner) (*permissionrequest.Request, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	// M8.3 approved continuations predate approval_use. Their only possible
+	// meaning is the original approve-once decision; preserve it across the
+	// additive M8.4 schema upgrade rather than stranding the continuation.
+	if value.Status == permissionrequest.StatusApproved && value.ApprovalUse == "" {
+		value.ApprovalUse = peer.GrantOneTime
 	}
 	value.Arguments = json.RawMessage(arguments)
 	value.ContinuationResult = json.RawMessage(continuationResult)

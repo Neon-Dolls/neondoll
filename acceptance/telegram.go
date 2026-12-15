@@ -43,7 +43,7 @@ import (
 )
 
 const (
-	TelegramGatewayRevision    = "962e09b396a389950ed2d926ba38efc4baf37dfd"
+	TelegramGatewayRevision    = "351f40f60dbf309f5f01a3a62558682153d6cb65"
 	ScenarioTelegramInbound    = "telegram-wasm-inbound-conversation"
 	ScenarioTelegramOutbound   = "telegram-wasm-autonomous-outbound"
 	ScenarioTelegramPermission = "telegram-wasm-permission-interaction"
@@ -501,7 +501,10 @@ func runTelegramPermission(ctx context.Context, driver *TelegramDriver) error {
 }
 func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, authorized bool) error {
 	proxy := &permissionResolutionProxy{}
-	policy, err := actionpolicy.New([]actionpolicy.Rule{{Capability: "acceptance.echo", Operation: "echo", Decision: actionpolicy.DecisionRequireApproval, Message: "Allow acceptance echo?"}})
+	policy, err := actionpolicy.New([]actionpolicy.Rule{
+		{Capability: "acceptance.echo", Operation: "echo", Decision: actionpolicy.DecisionRequireApproval, Message: "Allow acceptance echo?"},
+		{Capability: "acceptance.echo", Operation: "other", Decision: actionpolicy.DecisionRequireApproval, Message: "Allow different acceptance action?"},
+	})
 	if err != nil {
 		return err
 	}
@@ -513,7 +516,10 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 		if err = registry.Register(target); err != nil {
 			return err
 		}
-		guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "acceptance-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow}))
+		guard := body.NewGuard(registry, body.NewRuleEvaluator(
+			body.AuthorityRule{Doll: "acceptance-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "echo", Decision: body.AuthorityAllow},
+			body.AuthorityRule{Doll: "acceptance-doll", Body: target.ID(), Capability: "acceptance.echo", Operation: "other", Decision: body.AuthorityAllow},
+		))
 		executor := dollmind.NewToolExecutor(registry, guard, policy, "acceptance-doll", dollmind.WithPeerRelationships(f.peers), dollmind.WithPermissionRequests(requests, time.Minute))
 		proxy.mu.Lock()
 		proxy.target = executor
@@ -530,7 +536,7 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 		requestID := result.Error.PermissionRequestID
 		if err = waitFor(ctx, "permission presentation", func() bool {
 			for _, s := range f.api.Sends() {
-				if strings.Contains(s.Text, requestID) {
+				if strings.Contains(s.Text, requestID) && strings.Contains(s.Text, "/approve_future "+requestID) {
 					return true
 				}
 			}
@@ -542,14 +548,51 @@ func runTelegramPermissionCase(ctx context.Context, driver *TelegramDriver, auth
 		if authorized {
 			sender = 9
 		}
-		f.api.Add(telegramUpdate{UpdateID: 61, MessageID: 2, SenderID: sender, ChatID: 9, Text: "/approve " + requestID})
+		decision := "/approve " + requestID
+		if authorized {
+			decision = "/approve_future " + requestID
+		}
+		f.api.Add(telegramUpdate{UpdateID: 61, MessageID: 2, SenderID: sender, ChatID: 9, Text: decision})
 		if authorized {
 			if err = waitFor(ctx, "approved continuation", func() bool { target.mu.Lock(); defer target.mu.Unlock(); return len(target.requests) == 1 }); err != nil {
 				return err
 			}
 			request, err := requests.Get(ctx, permissionrequest.ID(requestID))
-			if err != nil || request.Status != permissionrequest.StatusApproved {
+			if err != nil || request.Status != permissionrequest.StatusApproved || request.ApprovalUse != peer.GrantReusable {
 				return fmt.Errorf("request=%#v: %v", request, err)
+			}
+			decisions, listErr := f.peers.AuthorityDecisions(ctx)
+			if listErr != nil || len(decisions) != 1 || decisions[0].Use != peer.GrantReusable || decisions[0].ExpiresAt != nil {
+				return fmt.Errorf("reusable decisions=%#v: %v", decisions, listErr)
+			}
+			second := executor.ExecuteCorrelatedCall(ctx, cognitiveexecution.ToolCorrelation{CognitiveRunID: "telegram-reuse-run"}, inference.ToolCall{ID: "reuse-call", Name: tool.Name, Arguments: map[string]any{"text": "reused"}}, tool)
+			if second.Status != inference.ToolResultSuccess {
+				return fmt.Errorf("same-scope reuse=%#v", second)
+			}
+			target.mu.Lock()
+			executions := len(target.requests)
+			target.mu.Unlock()
+			if executions != 2 {
+				return fmt.Errorf("same-scope executions=%d", executions)
+			}
+			differentTool := &inference.Tool{Name: "acceptance.echo__other", CapabilityID: "acceptance.echo", OperationID: "other"}
+			different := executor.ExecuteCorrelatedCall(ctx, cognitiveexecution.ToolCorrelation{CognitiveRunID: "telegram-different-run"}, inference.ToolCall{ID: "different-call", Name: differentTool.Name, Arguments: map[string]any{"text": "different"}}, differentTool)
+			if different.Error == nil || different.Error.Code != "approval_required" || different.Error.PermissionRequestID == "" {
+				return fmt.Errorf("different scope=%#v", different)
+			}
+			if err = waitFor(ctx, "different-scope permission presentation", func() bool {
+				for _, send := range f.api.Sends() {
+					if strings.Contains(send.Text, different.Error.PermissionRequestID) {
+						return true
+					}
+				}
+				return false
+			}); err != nil {
+				return err
+			}
+			decisions, listErr = f.peers.AuthorityDecisions(ctx)
+			if listErr != nil || len(decisions) != 1 {
+				return fmt.Errorf("different scope authority decisions=%#v: %v", decisions, listErr)
 			}
 		} else {
 			time.Sleep(350 * time.Millisecond)
