@@ -2,6 +2,7 @@ package dollmind
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Body"
 	"github.com/Neon-Dolls/neondoll/Core/Config"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
@@ -23,6 +25,333 @@ import (
 type permissionPolicy struct {
 	mu       sync.Mutex
 	decision actionpolicy.Decision
+}
+
+func TestOneTimeApprovalConsumptionBindsPersistedRequestAndSurvivesRestart(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "one-time"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"one-time": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "caller-tool-id", Arguments: map[string]any{"value": "persisted"}}, echoTool(""))
+	if result.Error == nil || result.Error.PermissionRequestID == "" {
+		t.Fatalf("approval result=%#v", result)
+	}
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A caller-controlled continuation copy cannot change the persisted action.
+	approved.Arguments = json.RawMessage(`{"value":"altered"}`)
+	approved.Correlation.ToolCallID = "altered-attempt"
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 || candidate.lastArguments["value"] != "persisted" {
+		t.Fatalf("executions=%d arguments=%#v", candidate.executions, candidate.lastArguments)
+	}
+	decisions, err := primary.AuthorityDecisions(context.Background())
+	if err != nil || len(decisions) != 1 || decisions[0].Use != peer.GrantOneTime || decisions[0].CorrelationID != string(id) {
+		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+	authority, err := primary.ReconcileCurrent(context.Background(), peer.AuthorityQuery{Action: peer.ActionScope{Capability: "test.echo", Operation: "run"}, CorrelationID: string(id), AttemptID: "another-attempt", RequireExplicitApproval: true})
+	if err != nil || authority.Effect != peer.EffectiveRequireApproval {
+		t.Fatalf("spent authority=%#v error=%v", authority, err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := persistence.NewStore(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	restartedRequests := permissionrequest.New(reopened.(permissionrequest.Store), policy)
+	restartedPrimary, err := peer.NewService(reopened.(peer.Store), "doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"one-time": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(restartedPrimary), WithPermissionRequests(restartedRequests, time.Hour))
+	if err = restarted.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("restart replay dispatched %d times", candidate.executions)
+	}
+}
+
+func TestApprovedContinuationBodyUnavailableAtGuardDoesNotSpendApproval(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "guard-unavailable", unavailableOnGuard: true}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"guard-unavailable": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "guard-race"}, echoTool(""))
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := requests.Get(context.Background(), id)
+	if err != nil || stored.ContinuationStatus != permissionrequest.ContinuationReady {
+		t.Fatalf("stored=%#v error=%v", stored, err)
+	}
+	if candidate.executions != 0 {
+		t.Fatalf("executions=%d", candidate.executions)
+	}
+	if decisions, err := primary.AuthorityDecisions(context.Background()); err != nil || len(decisions) != 0 {
+		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+}
+
+func TestApprovedContinuationFallbackUsesOneConsumption(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	first := &resolverBody{id: "a-fails", executionError: errors.New("reported failure")}
+	second := &resolverBody{id: "b-succeeds"}
+	registry := body.NewRegistry()
+	if err = registry.Register(first); err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Register(second); err != nil {
+		t.Fatal(err)
+	}
+	authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"a-fails": {Decision: body.AuthorityAllow}, "b-succeeds": {Decision: body.AuthorityAllow}}}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "fallback"}, echoTool(""))
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if first.executions != 1 || second.executions != 1 {
+		t.Fatalf("executions first=%d second=%d", first.executions, second.executions)
+	}
+	stored, err := requests.Get(context.Background(), id)
+	if err != nil || stored.ContinuationStatus != permissionrequest.ContinuationSucceeded {
+		t.Fatalf("stored=%#v error=%v", stored, err)
+	}
+	decisions, err := primary.AuthorityDecisions(context.Background())
+	if err != nil || len(decisions) != 1 {
+		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+}
+
+func TestRolledBackDispatchCommitRetriesWithoutRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "retry-after-rollback"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"retry-after-rollback": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "rollback"}, echoTool(""))
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER reject_consumption BEFORE INSERT ON peer_approval_consumptions BEGIN SELECT RAISE(FAIL,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := requests.Get(context.Background(), id)
+	if err != nil || stored.ContinuationStatus != permissionrequest.ContinuationReady || candidate.executions != 0 {
+		t.Fatalf("stored=%#v executions=%d error=%v", stored, candidate.executions, err)
+	}
+	if decisions, _ := primary.AuthorityDecisions(context.Background()); len(decisions) != 0 {
+		t.Fatalf("rolled-back decisions=%#v", decisions)
+	}
+	if _, err = db.Exec(`DROP TRIGGER reject_consumption`); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("executions=%d", candidate.executions)
+	}
+}
+
+func TestStartupReplayStalePrimaryDoesNotBlockLaterApproval(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	service := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "valid-after-stale"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"valid-after-stale": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(service), WithPermissionRequests(requests, time.Hour))
+	notifier := &permissionNotifier{failures: 100}
+	executor.SetPermissionResolutionNotifier(notifier)
+	staleResult := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "stale"}, echoTool(""))
+	staleID := permissionrequest.ID(staleResult.Error.PermissionRequestID)
+	if _, err = requests.Approve(context.Background(), staleID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	evidence, err := service.ObserveGateway(context.Background(), "gateway", "test", "next-primary", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _, _, err := service.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID, Provenance: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := service.Primary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := peer.PrimaryEvent{SchemaVersion: peer.SchemaVersion, EventID: "test-transfer", Type: peer.PrimaryTransfer, At: now.Add(time.Second), TieBreaker: "test-transfer", ActorKind: peer.ActorPeer, ActorPeerID: state.PeerID, PeerID: state.PeerID, TargetPeerID: next.ID, Assurance: peer.AssuranceReverified, Provenance: "test"}
+	if _, err = store.(peer.Store).ApplyPrimaryEvent(context.Background(), "doll", event, state.LastEventID); err != nil {
+		t.Fatal(err)
+	}
+	validResult := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "valid"}, echoTool(""))
+	validID := permissionrequest.ID(validResult.Error.PermissionRequestID)
+	if _, err = requests.Approve(context.Background(), validID, string(next.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.ReplayPermissionResolutions(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := requests.Get(context.Background(), staleID)
+	if err != nil || stale.ContinuationStatus != permissionrequest.ContinuationFailed || stale.NotificationStatus != permissionrequest.NotificationPending {
+		t.Fatalf("stale=%#v error=%v", stale, err)
+	}
+	valid, err := requests.Get(context.Background(), validID)
+	if err != nil || valid.ContinuationStatus != permissionrequest.ContinuationSucceeded || candidate.executions != 1 {
+		t.Fatalf("valid=%#v executions=%d error=%v", valid, candidate.executions, err)
+	}
+	decisions, err := service.AuthorityDecisions(context.Background())
+	if err != nil || len(decisions) != 1 || decisions[0].CorrelationID != string(validID) {
+		t.Fatalf("decisions=%#v error=%v", decisions, err)
+	}
+	notifier.mu.Lock()
+	notifier.failures = 0
+	notifier.mu.Unlock()
+	if err = executor.ReplayPermissionResolutions(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("notification retry redispatched action %d times", candidate.executions)
+	}
+	delivered := false
+	notifier.mu.Lock()
+	deliveredRequests := append([]permissionrequest.ID(nil), notifier.requests...)
+	notifier.mu.Unlock()
+	for _, id := range deliveredRequests {
+		delivered = delivered || id == staleID
+	}
+	if !delivered {
+		t.Fatalf("stale outcome was not delivered after notifier recovery: %#v", deliveredRequests)
+	}
+}
+
+func TestTransientPrimaryStateReadFailureLeavesApprovalRetryable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core.db")
+	store, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	primary := testPrimaryService(t, store, "doll", "owner")
+	candidate := &resolverBody{id: "primary-read-retry"}
+	registry := body.NewRegistry()
+	if err = registry.Register(candidate); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(registry, body.NewGuard(registry, &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{"primary-read-retry": {Decision: body.AuthorityAllow}}}), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+	result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "primary-read"}, echoTool(""))
+	id := permissionrequest.ID(result.Error.PermissionRequestID)
+	approved, err := requests.Approve(context.Background(), id, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var stateJSON string
+	if err = db.QueryRow(`SELECT state_json FROM peer_primary_state WHERE doll_id='doll'`).Scan(&stateJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE peer_primary_state SET state_json='{' WHERE doll_id='doll'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := requests.Get(context.Background(), id)
+	if err != nil || stored.ContinuationStatus != permissionrequest.ContinuationReady || stored.NotificationStatus != permissionrequest.NotificationNone || candidate.executions != 0 {
+		t.Fatalf("stored=%#v executions=%d error=%v", stored, candidate.executions, err)
+	}
+	if decisions, _ := primary.AuthorityDecisions(context.Background()); len(decisions) != 0 {
+		t.Fatalf("read failure spent approval: %#v", decisions)
+	}
+	if _, err = db.Exec(`UPDATE peer_primary_state SET state_json=? WHERE doll_id='doll'`, stateJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err = executor.HandlePermissionResolution(context.Background(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if candidate.executions != 1 {
+		t.Fatalf("executions=%d", candidate.executions)
+	}
 }
 
 func (policy *permissionPolicy) Evaluate(actionpolicy.Request) actionpolicy.Result {
@@ -54,6 +383,81 @@ type recoveryStore struct {
 	started   chan struct{}
 	startOnce sync.Once
 	release   chan struct{}
+}
+
+var errInjectedNotificationRequeue = errors.New("injected notification requeue persistence failure")
+
+type dispatchNotificationFailureStore struct {
+	permissionrequest.Store
+	branch      string
+	failRequeue bool
+}
+
+func (store *dispatchNotificationFailureStore) CommitPermissionContinuationDispatch(ctx context.Context, id permissionrequest.ID, at time.Time) (*peer.ApprovalConsumption, error) {
+	if store.branch == "stale" {
+		return nil, peer.ErrStalePrimary
+	}
+	consumption, err := store.Store.(permissionrequest.DispatchStore).CommitPermissionContinuationDispatch(ctx, id, at)
+	if err != nil {
+		return nil, err
+	}
+	return consumption, errors.New("injected uncertain commit result")
+}
+
+func (store *dispatchNotificationFailureStore) ReleasePermissionOutcomeNotification(ctx context.Context, id permissionrequest.ID, message string, at time.Time) (bool, error) {
+	if store.failRequeue {
+		return false, errInjectedNotificationRequeue
+	}
+	return store.Store.ReleasePermissionOutcomeNotification(ctx, id, message, at)
+}
+
+func TestDispatchFailureNotificationReplayClassification(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		branch      string
+		failRequeue bool
+	}{
+		{name: "stale durably requeued", branch: "stale"},
+		{name: "stale requeue persistence failure", branch: "stale", failRequeue: true},
+		{name: "ambiguous durably requeued", branch: "ambiguous"},
+		{name: "ambiguous requeue persistence failure", branch: "ambiguous", failRequeue: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer base.Close()
+			policy := &permissionPolicy{decision: actionpolicy.DecisionRequireApproval}
+			wrapped := &dispatchNotificationFailureStore{Store: base.(permissionrequest.Store), branch: test.branch, failRequeue: test.failRequeue}
+			requests := permissionrequest.New(wrapped, policy)
+			primary := testPrimaryService(t, base, "doll", "owner")
+			candidate := &resolverBody{id: body.BodyID("never-dispatch-" + test.branch)}
+			registry := body.NewRegistry()
+			if err = registry.Register(candidate); err != nil {
+				t.Fatal(err)
+			}
+			authority := &recordingAuthority{results: map[body.BodyID]body.AuthorityResult{candidate.id: {Decision: body.AuthorityAllow}}}
+			executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "doll", WithPeerRelationships(primary), WithPermissionRequests(requests, time.Hour))
+			executor.SetPermissionResolutionNotifier(&permissionNotifier{failures: 100})
+			result := executor.ExecuteCall(context.Background(), inference.ToolCall{ID: "notification-" + test.branch}, echoTool(""))
+			id := permissionrequest.ID(result.Error.PermissionRequestID)
+			if _, err = requests.Approve(context.Background(), id, "owner"); err != nil {
+				t.Fatal(err)
+			}
+			err = executor.ReplayPermissionResolutions(context.Background())
+			if test.failRequeue {
+				if !errors.Is(err, errInjectedNotificationRequeue) {
+					t.Fatalf("error=%v, want persistence failure", err)
+				}
+			} else if err != nil {
+				t.Fatalf("durably requeued delivery blocked replay: %v", err)
+			}
+			if candidate.executions != 0 {
+				t.Fatalf("action dispatched %d times", candidate.executions)
+			}
+		})
+	}
 }
 
 func (store *recoveryStore) RecoverInterruptedPermissionContinuations(ctx context.Context, result json.RawMessage, at time.Time) (int64, error) {
@@ -269,6 +673,9 @@ func TestRestartMarksClaimedApprovedContinuationAmbiguousWithoutReexecution(t *t
 	if _, err = requests.ClaimContinuation(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = requests.CommitContinuationDispatch(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
 	if err = store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +830,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 		bodyFixture.id: {Decision: body.AuthorityAllow},
 	}}
 	executor := NewToolExecutor(registry, body.NewGuard(registry, authority), policy, "autonomous-doll",
-		WithPeerRelationships(testPrimaryService(t, store, "doll", "owner")), WithPermissionRequests(requests, time.Hour))
+		WithPeerRelationships(testPrimaryService(t, store, "autonomous-doll", "owner")), WithPermissionRequests(requests, time.Hour))
 	provider := &toolContextProvider{responses: []*inference.Response{
 		{Content: `{"summary":"act autonomously","matters":true,"reason":"goal requires action"}`},
 		{ToolCalls: []inference.ToolCall{{ID: "pulse-action", Name: "test.echo__run", Arguments: map[string]any{"value": "hello"}}}},
@@ -458,7 +865,7 @@ func TestPulseAutonomousActionCreatesDurableApprovalAndResumesAfterRestart(t *te
 		t.Fatalf("approval tool result=%#v", toolResult)
 	}
 
-	approved, err := requests.Approve(context.Background(), request.ID, "owner-1")
+	approved, err := requests.Approve(context.Background(), request.ID, "owner")
 	if err != nil || approved.ContinuationStatus != permissionrequest.ContinuationReady {
 		t.Fatalf("approved=%#v error=%v", approved, err)
 	}

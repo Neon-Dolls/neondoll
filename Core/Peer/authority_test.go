@@ -176,6 +176,40 @@ func TestOrdinaryPeerRequiresApplicableVerifiedDelegation(t *testing.T) {
 	}
 }
 
+func TestLaterDelegationGenerationDoesNotReactivateEarlierDecision(t *testing.T) {
+	action := ActionScope{Capability: "core.test", Operation: "write"}
+	subject := AuthoritySubject{DollID: "doll"}
+	decision := AuthorityDecision{SchemaVersion: SchemaVersion, DecisionID: "ordinary-old", IssuerPeerID: "peer", IssuerRoleAtIssue: IssuerPeer,
+		Subject: subject, Action: action, Effect: EffectProhibit, IssuedAt: testTime, TieBreaker: "1", Provenance: "test", Assurance: AssuranceAccount}
+	first := Delegation{SchemaVersion: SchemaVersion, DelegationID: "first", GrantorPeerID: "primary", GrantorRoleAtIssue: IssuerPrimaryPeer,
+		GranteePeerID: "peer", Subject: subject, Action: action, IssuedAt: testTime.Add(-time.Hour), VerifiedAt: testTime.Add(-time.Hour), Assurance: AssuranceReverified, Provenance: "test"}
+	revoked := testTime.Add(time.Minute)
+	first.RevokedAt = &revoked
+	second := first
+	second.DelegationID, second.IssuedAt, second.VerifiedAt, second.RevokedAt = "second", testTime.Add(2*time.Minute), testTime.Add(2*time.Minute), nil
+	result, err := ReconcileAuthority([]AuthorityDecision{decision}, []Delegation{first, second}, nil, AuthorityQuery{Subject: subject, Action: action, At: testTime.Add(3 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Effect != EffectiveAllow || !result.DefaultAutonomy {
+		t.Fatalf("old decision reactivated: %+v", result)
+	}
+}
+
+func TestReplayDelegationHistory(t *testing.T) {
+	grant := DelegationEvent{SchemaVersion: SchemaVersion, EventID: "grant-event", Type: DelegationGranted, DelegationID: "delegation", GrantorPeerID: "primary", GranteePeerID: "peer",
+		Subject: AuthoritySubject{DollID: "doll"}, Action: ActionScope{Capability: "core.test", Operation: "write"}, At: testTime, TieBreaker: "1", VerifiedAt: testTime, Assurance: AssuranceReverified, Provenance: "test"}
+	revoke := grant
+	revoke.EventID, revoke.Type, revoke.At, revoke.TieBreaker = "revoke-event", DelegationRevoked, testTime.Add(time.Minute), "2"
+	values, err := ReplayDelegations([]DelegationEvent{revoke, grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(values) != 1 || values[0].RevokedAt == nil || !values[0].RevokedAt.Equal(revoke.At) {
+		t.Fatalf("values=%+v", values)
+	}
+}
+
 func TestOneTimeConsumptionSurvivesPortableHistoryRestore(t *testing.T) {
 	one := decision("once-portable", "peer", IssuerPeer, EffectAllow, testTime)
 	one.Use, one.CorrelationID = GrantOneTime, "correlation-1"

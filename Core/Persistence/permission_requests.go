@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 )
 
@@ -60,9 +61,9 @@ func (s *store) HasUnresolvedPermissionForIntention(ctx context.Context, intenti
 	var exists int
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM permission_requests
 		WHERE json_extract(correlation_json, '$.intention_id') = ? AND request_id <> ? AND (
-			status = ? OR continuation_status IN (?, ?, ?) OR
+			status = ? OR continuation_status IN (?, ?, ?, ?) OR
 			notification_status IN (?, ?)))`, intentionID, exclude, permissionrequest.StatusPending,
-		permissionrequest.ContinuationReady, permissionrequest.ContinuationRunning, permissionrequest.ContinuationDenied,
+		permissionrequest.ContinuationReady, permissionrequest.ContinuationClaimed, permissionrequest.ContinuationRunning, permissionrequest.ContinuationDenied,
 		permissionrequest.NotificationPending, permissionrequest.NotificationDelivering).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("query unresolved intention permission: %w", err)
@@ -110,8 +111,8 @@ func (s *store) ListReadyPermissionContinuations(ctx context.Context) ([]*permis
 }
 
 func (s *store) ClaimPermissionContinuation(ctx context.Context, id permissionrequest.ID, at time.Time) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE permission_requests SET continuation_status = ?, continuation_updated_at = ?
-		WHERE request_id = ? AND ((status = ? AND continuation_status = ?) OR (status = ? AND continuation_status = ?))`, permissionrequest.ContinuationRunning,
+	result, err := s.db.ExecContext(ctx, `UPDATE permission_requests SET continuation_status = CASE WHEN status = ? THEN ? ELSE ? END, continuation_updated_at = ?
+		WHERE request_id = ? AND ((status = ? AND continuation_status = ?) OR (status = ? AND continuation_status = ?))`, permissionrequest.StatusApproved, permissionrequest.ContinuationClaimed, permissionrequest.ContinuationRunning,
 		formatTime(at), id, permissionrequest.StatusApproved, permissionrequest.ContinuationReady,
 		permissionrequest.StatusDenied, permissionrequest.ContinuationDenied)
 	if err != nil {
@@ -124,7 +125,7 @@ func (s *store) ClaimPermissionContinuation(ctx context.Context, id permissionre
 func (s *store) ReleasePermissionContinuation(ctx context.Context, id permissionrequest.ID, at time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `UPDATE permission_requests SET continuation_status = ?, continuation_updated_at = ?
 		WHERE request_id = ? AND status = ? AND continuation_status = ?`, permissionrequest.ContinuationReady,
-		formatTime(at), id, permissionrequest.StatusApproved, permissionrequest.ContinuationRunning)
+		formatTime(at), id, permissionrequest.StatusApproved, permissionrequest.ContinuationClaimed)
 	if err != nil {
 		return false, fmt.Errorf("release permission continuation: %w", err)
 	}
@@ -132,11 +133,138 @@ func (s *store) ReleasePermissionContinuation(ctx context.Context, id permission
 	return changed == 1, err
 }
 
+// CommitPermissionContinuationDispatch is the durable side-effect boundary.
+// It binds the approved request's stored action and arguments to a one-time
+// authority decision, spends it, and advances the continuation to Running in
+// one SQLite transaction.
+func (s *store) CommitPermissionContinuationDispatch(ctx context.Context, id permissionrequest.ID, observed time.Time) (*peer.ApprovalConsumption, error) {
+	w, err := s.beginImmediatePeerWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer w.rollback(context.Background())
+	request, err := scanPermissionRequest(w.conn.QueryRowContext(ctx, `SELECT `+permissionRequestColumns+` FROM permission_requests WHERE request_id=?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if request.Status != permissionrequest.StatusApproved || request.ContinuationStatus != permissionrequest.ContinuationClaimed ||
+		request.DollID == "" || request.RecipientPeerID == "" || request.ResolvingAuthority != request.RecipientPeerID {
+		return nil, permissionrequest.ErrInvalidTransition
+	}
+	var arguments map[string]any
+	if len(request.Arguments) == 0 || json.Unmarshal(request.Arguments, &arguments) != nil {
+		return nil, permissionrequest.ErrInvalidRequest
+	}
+	scope, err := peer.CanonicalActionScope(request.Capability, request.Operation, arguments)
+	if err != nil || peer.IsReservedAuthorityManagementScope(scope) {
+		return nil, permissionrequest.ErrInvalidRequest
+	}
+	var stateJSON []byte
+	if err = w.conn.QueryRowContext(ctx, `SELECT state_json FROM peer_primary_state WHERE doll_id=?`, request.DollID).Scan(&stateJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, peer.ErrStalePrimary
+		}
+		return nil, fmt.Errorf("load current Primary for permission dispatch: %w", err)
+	}
+	var state peer.PrimaryState
+	if err = json.Unmarshal(stateJSON, &state); err != nil {
+		return nil, fmt.Errorf("decode current Primary for permission dispatch: %w", err)
+	}
+	if state.PeerID == "" || string(state.PeerID) != request.RecipientPeerID {
+		return nil, peer.ErrStalePrimary
+	}
+	effective, _, _, err := authorityTimeFloor(ctx, w.conn, request.DollID, observed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?) ON CONFLICT(doll_id) DO UPDATE SET high_water_at=excluded.high_water_at`, request.DollID, effective.Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+
+	var decisions []peer.AuthorityDecision
+	rows, err := w.conn.QueryContext(ctx, `SELECT decision_json FROM peer_authority_decisions WHERE doll_id=? ORDER BY sequence`, request.DollID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var data []byte
+		var value peer.AuthorityDecision
+		if err = rows.Scan(&data); err != nil || json.Unmarshal(data, &value) != nil {
+			rows.Close()
+			return nil, peer.ErrInvalidDecision
+		}
+		decisions = append(decisions, value)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	events, err := listDelegationEventsConn(ctx, w.conn, request.DollID)
+	if err != nil {
+		return nil, err
+	}
+	delegations, err := peer.ReplayDelegations(events)
+	if err != nil {
+		return nil, err
+	}
+	consumptions, err := listApprovalConsumptionsConn(ctx, w.conn, request.DollID)
+	if err != nil {
+		return nil, err
+	}
+	query := peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: request.DollID}, Action: scope, CorrelationID: string(request.ID), AttemptID: permissionrequest.ExecutionAttemptID(request.ID), At: effective}
+	current, err := peer.ReconcileAuthority(decisions, delegations, consumptions, query)
+	if err != nil {
+		return nil, err
+	}
+	if current.Effect == peer.EffectiveProhibit {
+		return nil, fmt.Errorf("%w: action prohibited by %s", permissionrequest.ErrUnauthorized, current.BasisDecisionID)
+	}
+
+	var sequence int
+	if err = w.conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0)+1 FROM peer_authority_decisions WHERE doll_id=?`, request.DollID).Scan(&sequence); err != nil {
+		return nil, err
+	}
+	decisionID := permissionrequest.ApprovalDecisionID(request.ID)
+	decision := peer.AuthorityDecision{SchemaVersion: peer.SchemaVersion, DecisionID: decisionID, IssuerPeerID: state.PeerID,
+		IssuerRoleAtIssue: peer.IssuerPrimaryPeer, Subject: peer.AuthoritySubject{DollID: request.DollID}, Action: scope,
+		Effect: peer.EffectAllow, Use: peer.GrantOneTime, CorrelationID: string(request.ID), IssuedAt: effective,
+		TieBreaker: fmt.Sprintf("%020d", sequence), Provenance: "authenticated-permission-request:" + string(request.ID), Assurance: peer.AssuranceAccount}
+	if err = decision.Validate(); err != nil {
+		return nil, err
+	}
+	consumption := peer.ApprovalConsumption{SchemaVersion: peer.SchemaVersion, ConsumptionID: permissionrequest.ApprovalConsumptionID(request.ID),
+		DecisionID: decisionID, CorrelationID: string(request.ID), AttemptID: permissionrequest.ExecutionAttemptID(request.ID), ConsumedAt: effective,
+		Provenance: "core:permission-continuation-dispatch"}
+	if err = consumption.Validate(); err != nil {
+		return nil, err
+	}
+	decisionJSON, _ := json.Marshal(decision)
+	consumptionJSON, _ := json.Marshal(consumption)
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_decisions(doll_id,sequence,decision_id,issued_at,tie_breaker,decision_json) VALUES(?,?,?,?,?,?)`, request.DollID, sequence, decision.DecisionID, decision.IssuedAt.Format(time.RFC3339Nano), decision.TieBreaker, decisionJSON); err != nil {
+		return nil, err
+	}
+	if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_approval_consumptions(doll_id,consumption_id,decision_id,correlation_id,attempt_id,consumed_at,consumption_json) VALUES(?,?,?,?,?,?,?)`, request.DollID, consumption.ConsumptionID, consumption.DecisionID, consumption.CorrelationID, consumption.AttemptID, consumption.ConsumedAt.Format(time.RFC3339Nano), consumptionJSON); err != nil {
+		return nil, err
+	}
+	result, err := w.conn.ExecContext(ctx, `UPDATE permission_requests SET continuation_status=?,continuation_updated_at=? WHERE request_id=? AND status=? AND continuation_status=?`, permissionrequest.ContinuationRunning, formatTime(effective), request.ID, permissionrequest.StatusApproved, permissionrequest.ContinuationClaimed)
+	if err != nil {
+		return nil, err
+	}
+	if changed, _ := result.RowsAffected(); changed != 1 {
+		return nil, permissionrequest.ErrInvalidTransition
+	}
+	if err = w.commit(ctx); err != nil {
+		return nil, err
+	}
+	return &consumption, nil
+}
+
 func (s *store) CompletePermissionContinuation(ctx context.Context, id permissionrequest.ID, status permissionrequest.ContinuationStatus, resultJSON json.RawMessage, at time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `UPDATE permission_requests
 		SET continuation_status = ?, continuation_result_json = ?, continuation_updated_at = ?,
 			notification_status = ?, notification_lease_until = NULL, notification_delivered_at = NULL, notification_error = ''
-		WHERE request_id = ? AND continuation_status = ?`, status, string(resultJSON), formatTime(at), permissionrequest.NotificationPending, id, permissionrequest.ContinuationRunning)
+		WHERE request_id = ? AND continuation_status IN (?,?)`, status, string(resultJSON), formatTime(at), permissionrequest.NotificationPending, id, permissionrequest.ContinuationRunning, permissionrequest.ContinuationClaimed)
 	if err != nil {
 		return false, fmt.Errorf("complete permission continuation: %w", err)
 	}
@@ -150,6 +278,12 @@ func (s *store) RecoverInterruptedPermissionContinuations(ctx context.Context, a
 		return 0, fmt.Errorf("recover interrupted permission continuations: %w", err)
 	}
 	defer tx.Rollback()
+	claimed, err := tx.ExecContext(ctx, `UPDATE permission_requests SET continuation_status = ?, continuation_updated_at = ?
+		WHERE status = ? AND continuation_status = ?`, permissionrequest.ContinuationReady, formatTime(at),
+		permissionrequest.StatusApproved, permissionrequest.ContinuationClaimed)
+	if err != nil {
+		return 0, fmt.Errorf("recover claimed permission continuations: %w", err)
+	}
 	approved, err := tx.ExecContext(ctx, `UPDATE permission_requests SET continuation_status = ?, continuation_result_json = ?,
 		continuation_updated_at = ?, notification_status = ?, notification_lease_until = NULL,
 		notification_delivered_at = NULL, notification_error = ''
@@ -175,7 +309,11 @@ func (s *store) RecoverInterruptedPermissionContinuations(ctx context.Context, a
 	if err = tx.Commit(); err != nil {
 		return 0, fmt.Errorf("recover interrupted permission continuations commit: %w", err)
 	}
-	return approvedCount + deniedCount, nil
+	claimedCount, err := claimed.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return approvedCount + deniedCount + claimedCount, nil
 }
 
 func (s *store) ListPermissionOutcomeNotifications(ctx context.Context, now time.Time) ([]*permissionrequest.Request, error) {

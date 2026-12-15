@@ -2,6 +2,7 @@ package persistence_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -106,6 +107,10 @@ func TestOnlyCurrentAuthenticatedPrimaryCanIssueAuthority(t *testing.T) {
 	if !errors.Is(err, peer.ErrInsufficientAssurance) {
 		t.Fatalf("former Primary issuer err=%v", err)
 	}
+	_, err = service.GrantDelegationAuthenticated(primaryCtx, peer.DelegationRequest{GranteePeerID: identity.ID, Action: peer.ActionScope{Capability: "core.test", Operation: "write"}}, "a sufficiently long bootstrap passphrase")
+	if !errors.Is(err, peer.ErrInsufficientAssurance) {
+		t.Fatalf("former Primary delegation err=%v", err)
+	}
 }
 
 func TestUnsupportedResourceScopedDecisionIsRejected(t *testing.T) {
@@ -117,6 +122,45 @@ func TestUnsupportedResourceScopedDecisionIsRejected(t *testing.T) {
 	}
 	if records, _ := service.AuthorityDecisions(context.Background()); len(records) != 0 {
 		t.Fatalf("persisted=%+v", records)
+	}
+}
+
+func TestDelegationAppendFailureRollsBackTOTPConsumption(t *testing.T) {
+	store, service, primaryCtx, now, path := authorityFixture(t)
+	defer store.Close()
+	evidence := observeAt(t, service, "gateway", "delegate", now)
+	identity, _, _, err := service.Recognize(context.Background(), peer.RecognitionRequest{EvidenceID: evidence.EvidenceID, Provenance: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+	if _, err = service.EnrollCredentialAuthenticated(primaryCtx, peer.CredentialTOTP, seed, "a sufficiently long bootstrap passphrase", ""); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER reject_delegation_insert BEFORE INSERT ON peer_authority_delegation_events BEGIN SELECT RAISE(FAIL,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	request := peer.DelegationRequest{GranteePeerID: identity.ID, Action: peer.ActionScope{Capability: "core.test", Operation: "write"}}
+	code := totpCode(seed, now)
+	if _, err = service.GrantDelegationAuthenticated(primaryCtx, request, code); err == nil {
+		t.Fatal("injected append succeeded")
+	}
+	if _, err = db.Exec(`DROP TRIGGER reject_delegation_insert`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.GrantDelegationAuthenticated(primaryCtx, request, code); err != nil {
+		t.Fatalf("TOTP was consumed by rolled-back append: %v", err)
+	}
+	events, err := store.(interface {
+		ListAuthorityDelegationEvents(context.Context, string) ([]peer.DelegationEvent, error)
+	}).ListAuthorityDelegationEvents(context.Background(), "doll")
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events=%+v err=%v", events, err)
 	}
 }
 
