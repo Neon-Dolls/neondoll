@@ -43,7 +43,7 @@ import (
 )
 
 const (
-	TelegramGatewayRevision    = "351f40f60dbf309f5f01a3a62558682153d6cb65"
+	TelegramGatewayRevision    = "b38fa7e2932aa38cc546fc7f1e8169e989d6a3cb"
 	ScenarioTelegramInbound    = "telegram-wasm-inbound-conversation"
 	ScenarioTelegramOutbound   = "telegram-wasm-autonomous-outbound"
 	ScenarioTelegramPermission = "telegram-wasm-permission-interaction"
