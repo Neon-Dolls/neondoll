@@ -282,14 +282,21 @@ type continuationApproval struct {
 	requests    *permissionrequest.Manager
 	requestID   permissionrequest.ID
 	consumption *peer.ApprovalConsumption
+	reusable    bool
+	committed   bool
 	err         error
 }
 
 func (approval *continuationApproval) commit(ctx context.Context) error {
-	if approval == nil || approval.consumption != nil {
+	if approval == nil || approval.committed {
 		return nil
 	}
-	approval.consumption, approval.err = approval.requests.CommitContinuationDispatch(ctx, approval.requestID)
+	if approval.reusable {
+		approval.err = approval.requests.CommitReusableContinuationDispatch(ctx, approval.requestID)
+	} else {
+		approval.consumption, approval.err = approval.requests.CommitContinuationDispatch(ctx, approval.requestID)
+	}
+	approval.committed = approval.err == nil
 	return approval.err
 }
 
@@ -323,7 +330,8 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	// approval gates, Body Guard, or external authorization.
 	if executor.peers != nil && !peer.IsReservedAuthorityManagementScope(scope) {
 		var authorityErr error
-		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && approval == nil})
+		bypassOnce := approval != nil && !approval.reusable
+		authority, authorityErr = executor.peers.ReconcileCurrent(ctx, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: executor.dollID}, Action: scope, RequireExplicitApproval: decision.Decision == actionpolicy.DecisionRequireApproval && !bypassOnce})
 		if authorityErr != nil {
 			return failureResult(call.ID, "authority_unavailable", authorityErr.Error())
 		}
@@ -336,7 +344,11 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 	case actionpolicy.DecisionDeny:
 		return failureResult(call.ID, "action_denied", decision.Message)
 	case actionpolicy.DecisionRequireApproval:
-		if approval == nil && (authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy) {
+		bypassOnce := approval != nil && !approval.reusable
+		if !bypassOnce && (authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy) {
+			if approval != nil {
+				return failureResult(call.ID, "reusable_approval_unavailable", "the reusable approval is expired, revoked, or no longer applicable")
+			}
 			if len(cognitiveexecution.SensitiveToolValues(call, tool)) > 0 {
 				return failureResult(call.ID, "approval_unavailable_for_secret", "credential-bearing operations cannot be serialized into approval requests")
 			}
@@ -618,7 +630,7 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 			return releaseErr
 		}
 	}
-	approval := &continuationApproval{requests: executor.requests, requestID: claimed.ID}
+	approval := &continuationApproval{requests: executor.requests, requestID: claimed.ID, reusable: claimed.ApprovalUse == peer.GrantReusable}
 	result := executor.executeCall(ctx, cognitiveexecution.ToolCorrelation{
 		SessionID: session.ID(claimed.Correlation.SessionID), TurnID: session.TurnID(claimed.Correlation.TurnID), CognitiveRunID: claimed.Correlation.CognitiveRunID, IntentionID: claimed.Correlation.IntentionID,
 		OperationStartedAt: claimed.CreatedAt,
@@ -626,7 +638,7 @@ func (executor *ToolExecutor) HandlePermissionResolution(ctx context.Context, re
 	if approval.err != nil {
 		return executor.handleDispatchCommitFailure(ctx, claimed, approval.err)
 	}
-	if approval.consumption == nil && result.Error != nil && (result.Error.Code == "no_eligible_body" || result.Error.Code == "unavailable") {
+	if !approval.committed && result.Error != nil && (result.Error.Code == "no_eligible_body" || result.Error.Code == "unavailable") {
 		_, releaseErr := executor.requests.ReleaseContinuation(ctx, claimed.ID)
 		return releaseErr
 	}

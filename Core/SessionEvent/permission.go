@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Peer"
@@ -43,6 +44,17 @@ func (a PrimaryAuthority) AuthorizePermissionDecision(ctx context.Context, princ
 		return permissionrequest.ErrUnauthorized
 	}
 	return nil
+}
+
+func (a PrimaryAuthority) ApprovePermissionForFuture(ctx context.Context, requestID string, expiresAt *time.Time) error {
+	service, ok := a.allegiance.(interface {
+		ApprovePermissionForFutureAuthenticated(context.Context, string, *time.Time) (peer.AuthorityDecision, error)
+	})
+	if !ok {
+		return permissionrequest.ErrUnauthorized
+	}
+	_, err := service.ApprovePermissionForFutureAuthenticated(ctx, requestID, expiresAt)
+	return err
 }
 
 func NewPermissionBridge(requests *permissionrequest.Manager, principals externalidentity.PrincipalDirectory, authority PermissionDecisionAuthority, sessions session.Service, participants session.ParticipantService, delivery *Service, resolution ...permissionrequest.ResolutionHandler) (*PermissionBridge, error) {
@@ -109,7 +121,8 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 	}
 	payload := PermissionRequestedPayload{
 		RequestID: string(request.ID), Question: question, Origin: string(request.Origin), ExpiresAt: request.ExpiresAt,
-		Action: ActionDetails{Action: request.Action, Capability: request.Capability, Operation: request.Operation, Arguments: request.Arguments},
+		Action:  ActionDetails{Action: request.Action, Capability: request.Capability, Operation: request.Operation, Arguments: request.Arguments},
+		Choices: permissionChoices(request),
 	}
 	correlation := Correlation{RequestID: string(request.ID), TurnID: request.Correlation.TurnID,
 		ToolCallID: request.Correlation.ToolCallID, CognitiveRunID: request.Correlation.CognitiveRunID}
@@ -118,6 +131,22 @@ func (b *PermissionBridge) Present(ctx context.Context, requestID permissionrequ
 		return nil, err
 	}
 	return b.delivery.EmitPermission(ctx, event, request.RecipientPeerID, string(request.ID))
+}
+
+func permissionChoices(request *permissionrequest.Request) []permissionrequest.Decision {
+	choices := []permissionrequest.Decision{permissionrequest.DecisionDeny, permissionrequest.DecisionApprove}
+	if request == nil || request.Capability == "" || request.Operation == "" {
+		return choices
+	}
+	var arguments map[string]any
+	if len(request.Arguments) == 0 || json.Unmarshal(request.Arguments, &arguments) != nil {
+		return choices
+	}
+	scope, err := peer.CanonicalActionScope(request.Capability, request.Operation, arguments)
+	if err != nil || peer.ValidateNonReservedAuthorityTarget(scope) != nil {
+		return choices
+	}
+	return append(choices, permissionrequest.DecisionApproveFuture)
 }
 
 // Decide records one structured decision. When production supplies a
@@ -162,6 +191,21 @@ func (b *PermissionBridge) Decide(ctx context.Context, sessionID session.ID, act
 	switch payload.Decision {
 	case permissionrequest.DecisionApprove:
 		resolved, resolveErr := b.requests.Approve(ctx, request.ID, string(acting.ID))
+		if resolveErr == nil && b.resolution != nil {
+			resolveErr = b.resolution.HandlePermissionResolution(ctx, resolved)
+		}
+		return resolved, resolveErr
+	case permissionrequest.DecisionApproveFuture:
+		reusable, ok := b.authority.(interface {
+			ApprovePermissionForFuture(context.Context, string, *time.Time) error
+		})
+		if !ok {
+			return nil, permissionrequest.ErrInvalidRequest
+		}
+		if resolveErr := reusable.ApprovePermissionForFuture(ctx, string(request.ID), payload.ExpiresAt); resolveErr != nil {
+			return nil, resolveErr
+		}
+		resolved, resolveErr := b.requests.Get(ctx, request.ID)
 		if resolveErr == nil && b.resolution != nil {
 			resolveErr = b.resolution.HandlePermissionResolution(ctx, resolved)
 		}

@@ -191,7 +191,7 @@ type simulatedBody struct {
 
 func newSimulatedBody() *simulatedBody {
 	caps := body.NewCapabilityRegistry()
-	_ = caps.Register(body.Capability{ID: "acceptance.echo", Operations: []string{"echo"}, Available: true})
+	_ = caps.Register(body.Capability{ID: "acceptance.echo", Operations: []string{"echo", "other"}, Available: true})
 	return &simulatedBody{id: "acceptance-body", caps: caps}
 }
 func (b *simulatedBody) ID() body.BodyID             { return b.id }

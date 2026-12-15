@@ -91,7 +91,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: dividebyzero/neondoll-gateway-telegram
-          ref: 962e09b396a389950ed2d926ba38efc4baf37dfd
+          ref: b38fa7e2932aa38cc546fc7f1e8169e989d6a3cb
           path: telegram-gateway
           fetch-depth: 1
 

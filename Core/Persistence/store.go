@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
+	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/DollState"
 
 	_ "modernc.org/sqlite"
@@ -545,6 +547,7 @@ func createSchema(db *sql.DB) error {
 			expires_at TEXT NOT NULL,
 			resolved_at TEXT,
 			resolving_authority TEXT NOT NULL DEFAULT '',
+			approval_use TEXT NOT NULL DEFAULT '',
 			correlation_json TEXT NOT NULL DEFAULT '{}',
 			continuation_status TEXT NOT NULL DEFAULT '',
 			continuation_result_json TEXT NOT NULL DEFAULT '',
@@ -573,6 +576,7 @@ func createSchema(db *sql.DB) error {
 		{"notification_delivered_at", "ALTER TABLE permission_requests ADD COLUMN notification_delivered_at TEXT"},
 		{"notification_attempts", "ALTER TABLE permission_requests ADD COLUMN notification_attempts INTEGER NOT NULL DEFAULT 0"},
 		{"notification_error", "ALTER TABLE permission_requests ADD COLUMN notification_error TEXT NOT NULL DEFAULT ''"},
+		{"approval_use", "ALTER TABLE permission_requests ADD COLUMN approval_use TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, column := range permissionColumns {
 		exists, inspectErr := columnExists(db, "permission_requests", column.name)
@@ -584,6 +588,12 @@ func createSchema(db *sql.DB) error {
 				return fmt.Errorf("permission_requests migration %s: %v", column.name, alterErr)
 			}
 		}
+	}
+	// M8.3 approved rows predate approval_use and are necessarily approve-once.
+	// Materialize that meaning during the additive upgrade so replay and
+	// continuation dispatch remain durable across subsequent opens.
+	if _, err = db.Exec(`UPDATE permission_requests SET approval_use = ? WHERE status = ? AND approval_use = ''`, peer.GrantOneTime, permissionrequest.StatusApproved); err != nil {
+		return fmt.Errorf("permission_requests approval-use migration: %v", err)
 	}
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS permission_request_presentations (

@@ -121,7 +121,7 @@ Core events.
 
 ```sh
 git clone https://github.com/dividebyzero/neondoll-gateway-telegram.git ../neondoll-gateway-telegram
-git -C ../neondoll-gateway-telegram checkout 962e09b396a389950ed2d926ba38efc4baf37dfd
+git -C ../neondoll-gateway-telegram checkout b38fa7e2932aa38cc546fc7f1e8169e989d6a3cb
 make acceptance-telegram PROFILE=core5 \
   TELEGRAM_GATEWAY_SOURCE="$PWD/../neondoll-gateway-telegram" \
   ACCEPTANCE_REPORT=acceptance-telegram-report.json

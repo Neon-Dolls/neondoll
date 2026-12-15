@@ -2,6 +2,7 @@ package sessionevent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -217,6 +218,47 @@ func TestAuthenticatedDecisionInvokesContinuationHandler(t *testing.T) {
 	}
 }
 
+func TestAuthenticatedReusablePermissionDecisionIsAtomicAndIdempotent(t *testing.T) {
+	handler := &resolutionHandler{}
+	f := newEventFixtureWithResolution(t, handler)
+	f.admitOwner(t)
+	arguments := json.RawMessage(`{"value":"hello"}`)
+	request, err := f.requests.Create(context.Background(), permissionrequest.CreateRequest{DollID: "doll", RecipientPeerID: "owner-zero", Origin: permissionrequest.OriginVoluntary,
+		Action: "test.echo__run", Question: "May I use this in the future?", Capability: "test.echo", Operation: "run", Arguments: arguments,
+		ExpiresAt: f.clock.Now().Add(time.Hour), Correlation: permissionrequest.Correlation{SessionID: string(f.session.ID)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.bridge.Present(context.Background(), request.ID); err != nil {
+		t.Fatal(err)
+	}
+	presented, _ := f.transport.last()
+	var presentation sessionevent.PermissionRequestedPayload
+	if err = json.Unmarshal(presented.Event.Payload, &presentation); err != nil || len(presentation.Choices) != 3 || presentation.Choices[2] != permissionrequest.DecisionApproveFuture {
+		t.Fatalf("enforceable permission choices=%#v error=%v", presentation.Choices, err)
+	}
+	decision, err := sessionevent.NewEvent(f.session.ID, sessionevent.TypePermissionDecided,
+		sessionevent.PermissionDecidedPayload{RequestID: string(request.ID), Decision: permissionrequest.DecisionApproveFuture},
+		sessionevent.Correlation{RequestID: string(request.ID)}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := f.ingress.HandleSessionEvent(context.Background(), interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "owner-42"}, decision)
+	if err != nil || resolved.Status != permissionrequest.StatusApproved || resolved.ApprovalUse != peer.GrantReusable {
+		t.Fatalf("resolved=%#v error=%v", resolved, err)
+	}
+	records, err := f.peers.AuthorityDecisions(context.Background())
+	if err != nil || len(records) != 1 || records[0].Use != peer.GrantReusable || records[0].ExpiresAt != nil || records[0].Action != (peer.ActionScope{Capability: "test.echo", Operation: "run"}) {
+		t.Fatalf("records=%#v error=%v", records, err)
+	}
+	if _, err = f.ingress.HandleSessionEvent(context.Background(), interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "owner-42"}, decision); err != nil {
+		t.Fatal(err)
+	}
+	if records, err = f.peers.AuthorityDecisions(context.Background()); err != nil || len(records) != 1 {
+		t.Fatalf("replay records=%#v error=%v", records, err)
+	}
+}
+
 func TestFormerPrimaryCannotDecideRequestAfterRelease(t *testing.T) {
 	f := newEventFixture(t)
 	f.admitOwner(t)
@@ -289,6 +331,10 @@ func TestCoreInitiatedPermissionDeliveryAndOwnerDecisions(t *testing.T) {
 	got, owner := f.transport.last()
 	if got.ID != delivery.ID || got.Event.ID == "" || owner != f.session.Owner || got.Event.Correlation.RequestID != string(request.ID) {
 		t.Fatalf("transport delivery=%#v owner=%#v", got, owner)
+	}
+	var presentation sessionevent.PermissionRequestedPayload
+	if err = json.Unmarshal(got.Event.Payload, &presentation); err != nil || len(presentation.Choices) != 2 {
+		t.Fatalf("permission choices=%#v error=%v", presentation.Choices, err)
 	}
 
 	decision, err := sessionevent.NewEvent(f.session.ID, sessionevent.TypePermissionDecided,

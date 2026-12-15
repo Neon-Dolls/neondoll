@@ -139,6 +139,16 @@ func (m *Manager) CommitContinuationDispatch(ctx context.Context, id ID) (*peer.
 	return store.CommitPermissionContinuationDispatch(ctx, id, m.clock.Now().UTC())
 }
 
+func (m *Manager) CommitReusableContinuationDispatch(ctx context.Context, id ID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	store, ok := m.store.(DispatchStore)
+	if !ok {
+		return ErrInvalidTransition
+	}
+	return store.CommitReusablePermissionContinuationDispatch(ctx, id, m.clock.Now().UTC())
+}
+
 func (m *Manager) CompleteContinuation(ctx context.Context, id ID, outcome ContinuationOutcome) (*Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
