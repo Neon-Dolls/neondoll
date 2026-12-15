@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	contextbuilder "github.com/Neon-Dolls/neondoll/Core/ContextBuilder"
 )
@@ -48,5 +49,39 @@ func TestInteractionStrategyDeterministicallyCompactsOlderStructuredExchange(t *
 	}
 	if len(first.OmittedMessages) != 1 || first.OmittedMessages[0].CompactedInto != compacted.Record.ID || first.OmittedMessages[0].Reason != contextbuilder.OmittedBudget {
 		t.Fatalf("compaction omission metadata=%#v", first.OmittedMessages)
+	}
+}
+
+func TestCompactionOperationalFactsUseUnicodeSafeOffsets(t *testing.T) {
+	source := contextbuilder.ContextSource{Kind: contextbuilder.SourceInteractionSession, ID: "unicode-session"}
+	content := strings.Repeat("İstanbul 日本語 Καλημέρα 🌱 ", 40) + " ÉCHEC ERROR denied retry unresolved 世界"
+	items := []contextbuilder.WindowItem{
+		{Record: contextbuilder.ContextRecord{ID: "unicode-old", Source: source, Sequence: 1, Role: contextbuilder.RoleAssistant, Content: content, TrustLevel: contextbuilder.TrustObservedSession}, EstimatedTokens: 900},
+		{Record: contextbuilder.ContextRecord{ID: "required", Source: source, Sequence: 2, Role: contextbuilder.RoleUser, Content: "current", TrustLevel: contextbuilder.TrustObservedSession}, EstimatedTokens: 8, Required: true},
+	}
+	request := contextbuilder.WindowRequest{Source: source, Items: items, TokenBudget: 300}
+	policy := contextbuilder.InteractionWindowPolicy(nil)
+	first, err := policy.Select(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := policy.Select(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatal("multilingual compaction is not deterministic")
+	}
+	if first.EstimatedTokens > request.TokenBudget || len(first.Items) != 2 || !first.Items[0].Compacted {
+		t.Fatalf("window=%+v", first)
+	}
+	compact := first.Items[0].Record.Content
+	if !utf8.ValidString(compact) {
+		t.Fatalf("compact record is invalid UTF-8: %q", compact)
+	}
+	for _, expected := range []string{"日本語", "ERROR denied retry unresolved", "unicode-old"} {
+		if !strings.Contains(compact, expected) {
+			t.Errorf("compact multilingual record missing %q: %s", expected, compact)
+		}
 	}
 }

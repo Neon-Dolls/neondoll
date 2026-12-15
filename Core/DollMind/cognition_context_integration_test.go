@@ -62,6 +62,28 @@ func TestAutonomousCognitionUsesFreshCompactedRunWithoutSessionTranscript(t *tes
 	if strings.Contains(first, "SESSION TRANSCRIPT SENTINEL") {
 		t.Fatal("autonomous cognition inherited an Interaction Session transcript")
 	}
+	var compacted *inference.Message
+	for index := range calls[0].messages {
+		message := &calls[0].messages[index]
+		if strings.HasPrefix(message.Provenance, "context.compacted.") {
+			compacted = message
+		}
+	}
+	if compacted == nil || compacted.Role == "system" || compacted.TrustLevel == "" {
+		t.Fatalf("provider-visible compact cognition data lost role/trust: %+v", compacted)
+	}
+	if calls[0].messages[0].Role != "system" || calls[0].messages[0].Provenance != "" || calls[0].messages[0].TrustLevel != "" {
+		t.Fatalf("cognition instructions were not kept separate: %+v", calls[0].messages[0])
+	}
+	canonicalFound := false
+	for _, message := range calls[0].messages {
+		if message.Provenance == "doll.identity" && message.TrustLevel == string(contextbuilder.TrustCanonicalState) {
+			canonicalFound = true
+		}
+	}
+	if !canonicalFound {
+		t.Fatal("canonical cognition trust did not reach provider request")
+	}
 	for _, call := range calls {
 		if tokens := estimatedInferenceTokens(call.messages); tokens > 880 {
 			t.Fatalf("tight cognition context tokens=%d, input budget=880", tokens)

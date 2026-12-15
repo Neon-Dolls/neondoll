@@ -206,7 +206,7 @@ func TestOrient_ReturnsOrientation(t *testing.T) {
 	if provider.lastReq.Purpose != inference.PurposeOrient {
 		t.Errorf("request.Purpose = %q, want %q", provider.lastReq.Purpose, inference.PurposeOrient)
 	}
-	sysMsg := provider.lastReq.Messages[0].Content
+	sysMsg := joinedInferenceContent(provider.lastReq.Messages)
 	if !strings.Contains(sysMsg, "Spark") {
 		t.Error("orientation prompt should contain identity")
 	}
@@ -252,7 +252,7 @@ func TestOrient_ContextIncludesState(t *testing.T) {
 	if provider.lastReq.Purpose != inference.PurposeOrient {
 		t.Errorf("request.Purpose = %q, want %q", provider.lastReq.Purpose, inference.PurposeOrient)
 	}
-	sysMsg := provider.lastReq.Messages[0].Content
+	sysMsg := joinedInferenceContent(provider.lastReq.Messages)
 	for _, want := range []string{
 		"Spark", "A curious AI",
 		"maintain continuity",
@@ -382,7 +382,7 @@ func TestOrient_InternalWakeReturnsOrientation(t *testing.T) {
 	if provider.lastReq.Purpose != inference.PurposeOrient {
 		t.Errorf("request.Purpose = %q, want %q", provider.lastReq.Purpose, inference.PurposeOrient)
 	}
-	sysMsg := provider.lastReq.Messages[0].Content
+	sysMsg := joinedInferenceContent(provider.lastReq.Messages)
 	if !strings.Contains(sysMsg, "within your own mind") {
 		t.Error("orientation prompt for internal wake must say 'within your own mind'")
 	}

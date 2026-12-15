@@ -188,7 +188,7 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 	}
 	var transientTail []Message
 	for _, item := range window.Items {
-		message := Message{Role: item.Record.Role, Content: item.Record.Content, Provenance: item.Record.Provenance}
+		message := Message{Role: item.Record.Role, Content: item.Record.Content, Provenance: item.Record.Provenance, TrustLevel: item.Record.TrustLevel}
 		_, directHistory := historyIDs[item.Record.ID]
 		compactedHistory := false
 		if item.Compacted {

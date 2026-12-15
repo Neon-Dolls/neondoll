@@ -95,9 +95,9 @@ func TestBuildPreservesSystemInstructionsAndHistoryOrder(t *testing.T) {
 	}
 	want := []contextbuilder.Message{
 		{Role: contextbuilder.RoleSystem, Content: "system"},
-		{Role: contextbuilder.RoleUser, Content: "one"},
-		{Role: contextbuilder.RoleAssistant, Content: "two"},
-		{Role: contextbuilder.RoleUser, Content: "three"},
+		{Role: contextbuilder.RoleUser, Content: "one", TrustLevel: contextbuilder.TrustObservedSession},
+		{Role: contextbuilder.RoleAssistant, Content: "two", TrustLevel: contextbuilder.TrustObservedSession},
+		{Role: contextbuilder.RoleUser, Content: "three", TrustLevel: contextbuilder.TrustObservedSession},
 	}
 	if !reflect.DeepEqual(result.Messages, want) {
 		t.Fatalf("messages = %+v", result.Messages)
@@ -257,7 +257,7 @@ func TestBuildPreservesPersistedSessionSystemMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Messages) != 1 || result.Messages[0] != (contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: "required"}) {
+	if len(result.Messages) != 1 || result.Messages[0] != (contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: "required", TrustLevel: contextbuilder.TrustObservedSession}) {
 		t.Fatalf("messages = %+v", result.Messages)
 	}
 }

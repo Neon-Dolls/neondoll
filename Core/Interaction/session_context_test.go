@@ -260,42 +260,80 @@ func TestSessionInteractionLongHistoryUsesBoundedSuffix(t *testing.T) {
 }
 
 func TestInteractionProductionStrategyCompactsOldTurnsWithoutMutatingHistory(t *testing.T) {
-	store := openStore(t)
-	seedDoll(t, store, "compact-doll", "CompactDoll")
-	sessions, history := interactionSessionStores(t, store)
-	created := createInteractionSession(t, sessions, "body-compact")
-	oldTurn := session.NewTurnID()
-	oldMessages, err := history.AppendSessionMessages(context.Background(), created.ID, []contextbuilder.NewHistoryMessage{
-		{TurnID: oldTurn, Role: contextbuilder.RoleUser, Content: "old structured request " + strings.Repeat("details ", 350)},
-		{TurnID: oldTurn, Role: contextbuilder.RoleAssistant, Content: strings.Repeat("operation output ", 350) + " authorization denied; retry failed; side effect unresolved"},
-	})
+	dbPath := filepath.Join(t.TempDir(), "context.db")
+	store, err := persistence.NewStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recentTurn := session.NewTurnID()
-	if _, err = history.AppendSessionMessages(context.Background(), created.ID, []contextbuilder.NewHistoryMessage{
-		{TurnID: recentTurn, Role: contextbuilder.RoleUser, Content: "recent complete question"},
-		{TurnID: recentTurn, Role: contextbuilder.RoleAssistant, Content: "recent complete answer"},
-	}); err != nil {
+	seedDoll(t, store, "compact-doll", "CompactDoll")
+	sessions, history := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "body-compact")
+	tools := sizedInteractionTools{output: strings.Repeat("large-tool-output ", 600) + " side effect completed successfully"}
+	toolProvider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "historic-call-1", Name: "runtime.info__read"}}},
+		{Content: "historic tool work complete"},
+	}}
+	toolService := New(store, toolProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(tools))
+	toolEvent := newResponse("compact-doll", "perform the historic tool work")
+	if _, err = toolService.HandleInteraction(context.Background(), created, &toolEvent); err != nil {
+		t.Fatal(err)
+	}
+	oldMessages, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(oldMessages) != 3 || oldMessages[1].Role != contextbuilder.RoleTool {
+		t.Fatalf("normal tool path did not persist correlated history: %+v err=%v", oldMessages, err)
+	}
+	recentProvider := &sessionContextProvider{responses: []string{"recent complete answer"}}
+	recentService := New(store, recentProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration))
+	recentEvent := newResponse("compact-doll", "recent complete question")
+	if _, err = recentService.HandleInteraction(context.Background(), created, &recentEvent); err != nil {
 		t.Fatal(err)
 	}
 	before, err := history.ListSessionMessages(context.Background(), created.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	history = store.(contextbuilder.HistoryStore)
 	provider := &sessionContextProvider{responses: []string{"current answer"}}
 	model := config.ModelConfiguration{Name: "compact", Provider: "openai", Model: "compact-interaction", Endpoint: inference.DefaultBaseURL,
-		Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}}
+		Budget: inference.ModelContextBudget{ContextTokens: 1800, OutputTokens: 100, RequiredOverheadTokens: 100}}
 	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model))
 	event := newResponse("compact-doll", "current required input")
 	if _, err = service.HandleInteraction(context.Background(), created, &event); err != nil {
 		t.Fatal(err)
 	}
-	content := strings.Join(messageContents(provider.requests[0].Messages), "\n")
-	for _, expected := range []string{"Deterministic compact context record", oldMessages[0].ID, oldMessages[1].ID, "authorization denied", "retry failed", "side effect unresolved", "recent complete question", "recent complete answer", "current required input"} {
+	request := provider.requests[0]
+	content := strings.Join(messageContents(request.Messages), "\n")
+	for _, expected := range []string{"Deterministic compact context record", oldMessages[0].ID, oldMessages[1].ID, oldMessages[2].ID, "historic-call-1", "SUCCESS", "side effect completed successfully", "recent complete question", "recent complete answer", "current required input"} {
 		if !strings.Contains(content, expected) {
 			t.Errorf("production Interaction context missing %q", expected)
 		}
+	}
+	compactFound := false
+	systemInstructionFound := false
+	for _, message := range request.Messages {
+		if message.Role == "system" && message.Provenance == "" && message.TrustLevel == "" {
+			systemInstructionFound = true
+		}
+		if strings.HasPrefix(message.Provenance, "context.compacted.") {
+			compactFound = true
+			if message.Role == "system" || message.TrustLevel == "" {
+				t.Fatalf("provider compact history role/trust=%+v", message)
+			}
+		}
+	}
+	if !compactFound {
+		t.Fatal("provider did not receive compacted historic tool turn")
+	}
+	if !systemInstructionFound {
+		t.Fatal("genuine Interaction system instructions lost their role")
 	}
 	after, err := history.ListSessionMessages(context.Background(), created.ID)
 	if err != nil {
@@ -497,16 +535,21 @@ func TestInteractionUsesUnifiedMultiStepExecutionAndPersistsOneTurn(t *testing.T
 	if got := interactionMessageToolResults(provider.requests[2].Messages); len(got) != 2 || got[0].ToolCallID != "interaction_A" || got[1].ToolCallID != "interaction_B" {
 		t.Fatalf("third iteration results = %+v", got)
 	}
+	for _, message := range provider.requests[2].Messages {
+		if message.ToolResult != nil && (message.Role != "tool" || message.TrustLevel != string(contextbuilder.TrustCoreExecution)) {
+			t.Fatalf("active Interaction tool pairing lost data role/trust: %+v", message)
+		}
+	}
 	stored, err := history.ListSessionMessages(context.Background(), created.ID)
-	if err != nil || len(stored) != 2 {
+	if err != nil || len(stored) != 4 {
 		t.Fatalf("stored history=%+v err=%v", stored, err)
 	}
-	if stored[0].TurnID != turnID || stored[1].TurnID != turnID || stored[0].Role != contextbuilder.RoleUser || stored[1].Role != contextbuilder.RoleAssistant {
+	if stored[0].TurnID != turnID || stored[3].TurnID != turnID || stored[0].Role != contextbuilder.RoleUser || stored[1].Role != contextbuilder.RoleTool || stored[2].Role != contextbuilder.RoleTool || stored[3].Role != contextbuilder.RoleAssistant {
 		t.Fatalf("durable turn = %+v", stored)
 	}
-	for _, message := range stored {
-		if message.Role == contextbuilder.RoleTool {
-			t.Fatalf("ephemeral tool exchange was persisted: %+v", stored)
+	for _, message := range stored[1:3] {
+		if message.Provenance != "interaction.tool_exchange.history" || message.TrustLevel != contextbuilder.TrustCoreExecution {
+			t.Fatalf("durable tool provenance/trust = %+v", message)
 		}
 	}
 }
@@ -560,7 +603,7 @@ func TestInteractionToolWindowOmitsConsumedExchangeButKeepsUnresolved(t *testing
 		t.Fatalf("bounded final exchanges = %+v, want only unresolved call_B", got)
 	}
 	stored, err := history.ListSessionMessages(context.Background(), created.ID)
-	if err != nil || len(stored) != 2 || stored[0].TurnID != stored[1].TurnID {
+	if err != nil || len(stored) != 4 || stored[0].TurnID != stored[3].TurnID {
 		t.Fatalf("durable turn=%+v err=%v", stored, err)
 	}
 }

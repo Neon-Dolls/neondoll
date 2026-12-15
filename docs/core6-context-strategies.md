@@ -27,6 +27,15 @@ compact records in chronological order. Each compact record:
 - uses a different provenance from live tool exchanges, so provider tool calls
   and results remain paired only from their exact unmodified exchange.
 
+Completed Interaction tool exchanges are stored with their turn as redacted,
+correlated execution records. They retain the Core call/result identifiers,
+observable outcome and execution attempts, provenance, and trust classification.
+This lets a later build compact actual tool history after restart without
+reconstructing outcomes from dialogue. Dialogue and compacted execution history
+remain provider-visible data (`user` or `tool`), never promoted to a `system`
+instruction. Provider request adapters carry provenance and trust alongside the
+role; compact records also retain the trust of every referenced source record.
+
 If even the compact form does not fit, the source record is pruned from that
 constructed context and remains listed in omission metadata. Canonical history
 is never shortened or rewritten.
@@ -51,6 +60,10 @@ tool exchanges remain exact, and the shared CognitiveExecution loop retains
 its existing bounds. Defaults are at most 8 compacted groups and 72 excerpt
 runes per source record. `dollmind.WithContextWindowPolicy` provides the
 composition override.
+
+Cognition coalesces only adjacent instruction messages that have no source
+provenance or trust classification. Canonical state, evidence, working records,
+and compacted data remain separately attributed in the provider request.
 
 ## Current boundary
 

@@ -165,25 +165,42 @@ func compactGroup(source ContextSource, items []WindowItem, estimator TokenEstim
 	first, last := items[0].Record.Sequence, items[len(items)-1].Record.Sequence
 	id := fmt.Sprintf("%s/compacted/%d-%d", source.ID, first, last)
 	content := "Deterministic compact context record. Original source records remain canonical; reason=token_budget; source references and trust are preserved:\n" + string(encoded)
-	record := ContextRecord{ID: id, Source: source, Sequence: first, Role: RoleSystem, Content: content,
+	// Historical source material is data, never a system instruction. A
+	// tool-only group remains tool data; mixed dialogue/tool turns are rendered
+	// as attributed user data so providers cannot elevate excerpts to system
+	// authority.
+	role := RoleTool
+	for _, item := range items {
+		if item.Record.Role != RoleTool {
+			role = RoleUser
+			break
+		}
+	}
+	record := ContextRecord{ID: id, Source: source, Sequence: first, Role: role, Content: content,
 		Provenance: "context.compacted." + string(source.Kind), TrustLevel: TrustCoreEvidence}
 	return WindowItem{Record: record, EstimatedTokens: estimate(estimator, Message{Role: record.Role, Content: record.Content, Provenance: record.Provenance, TrustLevel: record.TrustLevel}), Compacted: true, SourceRecords: references}, nil
 }
 
 func criticalFacts(content string) []string {
 	normalized := strings.Join(strings.Fields(content), " ")
-	lower := strings.ToLower(normalized)
+	normalizedRunes := []rune(normalized)
+	lowerRunes := []rune(strings.ToLower(normalized))
 	keywords := []string{"failure", "failed", "error", "denied", "rejected", "retry", "attempt", "side effect", "pending", "unresolved", "success", "delivery", "execution"}
 	positions := make([]int, 0)
 	for _, keyword := range keywords {
-		from := 0
-		for {
-			index := strings.Index(lower[from:], keyword)
-			if index < 0 {
-				break
+		needle := []rune(keyword)
+		for index := 0; index+len(needle) <= len(lowerRunes); index++ {
+			matched := true
+			for offset := range needle {
+				if lowerRunes[index+offset] != needle[offset] {
+					matched = false
+					break
+				}
 			}
-			positions = append(positions, from+index)
-			from += index + len(keyword)
+			if matched {
+				positions = append(positions, index)
+				index += len(needle) - 1
+			}
 		}
 	}
 	sort.Ints(positions)
@@ -197,20 +214,14 @@ func criticalFacts(content string) []string {
 		if start < 0 {
 			start = 0
 		}
-		for start > 0 && !utf8.RuneStart(normalized[start]) {
-			start--
-		}
 		end := position + 56
-		if end > len(normalized) {
-			end = len(normalized)
-		}
-		for end < len(normalized) && !utf8.RuneStart(normalized[end]) {
-			end++
+		if end > len(normalizedRunes) {
+			end = len(normalizedRunes)
 		}
 		if start <= lastEnd {
 			continue
 		}
-		facts = append(facts, normalized[start:end])
+		facts = append(facts, string(normalizedRunes[start:end]))
 		lastEnd = end
 	}
 	return facts

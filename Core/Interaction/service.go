@@ -233,7 +233,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 			}
 			messages := make([]inference.Message, len(built.Messages))
 			for index, message := range built.Messages {
-				messages[index] = inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance}
+				messages[index] = inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance, TrustLevel: string(message.TrustLevel)}
 			}
 			if bindErr := cognitiveexecution.BindToolContext(messages, execution.Tools, execution.Exchanges, "interaction.tool_exchange"); bindErr != nil {
 				return nil, bindErr
@@ -256,10 +256,19 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 		result.Content = strings.ReplaceAll(result.Content, sensitive, "[REDACTED CREDENTIAL]")
 	}
 
-	if _, err := s.history.AppendSessionMessages(ctx, sessionID, []contextbuilder.NewHistoryMessage{
-		{TurnID: turnID, Role: contextbuilder.RoleUser, Content: currentInput},
-		{TurnID: turnID, Role: contextbuilder.RoleAssistant, Content: result.Content},
-	}); err != nil {
+	historyRecords := []contextbuilder.NewHistoryMessage{{TurnID: turnID, Role: contextbuilder.RoleUser, Content: currentInput, Provenance: "interaction.dialogue.user", TrustLevel: contextbuilder.TrustObservedSession}}
+	for _, exchange := range executionResult.Exchanges {
+		content, formatErr := cognitiveexecution.FormatToolExchange(exchange)
+		if formatErr != nil {
+			return nil, fmt.Errorf("interaction turn %s: format durable tool exchange: %w", turnID, formatErr)
+		}
+		for _, sensitive := range executionResult.SensitiveValues {
+			content = strings.ReplaceAll(content, sensitive, "[REDACTED CREDENTIAL]")
+		}
+		historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange.history", TrustLevel: contextbuilder.TrustCoreExecution})
+	}
+	historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleAssistant, Content: result.Content, Provenance: "interaction.dialogue.assistant", TrustLevel: contextbuilder.TrustObservedSession})
+	if _, err := s.history.AppendSessionMessages(ctx, sessionID, historyRecords); err != nil {
 		s.log.Error("failed to persist interaction session history", diagnostics, map[string]any{"error": err.Error()})
 		errResp := events.NewErrorResponse(event.ID, event.DollID, "failed to persist interaction")
 		return &errResp, nil

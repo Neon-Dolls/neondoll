@@ -145,11 +145,11 @@ func (run *cognitionRunExecution) messages(ctx context.Context, tokenBudget int,
 		// Existing provider adapters receive cognition instructions as one
 		// system message. Coalescing preserves that contract while selection
 		// and budgeting remain record-aware inside Context Builder.
-		if message.Role == contextbuilder.RoleSystem && len(messages) > 0 && messages[len(messages)-1].Role == "system" {
+		if message.Role == contextbuilder.RoleSystem && message.Provenance == "" && message.TrustLevel == "" && len(messages) > 0 && messages[len(messages)-1].Role == "system" && messages[len(messages)-1].Provenance == "" && messages[len(messages)-1].TrustLevel == "" {
 			messages[len(messages)-1].Content += "\n\n" + message.Content
 			continue
 		}
-		messages = append(messages, inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance})
+		messages = append(messages, inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance, TrustLevel: string(message.TrustLevel)})
 	}
 	if len(messages) > 0 {
 		messages[0].Content = strings.TrimSpace(messages[0].Content)
