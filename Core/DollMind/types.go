@@ -119,6 +119,7 @@ type Scheduler struct {
 	timeProvider       func() time.Time
 	toolExecutor       *ToolExecutor
 	modelConfiguration config.ModelConfiguration
+	contextPolicy      contextbuilder.WindowPolicy
 	taskModels         map[config.InferenceTask]taskModel
 	reflectionMu       sync.Mutex
 	activeReflections  map[string]struct{}
@@ -140,6 +141,7 @@ func New(provider inference.Provider, log *logger.Logger, mindAPI MindAPI, opts 
 			Budget: inference.DefaultModelContextBudget(),
 		},
 		taskModels:        make(map[config.InferenceTask]taskModel),
+		contextPolicy:     contextbuilder.CognitionWindowPolicy(nil),
 		activeReflections: make(map[string]struct{}),
 	}
 	for _, opt := range opts {
@@ -171,6 +173,12 @@ func WithToolExecutor(executor *ToolExecutor) Option {
 // WithModelConfiguration sets the complete model selected by Core.
 func WithModelConfiguration(model config.ModelConfiguration) Option {
 	return func(s *Scheduler) { s.modelConfiguration = model }
+}
+
+// WithContextWindowPolicy overrides the fresh Cognition Run context strategy.
+// It does not permit a run to read Interaction Session history.
+func WithContextWindowPolicy(policy contextbuilder.WindowPolicy) Option {
+	return func(s *Scheduler) { s.contextPolicy = policy }
 }
 
 // WithTaskModelConfiguration binds a Core inference task to its resolved model

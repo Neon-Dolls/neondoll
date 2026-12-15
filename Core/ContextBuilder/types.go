@@ -12,12 +12,19 @@ import (
 )
 
 type Role string
+type TrustLevel string
 
 const (
 	RoleSystem    Role = "system"
 	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
 	RoleTool      Role = "tool"
+
+	TrustObservedSession TrustLevel = "observed_session_content"
+	TrustCanonicalState  TrustLevel = "canonical_core_state"
+	TrustCoreEvidence    TrustLevel = "core_observed_evidence"
+	TrustCognitiveWork   TrustLevel = "cognitive_working_record"
+	TrustCoreExecution   TrustLevel = "core_execution_result"
 
 	OmittedBudget         = "token_budget"
 	OmittedIncompleteTurn = "incomplete_turn"
@@ -56,6 +63,7 @@ type ContextRecord struct {
 	Role       Role          `json:"role"`
 	Content    string        `json:"content"`
 	Provenance string        `json:"provenance,omitempty"`
+	TrustLevel TrustLevel    `json:"trust_level,omitempty"`
 	Required   bool          `json:"required,omitempty"`
 	// WindowGroup makes records an atomic window-selection unit. Empty means
 	// the record is independently selectable.
@@ -79,9 +87,10 @@ type SourceResolver interface {
 
 // Message is provider-neutral, model-ready text context.
 type Message struct {
-	Role       Role   `json:"role"`
-	Content    string `json:"content"`
-	Provenance string `json:"provenance,omitempty"`
+	Role       Role       `json:"role"`
+	Content    string     `json:"content"`
+	Provenance string     `json:"provenance,omitempty"`
+	TrustLevel TrustLevel `json:"trust_level,omitempty"`
 }
 
 // HistoryMessage is one durable conversation record owned by an Interaction
@@ -124,9 +133,12 @@ type WindowItem struct {
 	Record          ContextRecord
 	EstimatedTokens int
 	Required        bool
+	Compacted       bool
+	SourceRecords   []RecordReference
 }
 
 type WindowRequest struct {
+	Source      ContextSource
 	Items       []WindowItem
 	TokenBudget int
 }
@@ -180,20 +192,36 @@ type OmittedMessage struct {
 	EstimatedTokens int    `json:"estimated_tokens"`
 	Reason          string `json:"reason"`
 	Provenance      string `json:"provenance,omitempty"`
+	CompactedInto   string `json:"compacted_into,omitempty"`
+}
+
+type RecordReference struct {
+	ID         string     `json:"record_id"`
+	Sequence   int        `json:"sequence"`
+	Provenance string     `json:"provenance,omitempty"`
+	TrustLevel TrustLevel `json:"trust_level,omitempty"`
+}
+
+type CompactionRecord struct {
+	ID            string            `json:"record_id"`
+	Reason        string            `json:"reason"`
+	SourceRecords []RecordReference `json:"source_records"`
 }
 
 type Metadata struct {
-	TokenBudget             int              `json:"token_budget"`
-	EstimatedTokens         int              `json:"estimated_tokens"`
-	HistoryMessages         int              `json:"history_messages"`
-	HistoryStartSequence    *int             `json:"history_start_sequence,omitempty"`
-	HistoryEndSequence      *int             `json:"history_end_sequence,omitempty"`
-	WindowStartSequence     *int             `json:"window_start_sequence,omitempty"`
-	WindowEndSequence       *int             `json:"window_end_sequence,omitempty"`
-	IncludedHistoryMessages int              `json:"included_history_messages"`
-	OmittedHistoryMessages  int              `json:"omitted_history_messages"`
-	IncludedMessageIDs      []string         `json:"included_message_ids,omitempty"`
-	OmittedMessages         []OmittedMessage `json:"omitted_messages,omitempty"`
+	TokenBudget             int                `json:"token_budget"`
+	EstimatedTokens         int                `json:"estimated_tokens"`
+	HistoryMessages         int                `json:"history_messages"`
+	HistoryStartSequence    *int               `json:"history_start_sequence,omitempty"`
+	HistoryEndSequence      *int               `json:"history_end_sequence,omitempty"`
+	WindowStartSequence     *int               `json:"window_start_sequence,omitempty"`
+	WindowEndSequence       *int               `json:"window_end_sequence,omitempty"`
+	IncludedHistoryMessages int                `json:"included_history_messages"`
+	OmittedHistoryMessages  int                `json:"omitted_history_messages"`
+	IncludedMessageIDs      []string           `json:"included_message_ids,omitempty"`
+	OmittedMessages         []OmittedMessage   `json:"omitted_messages,omitempty"`
+	Compactions             []CompactionRecord `json:"compactions,omitempty"`
+	Strategy                string             `json:"strategy,omitempty"`
 }
 
 type Result struct {

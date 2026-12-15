@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -255,6 +256,53 @@ func TestSessionInteractionLongHistoryUsesBoundedSuffix(t *testing.T) {
 	contents := strings.Join(messageContents(request.Messages), "\n")
 	if strings.Contains(contents, large+"A") || !strings.Contains(contents, "required latest input") || !strings.Contains(contents, large+"H") {
 		t.Fatalf("window did not retain bounded suffix and current input")
+	}
+}
+
+func TestInteractionProductionStrategyCompactsOldTurnsWithoutMutatingHistory(t *testing.T) {
+	store := openStore(t)
+	seedDoll(t, store, "compact-doll", "CompactDoll")
+	sessions, history := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "body-compact")
+	oldTurn := session.NewTurnID()
+	oldMessages, err := history.AppendSessionMessages(context.Background(), created.ID, []contextbuilder.NewHistoryMessage{
+		{TurnID: oldTurn, Role: contextbuilder.RoleUser, Content: "old structured request " + strings.Repeat("details ", 350)},
+		{TurnID: oldTurn, Role: contextbuilder.RoleAssistant, Content: strings.Repeat("operation output ", 350) + " authorization denied; retry failed; side effect unresolved"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recentTurn := session.NewTurnID()
+	if _, err = history.AppendSessionMessages(context.Background(), created.ID, []contextbuilder.NewHistoryMessage{
+		{TurnID: recentTurn, Role: contextbuilder.RoleUser, Content: "recent complete question"},
+		{TurnID: recentTurn, Role: contextbuilder.RoleAssistant, Content: "recent complete answer"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &sessionContextProvider{responses: []string{"current answer"}}
+	model := config.ModelConfiguration{Name: "compact", Provider: "openai", Model: "compact-interaction", Endpoint: inference.DefaultBaseURL,
+		Budget: inference.ModelContextBudget{ContextTokens: 1000, OutputTokens: 100, RequiredOverheadTokens: 100}}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model))
+	event := newResponse("compact-doll", "current required input")
+	if _, err = service.HandleInteraction(context.Background(), created, &event); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join(messageContents(provider.requests[0].Messages), "\n")
+	for _, expected := range []string{"Deterministic compact context record", oldMessages[0].ID, oldMessages[1].ID, "authorization denied", "retry failed", "side effect unresolved", "recent complete question", "recent complete answer", "current required input"} {
+		if !strings.Contains(content, expected) {
+			t.Errorf("production Interaction context missing %q", expected)
+		}
+	}
+	after, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("context construction mutated canonical history: before=%#v after=%#v", before, after)
 	}
 }
 

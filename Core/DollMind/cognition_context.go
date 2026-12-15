@@ -26,7 +26,7 @@ type cognitionRunExecution struct {
 	intentionID string
 }
 
-func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI) (*cognitionRunExecution, error) {
+func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI, policy contextbuilder.WindowPolicy) (*cognitionRunExecution, error) {
 	resolver, err := contextbuilder.NewCognitionRunResolver(contextbuilder.CognitionRun{
 		ID:           id,
 		Objective:    objective,
@@ -35,7 +35,10 @@ func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI) 
 	if err != nil {
 		return nil, fmt.Errorf("create cognition run resolver: %w", err)
 	}
-	builder, err := contextbuilder.NewWithResolver(resolver, nil, contextbuilder.SlidingWindowPolicy{})
+	if policy == nil {
+		policy = contextbuilder.CognitionWindowPolicy(nil)
+	}
+	builder, err := contextbuilder.NewWithResolver(resolver, nil, policy)
 	if err != nil {
 		return nil, fmt.Errorf("create cognition context builder: %w", err)
 	}
@@ -48,7 +51,7 @@ func (s *Scheduler) ensureCognitionRun(ctx context.Context, objective, evidence 
 	if run := cognitionRunFromContext(ctx); run != nil {
 		return ctx, run, nil
 	}
-	run, err := newCognitionRunExecution(uuid.NewString(), objective, evidence, s.mindAPI)
+	run, err := newCognitionRunExecution(uuid.NewString(), objective, evidence, s.mindAPI, s.contextPolicy)
 	if err != nil {
 		return ctx, nil, err
 	}

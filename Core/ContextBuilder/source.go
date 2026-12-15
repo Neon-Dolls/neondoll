@@ -84,6 +84,7 @@ func (resolver *interactionSessionSourceResolver) Resolve(ctx context.Context, s
 			Sequence:    message.Sequence,
 			Role:        message.Role,
 			Content:     message.Content,
+			TrustLevel:  TrustObservedSession,
 			Required:    message.Role == RoleSystem,
 			WindowGroup: groups[index].group,
 			OmitReason:  groups[index].omitReason,

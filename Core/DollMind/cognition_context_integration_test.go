@@ -2,12 +2,17 @@ package dollmind
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Neon-Dolls/neondoll/Core/Config"
+	contextbuilder "github.com/Neon-Dolls/neondoll/Core/ContextBuilder"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
+	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
+	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
@@ -16,6 +21,52 @@ type cognitionContextCall struct {
 	runID    string
 	purpose  inference.Purpose
 	messages []inference.Message
+}
+
+func TestAutonomousCognitionUsesFreshCompactedRunWithoutSessionTranscript(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sessions := session.New(store.(session.Store))
+	interactionSession, err := sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "gateway"}, ExternalConversationRef: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := store.(contextbuilder.HistoryStore)
+	if _, err = history.AppendSessionMessages(context.Background(), interactionSession.ID, []contextbuilder.NewHistoryMessage{{TurnID: session.NewTurnID(), Role: contextbuilder.RoleUser, Content: "SESSION TRANSCRIPT SENTINEL"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	state := &dollstate.DollState{Identity: dollstate.Identity{DollID: "fresh-cognition", CanonicalName: "Spark"}}
+	state.Intentions.Items = append(state.Intentions.Items, dollstate.IntentionItem{ID: "active-intention", Subject: "inspect outcome", Description: "resolve the active intention", State: dollstate.IntentionStatePending})
+	state.Goals.Items = append(state.Goals.Items, dollstate.GoalItem{ID: "large-goal", Name: "large optional goal", Description: strings.Repeat("large operational detail ", 600), State: dollstate.GoalStateActive})
+	provider := &cognitionContextProvider{}
+	model := testModelConfiguration("tight-cognition", inference.ModelContextBudget{ContextTokens: 1200, OutputTokens: 160, RequiredOverheadTokens: 160})
+	scheduler := New(provider, logger.New(logger.ErrorLevel, nil), &orientMockAPI{state: state}, WithModelConfiguration(model), WithTaskModelConfiguration(config.InferenceTaskOrient, provider, model), WithTaskModelConfiguration(config.InferenceTaskPlan, provider, model))
+	wake := pulse.PulseWake{Pressure: .8, EffectivePressure: .7, Subjects: []pulse.SubjectActivation{{SubjectID: "active-intention", Unfinished: 1}}}
+	if err = scheduler.EnterPulseWake(context.Background(), wake); err != nil {
+		t.Fatal(err)
+	}
+	calls := provider.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("calls=%d", len(calls))
+	}
+	first := joinedInferenceContent(calls[0].messages)
+	for _, required := range []string{"Cognition Run objective", "wake evidence", "active-intention", "resolve the active intention", "Deterministic compact context record"} {
+		if !strings.Contains(first, required) {
+			t.Errorf("fresh cognition context missing %q", required)
+		}
+	}
+	if strings.Contains(first, "SESSION TRANSCRIPT SENTINEL") {
+		t.Fatal("autonomous cognition inherited an Interaction Session transcript")
+	}
+	for _, call := range calls {
+		if tokens := estimatedInferenceTokens(call.messages); tokens > 880 {
+			t.Fatalf("tight cognition context tokens=%d, input budget=880", tokens)
+		}
+	}
 }
 
 type cognitionContextProvider struct {

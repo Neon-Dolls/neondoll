@@ -18,7 +18,7 @@ var _ Builder = (*Service)(nil)
 var _ SourceBuilder = (*Service)(nil)
 
 func New(sessions session.Service, history HistoryStore, estimator TokenEstimator) (*Service, error) {
-	return NewWithPolicy(sessions, history, estimator, SlidingWindowPolicy{})
+	return NewWithPolicy(sessions, history, estimator, InteractionWindowPolicy(estimator))
 }
 
 // NewWithPolicy constructs a Builder with an explicit history-window policy.
@@ -98,7 +98,7 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 		}
 	}
 
-	result := Result{Metadata: Metadata{TokenBudget: request.TokenBudget, HistoryMessages: len(resolved.Records)}}
+	result := Result{Metadata: Metadata{TokenBudget: request.TokenBudget, HistoryMessages: len(resolved.Records), Strategy: strategyName(builder.policy)}}
 	if request.Source.Kind == SourceInteractionSession {
 		result.SessionID = session.ID(request.Source.ID)
 	}
@@ -137,7 +137,7 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 		historyIDs[record.ID] = struct{}{}
 		items = append(items, WindowItem{
 			Record:          record,
-			EstimatedTokens: estimate(builder.estimator, Message{Role: record.Role, Content: record.Content, Provenance: record.Provenance}),
+			EstimatedTokens: estimate(builder.estimator, Message{Role: record.Role, Content: record.Content, Provenance: record.Provenance, TrustLevel: record.TrustLevel}),
 			Required:        record.Required,
 		})
 	}
@@ -159,7 +159,7 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 		seenTransient[transient.ID] = struct{}{}
 		record := ContextRecord{
 			ID: transient.ID, Source: request.Source, Sequence: nextSequence + index,
-			Role: transient.Message.Role, Content: transient.Message.Content, Provenance: transient.Message.Provenance,
+			Role: transient.Message.Role, Content: transient.Message.Content, Provenance: transient.Message.Provenance, TrustLevel: transient.Message.TrustLevel,
 			Required: transient.Required, WindowGroup: transient.WindowGroup,
 		}
 		items = append(items, WindowItem{
@@ -167,6 +167,7 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 		})
 	}
 	window, err := builder.policy.Select(WindowRequest{
+		Source:      request.Source,
 		Items:       items,
 		TokenBudget: request.TokenBudget - result.Metadata.EstimatedTokens,
 	})
@@ -175,6 +176,11 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 	}
 	result.Metadata.EstimatedTokens += window.EstimatedTokens
 	result.Metadata.OmittedMessages = window.OmittedMessages
+	for _, item := range window.Items {
+		if item.Compacted {
+			result.Metadata.Compactions = append(result.Metadata.Compactions, CompactionRecord{ID: item.Record.ID, Reason: OmittedBudget, SourceRecords: append([]RecordReference(nil), item.SourceRecords...)})
+		}
+	}
 	for _, omitted := range window.OmittedMessages {
 		if _, ok := historyIDs[omitted.ID]; ok {
 			result.Metadata.OmittedHistoryMessages++
@@ -183,13 +189,24 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 	var transientTail []Message
 	for _, item := range window.Items {
 		message := Message{Role: item.Record.Role, Content: item.Record.Content, Provenance: item.Record.Provenance}
-		if _, ok := historyIDs[item.Record.ID]; !ok {
+		_, directHistory := historyIDs[item.Record.ID]
+		compactedHistory := false
+		if item.Compacted {
+			for _, reference := range item.SourceRecords {
+				if _, ok := historyIDs[reference.ID]; ok {
+					compactedHistory = true
+				}
+			}
+		}
+		if !directHistory && !compactedHistory {
 			transientTail = append(transientTail, message)
 			continue
 		}
 		result.Messages = append(result.Messages, message)
-		result.Metadata.IncludedHistoryMessages++
-		result.Metadata.IncludedMessageIDs = append(result.Metadata.IncludedMessageIDs, item.Record.ID)
+		if directHistory {
+			result.Metadata.IncludedHistoryMessages++
+			result.Metadata.IncludedMessageIDs = append(result.Metadata.IncludedMessageIDs, item.Record.ID)
+		}
 		if !item.Required {
 			if result.Metadata.WindowStartSequence == nil {
 				result.Metadata.WindowStartSequence = sequencePointer(item.Record.Sequence)
@@ -200,6 +217,13 @@ func (builder *Service) BuildSource(ctx context.Context, request SourceRequest) 
 	result.Messages = append(result.Messages, requiredTail...)
 	result.Messages = append(result.Messages, transientTail...)
 	return result, nil
+}
+
+func strategyName(policy WindowPolicy) string {
+	if named, ok := policy.(interface{ StrategyName() string }); ok {
+		return named.StrategyName()
+	}
+	return "custom"
 }
 
 func validSource(source ContextSource) bool {
