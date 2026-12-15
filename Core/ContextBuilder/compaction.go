@@ -185,7 +185,7 @@ func criticalFacts(content string) []string {
 	normalized := strings.Join(strings.Fields(content), " ")
 	normalizedRunes := []rune(normalized)
 	lowerRunes := []rune(strings.ToLower(normalized))
-	keywords := []string{"failure", "failed", "error", "denied", "rejected", "retry", "attempt", "side effect", "pending", "unresolved", "success", "delivery", "execution"}
+	keywords := []string{"failure", "failed", "error", "denied", "rejected", "retry", "attempt", "side effect", "pending", "unresolved", "success", "delivery", "execution", "permission request"}
 	positions := make([]int, 0)
 	for _, keyword := range keywords {
 		needle := []rune(keyword)

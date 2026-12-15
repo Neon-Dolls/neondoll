@@ -30,11 +30,16 @@ compact records in chronological order. Each compact record:
 Completed Interaction tool exchanges are stored with their turn as redacted,
 correlated execution records. They retain the Core call/result identifiers,
 observable outcome and execution attempts, provenance, and trust classification.
+Approval-required results also retain a structured correlation between the
+original tool-call ID and the durable PermissionRequest ID.
 This lets a later build compact actual tool history after restart without
 reconstructing outcomes from dialogue. Dialogue and compacted execution history
-remain provider-visible data (`user` or `tool`), never promoted to a `system`
-instruction. Provider request adapters carry provenance and trust alongside the
-role; compact records also retain the trust of every referenced source record.
+remain provider-visible attributed data, never promoted to a `system`
+instruction. Durable historical exchanges render as `user` context with their
+source-record ID; the native `tool` role is reserved for an active paired
+call/result exchange. Provider request adapters carry provenance and trust
+alongside the role; compact records also retain the trust of every referenced
+source record.
 
 If even the compact form does not fit, the source record is pruned from that
 constructed context and remains listed in omission metadata. Canonical history

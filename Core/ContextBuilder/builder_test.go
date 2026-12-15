@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -414,7 +415,7 @@ func TestBuildOmitsOrphanToolRecord(t *testing.T) {
 func TestBuildSelectsCompleteMultiRecordTurns(t *testing.T) {
 	fx := newFixture(t)
 	created := fx.createSession(t, "body-one")
-	fx.append(t, created.ID,
+	stored := fx.append(t, created.ID,
 		contextbuilder.NewHistoryMessage{TurnID: session.TurnID("old-turn"), Role: contextbuilder.RoleUser, Content: "aa"},
 		contextbuilder.NewHistoryMessage{TurnID: session.TurnID("old-turn"), Role: contextbuilder.RoleTool, Content: "bb"},
 		contextbuilder.NewHistoryMessage{TurnID: session.TurnID("old-turn"), Role: contextbuilder.RoleAssistant, Content: "cc"},
@@ -433,11 +434,11 @@ func TestBuildSelectsCompleteMultiRecordTurns(t *testing.T) {
 		t.Fatalf("bounded metadata = %+v", bounded.Metadata)
 	}
 
-	expanded, err := fx.builder.Build(context.Background(), contextbuilder.Request{SessionID: created.ID, TokenBudget: 10})
+	expanded, err := fx.builder.Build(context.Background(), contextbuilder.Request{SessionID: created.ID, TokenBudget: 500})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := messageContents(expanded.Messages); !reflect.DeepEqual(got, []string{"aa", "bb", "cc", "dd", "ee"}) {
+	if got := messageContents(expanded.Messages); len(got) != 5 || got[0] != "aa" || !strings.Contains(got[1], "bb") || !strings.Contains(got[1], stored[1].ID) || got[2] != "cc" || got[3] != "dd" || got[4] != "ee" {
 		t.Fatalf("expanded multi-record turns = %v", got)
 	}
 }

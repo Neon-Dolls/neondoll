@@ -22,11 +22,13 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/DollMind"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	memory "github.com/Neon-Dolls/neondoll/Core/Memory"
+	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 type interactionSelfReader struct{ value dollstate.Self }
@@ -341,6 +343,74 @@ func TestInteractionProductionStrategyCompactsOldTurnsWithoutMutatingHistory(t *
 	}
 	if len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {
 		t.Fatalf("context construction mutated canonical history: before=%#v after=%#v", before, after)
+	}
+}
+
+func TestInteractionCompactionPreservesPermissionRequestCorrelation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "permission-context.db")
+	store, err := persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peers, err := peerfixture.New(context.Background(), store, "permission-context-doll", peerfixture.Binding{PeerID: "primary", BindingID: "primary-binding", Gateway: "gateway", Platform: "test", Subject: "primary", Protected: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, history := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "permission-context")
+	registry := body.NewRegistry()
+	guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "permission-context-doll", Body: body.LocalBodyID, Capability: "runtime.info", Operation: "read", Decision: body.AuthorityAllow}))
+	policy, err := actionpolicy.New([]actionpolicy.Rule{{Capability: "runtime.info", Operation: "read", Decision: actionpolicy.DecisionRequireApproval, Reason: "approval required for regression"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	executor := dollmind.NewToolExecutor(registry, guard, policy, "permission-context-doll", dollmind.WithPeerRelationships(peers), dollmind.WithPermissionRequests(requests, time.Hour))
+	provider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "approval-history-call", Name: "runtime.info__read"}}},
+		{Content: "approval is pending"},
+	}}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(executor))
+	oldInput := strings.Repeat("request guarded runtime information ", 400)
+	event := newResponse("permission-context-doll", oldInput)
+	if _, err = service.HandleInteraction(context.Background(), created, &event); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := requests.ListPending(context.Background())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending requests=%+v err=%v", pending, err)
+	}
+	permissionID := string(pending[0].ID)
+	before, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(before) != 3 || !strings.Contains(before[1].Content, permissionID) || !strings.Contains(before[1].Content, `"original_tool_call_id":"approval-history-call"`) || !strings.Contains(before[1].Content, `"permission_request_id":"`+permissionID+`"`) {
+		t.Fatalf("durable permission tool history=%+v err=%v", before, err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	history = store.(contextbuilder.HistoryStore)
+	laterProvider := &sessionContextProvider{responses: []string{"later response"}}
+	model := config.ModelConfiguration{Name: "permission-compact", Provider: "openai", Model: "permission-compact", Endpoint: inference.DefaultBaseURL,
+		Budget: inference.ModelContextBudget{ContextTokens: 1800, OutputTokens: 100, RequiredOverheadTokens: 100}}
+	laterService := New(store, laterProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model))
+	later := newResponse("permission-context-doll", "continue after approval request")
+	if _, err = laterService.HandleInteraction(context.Background(), created, &later); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join(messageContents(laterProvider.requests[0].Messages), "\n")
+	for _, expected := range []string{"Deterministic compact context record", "approval-history-call", permissionID} {
+		if !strings.Contains(content, expected) {
+			t.Errorf("compacted permission context missing %q: %s", expected, content)
+		}
+	}
+	after, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("context construction mutated permission history: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
 
