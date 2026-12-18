@@ -64,9 +64,9 @@ func (s *store) AppendSessionMessages(ctx context.Context, sessionID session.ID,
 		if message.Role != contextbuilder.RoleSystem && message.Role != contextbuilder.RoleUser && message.Role != contextbuilder.RoleAssistant && message.Role != contextbuilder.RoleTool {
 			return nil, contextbuilder.ErrInvalidRequest
 		}
-		created[index] = contextbuilder.HistoryMessage{ID: uuid.NewString(), SessionID: sessionID, TurnID: message.TurnID, Sequence: next + index, Role: message.Role, Content: message.Content, Provenance: message.Provenance, TrustLevel: message.TrustLevel, CreatedAt: time.Now().UTC()}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO interaction_session_messages (session_id, sequence, message_id, turn_id, role, content, provenance, trust_level, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sessionID, created[index].Sequence, created[index].ID, created[index].TurnID, created[index].Role, created[index].Content, created[index].Provenance, created[index].TrustLevel, formatTime(created[index].CreatedAt)); err != nil {
+		created[index] = contextbuilder.HistoryMessage{ID: uuid.NewString(), SessionID: sessionID, TurnID: message.TurnID, Sequence: next + index, Role: message.Role, Content: message.Content, Provenance: message.Provenance, TrustLevel: message.TrustLevel, ToolCallID: message.ToolCallID, PermissionRequestID: message.PermissionRequestID, CreatedAt: time.Now().UTC()}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO interaction_session_messages (session_id, sequence, message_id, turn_id, role, content, provenance, trust_level, tool_call_id, permission_request_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, created[index].Sequence, created[index].ID, created[index].TurnID, created[index].Role, created[index].Content, created[index].Provenance, created[index].TrustLevel, created[index].ToolCallID, created[index].PermissionRequestID, formatTime(created[index].CreatedAt)); err != nil {
 			return nil, fmt.Errorf("append session messages: insert: %w", err)
 		}
 	}
@@ -84,7 +84,7 @@ func (s *store) ListSessionMessages(ctx context.Context, sessionID session.ID) (
 	if _, err := s.LoadSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, turn_id, sequence, role, content, provenance, trust_level, created_at FROM interaction_session_messages WHERE session_id = ? ORDER BY sequence`, sessionID)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, turn_id, sequence, role, content, provenance, trust_level, tool_call_id, permission_request_id, created_at FROM interaction_session_messages WHERE session_id = ? ORDER BY sequence`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list session messages: %w", err)
 	}
@@ -93,7 +93,7 @@ func (s *store) ListSessionMessages(ctx context.Context, sessionID session.ID) (
 	for rows.Next() {
 		message := contextbuilder.HistoryMessage{SessionID: sessionID}
 		var createdAt string
-		if err := rows.Scan(&message.ID, &message.TurnID, &message.Sequence, &message.Role, &message.Content, &message.Provenance, &message.TrustLevel, &createdAt); err != nil {
+		if err := rows.Scan(&message.ID, &message.TurnID, &message.Sequence, &message.Role, &message.Content, &message.Provenance, &message.TrustLevel, &message.ToolCallID, &message.PermissionRequestID, &createdAt); err != nil {
 			return nil, fmt.Errorf("list session messages: scan: %w", err)
 		}
 		message.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)

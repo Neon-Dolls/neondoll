@@ -366,8 +366,9 @@ func TestInteractionCompactionPreservesPermissionRequestCorrelation(t *testing.T
 	}
 	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
 	executor := dollmind.NewToolExecutor(registry, guard, policy, "permission-context-doll", dollmind.WithPeerRelationships(peers), dollmind.WithPermissionRequests(requests, time.Hour))
+	longCallID := strings.Repeat("approval-history-call-", 16)
 	provider := &interactionToolProvider{responses: []*inference.Response{
-		{ToolCalls: []inference.ToolCall{{ID: "approval-history-call", Name: "runtime.info__read"}}},
+		{ToolCalls: []inference.ToolCall{{ID: longCallID, Name: "runtime.info__read"}}},
 		{Content: "approval is pending"},
 	}}
 	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(executor))
@@ -382,7 +383,7 @@ func TestInteractionCompactionPreservesPermissionRequestCorrelation(t *testing.T
 	}
 	permissionID := string(pending[0].ID)
 	before, err := history.ListSessionMessages(context.Background(), created.ID)
-	if err != nil || len(before) != 3 || !strings.Contains(before[1].Content, permissionID) || !strings.Contains(before[1].Content, `"original_tool_call_id":"approval-history-call"`) || !strings.Contains(before[1].Content, `"permission_request_id":"`+permissionID+`"`) {
+	if err != nil || len(before) != 3 || before[1].ToolCallID != longCallID || before[1].PermissionRequestID != permissionID {
 		t.Fatalf("durable permission tool history=%+v err=%v", before, err)
 	}
 	if err = store.Close(); err != nil {
@@ -397,16 +398,41 @@ func TestInteractionCompactionPreservesPermissionRequestCorrelation(t *testing.T
 	laterProvider := &sessionContextProvider{responses: []string{"later response"}}
 	model := config.ModelConfiguration{Name: "permission-compact", Provider: "openai", Model: "permission-compact", Endpoint: inference.DefaultBaseURL,
 		Budget: inference.ModelContextBudget{ContextTokens: 1800, OutputTokens: 100, RequiredOverheadTokens: 100}}
-	laterService := New(store, laterProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model))
+	policyOverride := contextbuilder.DeterministicCompactionPolicy{Name: "permission-short-excerpt", Estimator: contextbuilder.ApproximateEstimator{}, MaxCompactedGroups: 4, ExcerptRunes: 8}
+	laterService := New(store, laterProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model), WithContextWindowPolicy(policyOverride))
 	later := newResponse("permission-context-doll", "continue after approval request")
 	if _, err = laterService.HandleInteraction(context.Background(), created, &later); err != nil {
 		t.Fatal(err)
 	}
-	content := strings.Join(messageContents(laterProvider.requests[0].Messages), "\n")
-	for _, expected := range []string{"Deterministic compact context record", "approval-history-call", permissionID} {
-		if !strings.Contains(content, expected) {
-			t.Errorf("compacted permission context missing %q: %s", expected, content)
+	var compactContent string
+	for _, message := range laterProvider.requests[0].Messages {
+		if strings.HasPrefix(message.Provenance, "context.compacted.") {
+			compactContent = message.Content
 		}
+	}
+	arrayAt := strings.Index(compactContent, "[")
+	if arrayAt < 0 {
+		t.Fatalf("missing compact record: %s", compactContent)
+	}
+	var entries []struct {
+		Excerpt             string `json:"excerpt"`
+		OriginalToolCallID  string `json:"original_tool_call_id"`
+		PermissionRequestID string `json:"permission_request_id"`
+	}
+	if err = json.Unmarshal([]byte(compactContent[arrayAt:]), &entries); err != nil {
+		t.Fatalf("decode compact entries: %v; %s", err, compactContent)
+	}
+	paired := false
+	for _, entry := range entries {
+		if entry.OriginalToolCallID == longCallID && entry.PermissionRequestID == permissionID {
+			paired = true
+			if strings.Contains(entry.Excerpt, longCallID) || strings.Contains(entry.Excerpt, permissionID) {
+				t.Fatalf("short excerpt unexpectedly carried full correlation IDs: %q", entry.Excerpt)
+			}
+		}
+	}
+	if !paired {
+		t.Fatalf("typed approval pair missing from compact record: %s", compactContent)
 	}
 	after, err := history.ListSessionMessages(context.Background(), created.ID)
 	if err != nil || len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {

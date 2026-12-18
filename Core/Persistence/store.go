@@ -452,6 +452,8 @@ func createSchema(db *sql.DB) error {
 			content TEXT NOT NULL,
 			provenance TEXT NOT NULL DEFAULT '',
 			trust_level TEXT NOT NULL DEFAULT '',
+			tool_call_id TEXT NOT NULL DEFAULT '',
+			permission_request_id TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			PRIMARY KEY (session_id, sequence),
 			FOREIGN KEY (session_id) REFERENCES interaction_sessions(session_id) ON DELETE CASCADE
@@ -474,6 +476,8 @@ func createSchema(db *sql.DB) error {
 	for _, column := range []struct{ name, definition string }{
 		{"provenance", "TEXT NOT NULL DEFAULT ''"},
 		{"trust_level", "TEXT NOT NULL DEFAULT ''"},
+		{"tool_call_id", "TEXT NOT NULL DEFAULT ''"},
+		{"permission_request_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		exists, inspectErr := columnExists(db, "interaction_session_messages", column.name)
 		if inspectErr != nil {

@@ -31,7 +31,9 @@ Completed Interaction tool exchanges are stored with their turn as redacted,
 correlated execution records. They retain the Core call/result identifiers,
 observable outcome and execution attempts, provenance, and trust classification.
 Approval-required results also retain a structured correlation between the
-original tool-call ID and the durable PermissionRequest ID.
+original tool-call ID and the durable PermissionRequest ID. These identifiers
+are typed Session-history fields and become explicit compact-record fields;
+they do not depend on excerpt length or keyword extraction.
 This lets a later build compact actual tool history after restart without
 reconstructing outcomes from dialogue. Dialogue and compacted execution history
 remain provider-visible attributed data, never promoted to a `system`
@@ -69,6 +71,9 @@ composition override.
 Cognition coalesces only adjacent instruction messages that have no source
 provenance or trust classification. Canonical state, evidence, working records,
 and compacted data remain separately attributed in the provider request.
+Compacted Cognition groups are rendered as fully attributed `user` data inside
+ContextBuilder. That final text is what token estimation selects and what the
+OpenAI adapter sends; adapters do not add an unbudgeted attribution wrapper.
 
 ## Current boundary
 

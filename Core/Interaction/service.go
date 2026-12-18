@@ -265,7 +265,11 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 		for _, sensitive := range executionResult.SensitiveValues {
 			content = strings.ReplaceAll(content, sensitive, "[REDACTED CREDENTIAL]")
 		}
-		historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange.history", TrustLevel: contextbuilder.TrustCoreExecution})
+		permissionRequestID := ""
+		if exchange.Result.Error != nil {
+			permissionRequestID = exchange.Result.Error.PermissionRequestID
+		}
+		historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange.history", TrustLevel: contextbuilder.TrustCoreExecution, ToolCallID: exchange.Call.ID, PermissionRequestID: permissionRequestID})
 	}
 	historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleAssistant, Content: result.Content, Provenance: "interaction.dialogue.assistant", TrustLevel: contextbuilder.TrustObservedSession})
 	if _, err := s.history.AppendSessionMessages(ctx, sessionID, historyRecords); err != nil {

@@ -57,14 +57,16 @@ type ContextSource struct {
 // ContextRecord is a source-neutral ordered input record. Source tagging lets
 // Service reject resolver output that crosses source boundaries.
 type ContextRecord struct {
-	ID         string        `json:"record_id"`
-	Source     ContextSource `json:"source"`
-	Sequence   int           `json:"sequence"`
-	Role       Role          `json:"role"`
-	Content    string        `json:"content"`
-	Provenance string        `json:"provenance,omitempty"`
-	TrustLevel TrustLevel    `json:"trust_level,omitempty"`
-	Required   bool          `json:"required,omitempty"`
+	ID                  string        `json:"record_id"`
+	Source              ContextSource `json:"source"`
+	Sequence            int           `json:"sequence"`
+	Role                Role          `json:"role"`
+	Content             string        `json:"content"`
+	Provenance          string        `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel    `json:"trust_level,omitempty"`
+	ToolCallID          string        `json:"tool_call_id,omitempty"`
+	PermissionRequestID string        `json:"permission_request_id,omitempty"`
+	Required            bool          `json:"required,omitempty"`
 	// WindowGroup makes records an atomic window-selection unit. Empty means
 	// the record is independently selectable.
 	WindowGroup string `json:"window_group,omitempty"`
@@ -96,23 +98,27 @@ type Message struct {
 // HistoryMessage is one durable conversation record owned by an Interaction
 // Session. Sequence, rather than timestamps or row order, defines ordering.
 type HistoryMessage struct {
-	ID         string         `json:"message_id"`
-	SessionID  session.ID     `json:"session_id"`
-	TurnID     session.TurnID `json:"turn_id,omitempty"`
-	Sequence   int            `json:"sequence"`
-	Role       Role           `json:"role"`
-	Content    string         `json:"content"`
-	Provenance string         `json:"provenance,omitempty"`
-	TrustLevel TrustLevel     `json:"trust_level,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
+	ID                  string         `json:"message_id"`
+	SessionID           session.ID     `json:"session_id"`
+	TurnID              session.TurnID `json:"turn_id,omitempty"`
+	Sequence            int            `json:"sequence"`
+	Role                Role           `json:"role"`
+	Content             string         `json:"content"`
+	Provenance          string         `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel     `json:"trust_level,omitempty"`
+	ToolCallID          string         `json:"tool_call_id,omitempty"`
+	PermissionRequestID string         `json:"permission_request_id,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
 }
 
 type NewHistoryMessage struct {
-	TurnID     session.TurnID
-	Role       Role
-	Content    string
-	Provenance string
-	TrustLevel TrustLevel
+	TurnID              session.TurnID
+	Role                Role
+	Content             string
+	Provenance          string
+	TrustLevel          TrustLevel
+	ToolCallID          string
+	PermissionRequestID string
 }
 
 // HistoryStore is implemented by Core's existing persistence store. Appends
@@ -200,10 +206,12 @@ type OmittedMessage struct {
 }
 
 type RecordReference struct {
-	ID         string     `json:"record_id"`
-	Sequence   int        `json:"sequence"`
-	Provenance string     `json:"provenance,omitempty"`
-	TrustLevel TrustLevel `json:"trust_level,omitempty"`
+	ID                  string     `json:"record_id"`
+	Sequence            int        `json:"sequence"`
+	Provenance          string     `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel `json:"trust_level,omitempty"`
+	ToolCallID          string     `json:"tool_call_id,omitempty"`
+	PermissionRequestID string     `json:"permission_request_id,omitempty"`
 }
 
 type CompactionRecord struct {
