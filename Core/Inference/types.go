@@ -183,6 +183,10 @@ type Message struct {
 	Role       string
 	Content    string
 	Provenance string
+	// TrustLevel preserves Core's source classification through provider-facing
+	// request construction. Providers may use it for diagnostics or native
+	// metadata; it never changes the message role or grants instruction authority.
+	TrustLevel string
 
 	// Structured tool metadata is attached to the same budgeted message whose
 	// Content is its text representation. Provider adapters may replace that

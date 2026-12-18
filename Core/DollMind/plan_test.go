@@ -349,7 +349,7 @@ func TestPlan_ContextIncludesOrientation(t *testing.T) {
 	if provider.lastReq.Purpose != inference.PurposePlan {
 		t.Errorf("request.Purpose = %q, want %q", provider.lastReq.Purpose, inference.PurposePlan)
 	}
-	sysMsg := provider.lastReq.Messages[0].Content
+	sysMsg := joinedInferenceContent(provider.lastReq.Messages)
 	for _, want := range []string{
 		"Spark", "A curious AI",
 		"plan effectively", "complete Phase 3", "active",

@@ -7,6 +7,8 @@ type SlidingWindowPolicy struct{}
 
 var _ WindowPolicy = SlidingWindowPolicy{}
 
+func (SlidingWindowPolicy) StrategyName() string { return "sliding_window" }
+
 func (SlidingWindowPolicy) Select(request WindowRequest) (Window, error) {
 	if request.TokenBudget < 0 {
 		return Window{}, ErrRequiredContextExceedsBudget

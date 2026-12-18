@@ -144,7 +144,13 @@ func (resolver *CognitionRunResolver) Resolve(ctx context.Context, source Contex
 			Role:       record.Role,
 			Content:    record.Content,
 			Provenance: provenance,
-			Required:   record.Required,
+			TrustLevel: func() TrustLevel {
+				if record.Role == RoleTool {
+					return TrustCoreExecution
+				}
+				return TrustCognitiveWork
+			}(),
+			Required: record.Required,
 		})
 	}
 	return ResolvedSource{Source: source, Records: records}, nil
@@ -198,6 +204,7 @@ func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) (
 		Role:       RoleSystem,
 		Content:    "Doll identity:\n" + string(identity),
 		Provenance: "doll.identity",
+		TrustLevel: TrustCanonicalState,
 		Required:   true,
 	}}
 	for _, section := range sections {
@@ -217,6 +224,7 @@ func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) (
 			Role:       RoleSystem,
 			Content:    section.heading + ":\n" + string(encoded),
 			Provenance: section.provenance,
+			TrustLevel: TrustCanonicalState,
 		})
 	}
 	records = append(records, ContextRecord{
@@ -226,6 +234,7 @@ func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) (
 		Role:       RoleSystem,
 		Content:    "Cognition Run objective:\n" + resolver.objective,
 		Provenance: "cognition_run.objective",
+		TrustLevel: TrustCognitiveWork,
 		Required:   true,
 	})
 	if resolver.wakeEvidence != "" {
@@ -236,6 +245,7 @@ func (resolver *CognitionRunResolver) stateRecords(state *dollstate.DollState) (
 			Role:       RoleSystem,
 			Content:    "Context data — Cognition Run wake evidence:\n" + resolver.wakeEvidence,
 			Provenance: "cognition_run.wake_evidence",
+			TrustLevel: TrustCoreEvidence,
 		})
 	}
 	return records, nil

@@ -12,12 +12,19 @@ import (
 )
 
 type Role string
+type TrustLevel string
 
 const (
 	RoleSystem    Role = "system"
 	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
 	RoleTool      Role = "tool"
+
+	TrustObservedSession TrustLevel = "observed_session_content"
+	TrustCanonicalState  TrustLevel = "canonical_core_state"
+	TrustCoreEvidence    TrustLevel = "core_observed_evidence"
+	TrustCognitiveWork   TrustLevel = "cognitive_working_record"
+	TrustCoreExecution   TrustLevel = "core_execution_result"
 
 	OmittedBudget         = "token_budget"
 	OmittedIncompleteTurn = "incomplete_turn"
@@ -50,13 +57,16 @@ type ContextSource struct {
 // ContextRecord is a source-neutral ordered input record. Source tagging lets
 // Service reject resolver output that crosses source boundaries.
 type ContextRecord struct {
-	ID         string        `json:"record_id"`
-	Source     ContextSource `json:"source"`
-	Sequence   int           `json:"sequence"`
-	Role       Role          `json:"role"`
-	Content    string        `json:"content"`
-	Provenance string        `json:"provenance,omitempty"`
-	Required   bool          `json:"required,omitempty"`
+	ID                  string        `json:"record_id"`
+	Source              ContextSource `json:"source"`
+	Sequence            int           `json:"sequence"`
+	Role                Role          `json:"role"`
+	Content             string        `json:"content"`
+	Provenance          string        `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel    `json:"trust_level,omitempty"`
+	ToolCallID          string        `json:"tool_call_id,omitempty"`
+	PermissionRequestID string        `json:"permission_request_id,omitempty"`
+	Required            bool          `json:"required,omitempty"`
 	// WindowGroup makes records an atomic window-selection unit. Empty means
 	// the record is independently selectable.
 	WindowGroup string `json:"window_group,omitempty"`
@@ -79,27 +89,36 @@ type SourceResolver interface {
 
 // Message is provider-neutral, model-ready text context.
 type Message struct {
-	Role       Role   `json:"role"`
-	Content    string `json:"content"`
-	Provenance string `json:"provenance,omitempty"`
+	Role       Role       `json:"role"`
+	Content    string     `json:"content"`
+	Provenance string     `json:"provenance,omitempty"`
+	TrustLevel TrustLevel `json:"trust_level,omitempty"`
 }
 
 // HistoryMessage is one durable conversation record owned by an Interaction
 // Session. Sequence, rather than timestamps or row order, defines ordering.
 type HistoryMessage struct {
-	ID        string         `json:"message_id"`
-	SessionID session.ID     `json:"session_id"`
-	TurnID    session.TurnID `json:"turn_id,omitempty"`
-	Sequence  int            `json:"sequence"`
-	Role      Role           `json:"role"`
-	Content   string         `json:"content"`
-	CreatedAt time.Time      `json:"created_at"`
+	ID                  string         `json:"message_id"`
+	SessionID           session.ID     `json:"session_id"`
+	TurnID              session.TurnID `json:"turn_id,omitempty"`
+	Sequence            int            `json:"sequence"`
+	Role                Role           `json:"role"`
+	Content             string         `json:"content"`
+	Provenance          string         `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel     `json:"trust_level,omitempty"`
+	ToolCallID          string         `json:"tool_call_id,omitempty"`
+	PermissionRequestID string         `json:"permission_request_id,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
 }
 
 type NewHistoryMessage struct {
-	TurnID  session.TurnID
-	Role    Role
-	Content string
+	TurnID              session.TurnID
+	Role                Role
+	Content             string
+	Provenance          string
+	TrustLevel          TrustLevel
+	ToolCallID          string
+	PermissionRequestID string
 }
 
 // HistoryStore is implemented by Core's existing persistence store. Appends
@@ -124,9 +143,12 @@ type WindowItem struct {
 	Record          ContextRecord
 	EstimatedTokens int
 	Required        bool
+	Compacted       bool
+	SourceRecords   []RecordReference
 }
 
 type WindowRequest struct {
+	Source      ContextSource
 	Items       []WindowItem
 	TokenBudget int
 }
@@ -180,20 +202,38 @@ type OmittedMessage struct {
 	EstimatedTokens int    `json:"estimated_tokens"`
 	Reason          string `json:"reason"`
 	Provenance      string `json:"provenance,omitempty"`
+	CompactedInto   string `json:"compacted_into,omitempty"`
+}
+
+type RecordReference struct {
+	ID                  string     `json:"record_id"`
+	Sequence            int        `json:"sequence"`
+	Provenance          string     `json:"provenance,omitempty"`
+	TrustLevel          TrustLevel `json:"trust_level,omitempty"`
+	ToolCallID          string     `json:"tool_call_id,omitempty"`
+	PermissionRequestID string     `json:"permission_request_id,omitempty"`
+}
+
+type CompactionRecord struct {
+	ID            string            `json:"record_id"`
+	Reason        string            `json:"reason"`
+	SourceRecords []RecordReference `json:"source_records"`
 }
 
 type Metadata struct {
-	TokenBudget             int              `json:"token_budget"`
-	EstimatedTokens         int              `json:"estimated_tokens"`
-	HistoryMessages         int              `json:"history_messages"`
-	HistoryStartSequence    *int             `json:"history_start_sequence,omitempty"`
-	HistoryEndSequence      *int             `json:"history_end_sequence,omitempty"`
-	WindowStartSequence     *int             `json:"window_start_sequence,omitempty"`
-	WindowEndSequence       *int             `json:"window_end_sequence,omitempty"`
-	IncludedHistoryMessages int              `json:"included_history_messages"`
-	OmittedHistoryMessages  int              `json:"omitted_history_messages"`
-	IncludedMessageIDs      []string         `json:"included_message_ids,omitempty"`
-	OmittedMessages         []OmittedMessage `json:"omitted_messages,omitempty"`
+	TokenBudget             int                `json:"token_budget"`
+	EstimatedTokens         int                `json:"estimated_tokens"`
+	HistoryMessages         int                `json:"history_messages"`
+	HistoryStartSequence    *int               `json:"history_start_sequence,omitempty"`
+	HistoryEndSequence      *int               `json:"history_end_sequence,omitempty"`
+	WindowStartSequence     *int               `json:"window_start_sequence,omitempty"`
+	WindowEndSequence       *int               `json:"window_end_sequence,omitempty"`
+	IncludedHistoryMessages int                `json:"included_history_messages"`
+	OmittedHistoryMessages  int                `json:"omitted_history_messages"`
+	IncludedMessageIDs      []string           `json:"included_message_ids,omitempty"`
+	OmittedMessages         []OmittedMessage   `json:"omitted_messages,omitempty"`
+	Compactions             []CompactionRecord `json:"compactions,omitempty"`
+	Strategy                string             `json:"strategy,omitempty"`
 }
 
 type Result struct {
