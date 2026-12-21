@@ -96,6 +96,13 @@ type sliceSource struct {
 	n       int
 }
 
+func (s *sliceSource) RemainingTransfers() uint64 {
+	if s.n >= len(s.records) {
+		return 0
+	}
+	return uint64(len(s.records) - s.n)
+}
+
 func (s *sliceSource) Next(context.Context) (Transfer, error) {
 	if s.n == len(s.records) {
 		return Transfer{}, io.EOF
@@ -373,6 +380,21 @@ func TestBoundedImportSourceLimits(t *testing.T) {
 	cancel()
 	if _, err := source.Next(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("source cancellation: %v", err)
+	}
+}
+
+func TestBoundedImportSourceExactRecordLimitReturnsEOF(t *testing.T) {
+	record := fixtureRecord()
+	envelope, _ := EncodeRecord(record)
+	source, err := NewBoundedImportSource(ImportRequest{MaxRecords: 1, MaxBytes: uint64(len(envelope))}, &sliceSource{records: []Transfer{{Record: record}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Next(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("exact record limit should end at EOF, got %v", err)
 	}
 }
 

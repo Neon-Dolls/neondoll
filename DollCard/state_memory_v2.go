@@ -17,13 +17,18 @@ import (
 
 	memory "github.com/Neon-Dolls/neondoll/Core/Memory"
 	permissionrequest "github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
-	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	"github.com/Neon-Dolls/neondoll/DollState"
 )
 
 const memoryExportField = "memory_export"
+
+type memoryArchiveMetadata struct {
+	SourceExport    memory.ExportReport `json:"source_export"`
+	ArchivedRecords uint64              `json:"archived_records"`
+	ArchivedBytes   uint64              `json:"archived_bytes"`
+}
 
 var stateMemorySections = []SectionKind{
 	SectionIdentity, SectionSoul, SectionSelf, SectionAvatar, SectionPreferences,
@@ -59,6 +64,12 @@ type DollStateStore interface {
 	SaveDoll(context.Context, *dollstate.DollState) error
 }
 
+type restoreCheckpointStore interface {
+	DollStateStore
+	BeginDollCardRestore(context.Context, *dollstate.DollState, string) (string, error)
+	CompleteDollCardRestore(context.Context, string, string, dollstate.Intentions, dollstate.Intentions) error
+}
+
 type permissionIntentionInspector interface {
 	HasUnresolvedPermissionForIntention(context.Context, string, permissionrequest.ID) (bool, error)
 }
@@ -76,10 +87,13 @@ type RestoreLimitation struct {
 }
 
 type StateMemoryRestoreReport struct {
-	Compatibility ImportCompatibilityReport `json:"compatibility"`
-	SourceMemory  memory.ExportReport       `json:"source_memory"`
-	Memory        memory.ImportReport       `json:"memory"`
-	Limitations   []RestoreLimitation       `json:"limitations,omitempty"`
+	Compatibility    ImportCompatibilityReport `json:"compatibility"`
+	SourceMemory     memory.ExportReport       `json:"source_memory"`
+	Memory           memory.ImportReport       `json:"memory"`
+	Limitations      []RestoreLimitation       `json:"limitations,omitempty"`
+	Resumed          bool                      `json:"resumed,omitempty"`
+	AlreadyCompleted bool                      `json:"already_completed,omitempty"`
+	StateActivated   bool                      `json:"state_activated"`
 }
 
 type identityState struct {
@@ -126,8 +140,8 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 	}
 	portable := *state
 	portable.Memories.Items = nil // retained Memory comes only from the provider.
+	portable.Intentions.Items = append([]dollstate.IntentionItem(nil), state.Intentions.Items...)
 	if inspector, ok := store.(permissionIntentionInspector); ok {
-		portable.Intentions.Items = append([]dollstate.IntentionItem(nil), state.Intentions.Items...)
 		for index := range portable.Intentions.Items {
 			item := &portable.Intentions.Items[index]
 			if item.State != dollstate.IntentionStatePending {
@@ -143,6 +157,16 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 				report.UnsafeIntentions = append(report.UnsafeIntentions, item.ID)
 			}
 		}
+	} else {
+		for index := range portable.Intentions.Items {
+			item := &portable.Intentions.Items[index]
+			if item.State != dollstate.IntentionStatePending {
+				continue
+			}
+			item.ResumeSafety = dollstate.IntentionResumeRequiresReview
+			item.ResumeReason = "source permission-continuation state was unavailable during export"
+			report.UnsafeIntentions = append(report.UnsafeIntentions, item.ID)
+		}
 	}
 	if err := validatePortableState(portable, bounds); err != nil {
 		return report, err
@@ -154,7 +178,7 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 	setSectionPayload(sections, SectionSoul, map[string][]byte{
 		"soul.md": []byte(portable.Soul.Content), "soul/metadata.json": mustJSON(soulMetadata{Revision: portable.Soul.Revision}),
 	}, payloads)
-	if strings.TrimSpace(portable.Self.Content) != "" {
+	if hasPortableSelf(portable.Self) {
 		setSectionPayload(sections, SectionSelf, map[string][]byte{
 			"self/self.md":       []byte(portable.Self.Content),
 			"self/metadata.json": mustJSON(selfMetadata{RevisionID: portable.Self.RevisionID, Revision: portable.Self.Revision, CreatedAt: portable.Self.CreatedAt, UpdatedAt: portable.Self.UpdatedAt, DisplayName: portable.Self.DisplayName, Pronouns: portable.Self.Pronouns, Tagline: portable.Self.Tagline}),
@@ -214,7 +238,8 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 	}
 	for index := range sections {
 		if sections[index].Kind == SectionMemories {
-			encoded, marshalErr := json.Marshal(report.Memory)
+			archivedRecords, archivedBytes := memorySink.Usage()
+			encoded, marshalErr := json.Marshal(memoryArchiveMetadata{SourceExport: report.Memory, ArchivedRecords: archivedRecords, ArchivedBytes: archivedBytes})
 			if marshalErr != nil {
 				return report, marshalErr
 			}
@@ -236,6 +261,11 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 		return report, err
 	}
 	return report, nil
+}
+
+func hasPortableSelf(self dollstate.Self) bool {
+	return strings.TrimSpace(self.Content) != "" || self.RevisionID != "" || self.Revision != 0 ||
+		!self.CreatedAt.IsZero() || !self.UpdatedAt.IsZero() || self.DisplayName != "" || self.Pronouns != "" || self.Tagline != ""
 }
 
 func requiredEmptySections() []SectionIndex {
@@ -291,9 +321,11 @@ type archivedMemory struct {
 }
 
 type archiveMemorySink struct {
-	maxBytes uint64
-	records  []archivedMemory
-	payloads map[string][]byte
+	maxBytes        uint64
+	records         []archivedMemory
+	payloads        map[string][]byte
+	archivedRecords uint64
+	archivedBytes   uint64
 }
 
 func (sink *archiveMemorySink) Put(ctx context.Context, transfer memory.Transfer) error {
@@ -301,6 +333,10 @@ func (sink *archiveMemorySink) Put(ctx context.Context, transfer memory.Transfer
 		return err
 	}
 	item := archivedMemory{record: transfer.Record}
+	envelope, err := memory.EncodeRecord(transfer.Record)
+	if err != nil {
+		return err
+	}
 	if transfer.Payload != nil {
 		var output bytes.Buffer
 		if _, err := memory.CopyBounded(ctx, memory.Writer(&output), transfer.Payload, sink.maxBytes); err != nil {
@@ -317,7 +353,13 @@ func (sink *archiveMemorySink) Put(ctx context.Context, transfer memory.Transfer
 		sink.payloads[path] = append([]byte(nil), item.payload...)
 	}
 	sink.records = append(sink.records, item)
+	sink.archivedRecords++
+	sink.archivedBytes += uint64(len(envelope) + len(item.payload))
 	return nil
+}
+
+func (sink *archiveMemorySink) Usage() (uint64, uint64) {
+	return sink.archivedRecords, sink.archivedBytes
 }
 
 func (sink *archiveMemorySink) payloadSet() (map[string][]byte, error) {
@@ -376,24 +418,79 @@ func RestoreStateMemoryV2(ctx context.Context, archive *Archive, store DollState
 		return report, err
 	}
 	report.SourceMemory, report.Limitations = sourceReport, limitations
+	if !sourceReport.Completed {
+		report.Limitations = append(report.Limitations, RestoreLimitation{Kind: "memory", Reason: "source Memory export was incomplete; absence is not deletion"})
+	}
 	if state.Identity.DollID != archive.Index.DollID {
 		return report, ErrInvalidArchive
 	}
-	if _, loadErr := store.LoadDoll(ctx, state.Identity.DollID); loadErr == nil {
-		return report, fmt.Errorf("%w: destination Doll already exists", ErrInvalidArchive)
-	} else if !errors.Is(loadErr, persistence.ErrDollNotFound) {
-		return report, loadErr
+	checkpoint, ok := store.(restoreCheckpointStore)
+	if !ok {
+		return report, fmt.Errorf("%w: destination does not support atomic DollCard restore", ErrInvalidArchive)
 	}
-	if err := store.SaveDoll(ctx, state); err != nil {
+	restoreID, err := stateMemoryRestoreID(archive)
+	if err != nil {
 		return report, err
+	}
+	staged := *state
+	staged.Intentions.Items = append([]dollstate.IntentionItem(nil), state.Intentions.Items...)
+	for index := range staged.Intentions.Items {
+		item := &staged.Intentions.Items[index]
+		if item.State == dollstate.IntentionStatePending {
+			item.ResumeSafety = dollstate.IntentionResumeRequiresReview
+			item.ResumeReason = "DollCard Memory restore has not completed"
+		}
+	}
+	status, err := checkpoint.BeginDollCardRestore(ctx, &staged, restoreID)
+	if err != nil {
+		return report, err
+	}
+	switch status {
+	case "created":
+	case "pending":
+		report.Resumed = true
+	case "completed":
+		report.AlreadyCompleted = true
+		report.StateActivated = true
+		return report, nil
+	default:
+		return report, ErrInvalidArchive
 	}
 	importReport, importErr := provider.Import(ctx, memory.ImportRequest{MaxRecords: bounds.MemoryRecords, MaxBytes: bounds.MemoryBytes}, &archiveMemorySource{items: transfers})
 	report.Memory = importReport
 	report.Compatibility.Memory = append(report.Compatibility.Memory, importReport.Outcomes...)
-	if !sourceReport.Completed {
-		report.Limitations = append(report.Limitations, RestoreLimitation{Kind: "memory", Reason: "source Memory export was incomplete; absence is not deletion"})
+	if importErr != nil {
+		return report, importErr
 	}
-	return report, importErr
+	if !importReport.Completed {
+		return report, fmt.Errorf("%w: destination Memory import incomplete", memory.ErrInvalidResult)
+	}
+	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, restoreID, staged.Intentions, state.Intentions); err != nil {
+		return report, err
+	}
+	report.StateActivated = true
+	return report, nil
+}
+
+func stateMemoryRestoreID(archive *Archive) (string, error) {
+	index, err := json.Marshal(archive.Index)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.New()
+	_, _ = digest.Write(index)
+	paths := make([]string, 0, len(archive.Payloads))
+	for path := range archive.Payloads {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		_, _ = digest.Write([]byte{0})
+		_, _ = digest.Write([]byte(path))
+		_, _ = digest.Write([]byte{0})
+		_, _ = digest.Write(archive.Payloads[path])
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func sectionByKind(index *IndexV2, kind SectionKind) *SectionIndex {
@@ -627,18 +724,24 @@ func decodeMemorySection(ctx context.Context, archive *Archive, bounds StateMemo
 		return nil, memory.ExportReport{}, ErrInvalidArchive
 	}
 	report := memory.ExportReport{Completed: true}
+	metadata := memoryArchiveMetadata{SourceExport: report}
 	if raw := section.UnknownFields[memoryExportField]; len(raw) != 0 {
-		if err := strictJSON(raw, &report); err != nil {
+		if err := strictJSON(raw, &metadata); err != nil {
 			return nil, report, err
 		}
+		report = metadata.SourceExport
 	}
 	if section.Empty {
-		if report.Records != 0 || report.Bytes != 0 {
+		if metadata.ArchivedRecords != 0 || metadata.ArchivedBytes != 0 {
 			return nil, report, ErrInvalidArchive
 		}
 		return nil, report, nil
 	}
 	claimed := make(map[string]bool)
+	owned := make(map[string]bool, len(section.Entries))
+	for _, entry := range section.Entries {
+		owned[entry.Path] = true
+	}
 	var records []archivedMemory
 	seen := make(map[string]bool)
 	for _, entry := range section.Entries {
@@ -666,6 +769,9 @@ func decodeMemorySection(ctx context.Context, archive *Archive, bounds StateMemo
 			item := archivedMemory{record: record}
 			if record.Content.Transport == memory.TransportStream {
 				path := memoryPayloadPath(record)
+				if !owned[path] {
+					return nil, report, ErrInvalidArchive
+				}
 				payload, ok := archive.Payloads[path]
 				if !ok || record.Content.Size != nil && *record.Content.Size != int64(len(payload)) {
 					return nil, report, ErrInvalidArchive
@@ -703,7 +809,7 @@ func decodeMemorySection(ctx context.Context, archive *Archive, bounds StateMemo
 		}
 	}
 	usedRecords, usedBytes := bounded.Usage()
-	if report.Records != usedRecords || report.Bytes != usedBytes {
+	if metadata.ArchivedRecords != usedRecords || metadata.ArchivedBytes != usedBytes {
 		return nil, report, ErrInvalidArchive
 	}
 	return records, report, nil
@@ -712,6 +818,13 @@ func decodeMemorySection(ctx context.Context, archive *Archive, bounds StateMemo
 type archiveMemorySource struct {
 	items []archivedMemory
 	index int
+}
+
+func (source *archiveMemorySource) RemainingTransfers() uint64 {
+	if source.index >= len(source.items) {
+		return 0
+	}
+	return uint64(len(source.items) - source.index)
 }
 
 func (source *archiveMemorySource) Next(ctx context.Context) (memory.Transfer, error) {

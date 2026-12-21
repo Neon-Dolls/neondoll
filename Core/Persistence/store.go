@@ -19,11 +19,12 @@ import (
 
 // Common errors returned by Store operations.
 var (
-	ErrDollNotFound  = errors.New("persistence: doll not found")
-	ErrInvalidDollID = errors.New("persistence: invalid doll ID")
-	ErrCannotOpen    = errors.New("persistence: cannot open database")
-	ErrCannotSave    = errors.New("persistence: cannot save doll")
-	ErrCannotDecode  = errors.New("persistence: cannot decode stored state")
+	ErrDollNotFound    = errors.New("persistence: doll not found")
+	ErrInvalidDollID   = errors.New("persistence: invalid doll ID")
+	ErrCannotOpen      = errors.New("persistence: cannot open database")
+	ErrCannotSave      = errors.New("persistence: cannot save doll")
+	ErrCannotDecode    = errors.New("persistence: cannot decode stored state")
+	ErrRestoreConflict = errors.New("persistence: DollCard restore conflicts with existing state")
 )
 
 // Store is the public interface for Doll persistence.
@@ -55,6 +56,7 @@ func NewStore(dbPath string) (Store, error) {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA foreign_keys=ON",
+		"PRAGMA busy_timeout=5000",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -131,6 +133,14 @@ func createSchema(db *sql.DB) error {
 		content        TEXT NOT NULL,
 		timestamp      TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (doll_id, seq),
+		FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+	);
+	CREATE TABLE IF NOT EXISTS dollcard_restores (
+		doll_id TEXT PRIMARY KEY,
+		restore_id TEXT NOT NULL,
+		status TEXT NOT NULL CHECK(status IN ('pending','completed')),
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
 		FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 	);`
 	if _, err := db.Exec(schema); err != nil {
@@ -794,6 +804,130 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	}
 
 	return tx.Commit()
+}
+
+// BeginDollCardRestore atomically publishes a fresh Doll in a non-runnable
+// restore stage. Repeating the same restore is resumable; a different card or
+// pre-existing Doll is a conflict and is never overwritten.
+func (s *store) BeginDollCardRestore(ctx context.Context, state *dollstate.DollState, restoreID string) (string, error) {
+	if state == nil || state.Identity.DollID == "" || restoreID == "" {
+		return "", ErrInvalidDollID
+	}
+	encoded, err := encodeDollCardRestoreState(state)
+	if err != nil {
+		return "", err
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%w: acquire DollCard restore writer: %v", ErrCannotSave, err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, `PRAGMA busy_timeout=5000`); err != nil {
+		return "", fmt.Errorf("%w: configure DollCard restore writer: %v", ErrCannotSave, err)
+	}
+	if _, err = conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return "", fmt.Errorf("%w: begin DollCard restore: %v", ErrCannotSave, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+	var existingID, status string
+	lookupErr := conn.QueryRowContext(ctx, `SELECT restore_id,status FROM dollcard_restores WHERE doll_id=?`, state.Identity.DollID).Scan(&existingID, &status)
+	if lookupErr == nil {
+		if existingID != restoreID {
+			return "", ErrRestoreConflict
+		}
+		return status, nil
+	}
+	if !errors.Is(lookupErr, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: inspect DollCard restore: %v", ErrCannotSave, lookupErr)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := conn.ExecContext(ctx, `INSERT INTO dolls
+		(doll_id,version,identity_json,soul_json,provenance_json,self_json,avatar_json,preferences_json,drives_json,goals_json,intentions_json,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(doll_id) DO NOTHING`,
+		state.Identity.DollID, state.Version, encoded.identity, encoded.soul, encoded.provenance, encoded.self,
+		encoded.avatar, encoded.preferences, encoded.drives, encoded.goals, encoded.intentions, now, now)
+	if err != nil {
+		return "", fmt.Errorf("%w: create DollCard Doll: %v", ErrCannotSave, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("%w: inspect DollCard create: %v", ErrCannotSave, err)
+	}
+	if rows != 1 {
+		return "", ErrRestoreConflict
+	}
+	if _, err = conn.ExecContext(ctx, `INSERT INTO dollcard_restores(doll_id,restore_id,status,created_at,updated_at) VALUES(?,?,'pending',?,?)`, state.Identity.DollID, restoreID, now, now); err != nil {
+		return "", fmt.Errorf("%w: checkpoint DollCard restore: %v", ErrCannotSave, err)
+	}
+	if _, err = conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return "", fmt.Errorf("%w: commit DollCard restore: %v", ErrCannotSave, err)
+	}
+	committed = true
+	return "created", nil
+}
+
+// CompleteDollCardRestore atomically activates the final Intention set only
+// after the external Memory Provider has completed its own import boundary.
+func (s *store) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions) error {
+	stagedJSON, err := json.Marshal(staged)
+	if err != nil {
+		return fmt.Errorf("%w: staged intentions: %v", ErrCannotSave, err)
+	}
+	intentionsJSON, err := json.Marshal(final)
+	if err != nil {
+		return fmt.Errorf("%w: intentions: %v", ErrCannotSave, err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin DollCard completion: %v", ErrCannotSave, err)
+	}
+	defer tx.Rollback()
+	var status string
+	if err = tx.QueryRowContext(ctx, `SELECT status FROM dollcard_restores WHERE doll_id=? AND restore_id=?`, dollID, restoreID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrRestoreConflict
+		}
+		return fmt.Errorf("%w: read DollCard checkpoint: %v", ErrCannotSave, err)
+	}
+	if status == "completed" {
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE dolls SET intentions_json=?,updated_at=? WHERE doll_id=? AND intentions_json=?`, string(intentionsJSON), time.Now().UTC().Format(time.RFC3339Nano), dollID, string(stagedJSON))
+	if err != nil {
+		return fmt.Errorf("%w: activate restored intentions: %v", ErrCannotSave, err)
+	}
+	if rows, rowsErr := result.RowsAffected(); rowsErr != nil || rows != 1 {
+		return ErrRestoreConflict
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE dollcard_restores SET status='completed',updated_at=? WHERE doll_id=? AND restore_id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339Nano), dollID, restoreID); err != nil {
+		return fmt.Errorf("%w: complete DollCard checkpoint: %v", ErrCannotSave, err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit DollCard completion: %v", ErrCannotSave, err)
+	}
+	return nil
+}
+
+type encodedDollCardState struct {
+	identity, soul, provenance, self, avatar, preferences, drives, goals, intentions string
+}
+
+func encodeDollCardRestoreState(state *dollstate.DollState) (encodedDollCardState, error) {
+	values := []any{state.Identity, state.Soul, state.Provenance, state.Self, state.Avatar, state.Preferences, state.Drives, state.Goals, state.Intentions}
+	encoded := make([]string, len(values))
+	for index, value := range values {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return encodedDollCardState{}, fmt.Errorf("%w: DollCard state: %v", ErrCannotSave, err)
+		}
+		encoded[index] = string(data)
+	}
+	return encodedDollCardState{identity: encoded[0], soul: encoded[1], provenance: encoded[2], self: encoded[3], avatar: encoded[4], preferences: encoded[5], drives: encoded[6], goals: encoded[7], intentions: encoded[8]}, nil
 }
 
 // LoadDoll retrieves a Doll's state by its stable DollID.

@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,7 +78,9 @@ func TestStateMemoryV2RealFileRoundTripIntoFreshPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exportReport, err := EncodeStateMemoryV2(ctx, state.Identity.DollID, sourceStore, sourceMemory, cardFile, DefaultStateMemoryBounds())
+	bounds := DefaultStateMemoryBounds()
+	bounds.MemoryRecords = 2 // exact configured boundary must still complete at EOF.
+	exportReport, err := EncodeStateMemoryV2(ctx, state.Identity.DollID, sourceStore, sourceMemory, cardFile, bounds)
 	if closeErr := cardFile.Close(); err == nil {
 		err = closeErr
 	}
@@ -140,7 +144,7 @@ func TestStateMemoryV2RealFileRoundTripIntoFreshPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoreReport, err := RestoreStateMemoryV2(ctx, archive, destinationStore, destinationMemory, DefaultStateMemoryBounds())
+	restoreReport, err := RestoreStateMemoryV2(ctx, archive, destinationStore, destinationMemory, bounds)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,13 +231,13 @@ func TestStateMemoryV2ReportsProviderOutcomesAndIncompleteSource(t *testing.T) {
 	// The fixture is complete. Override the durable source report to exercise
 	// honest incomplete-transfer reporting without changing valid records.
 	section := sectionByKind(archive.Index, SectionMemories)
-	var sourceReport memory.ExportReport
-	if err := json.Unmarshal(section.UnknownFields[memoryExportField], &sourceReport); err != nil {
+	var metadata memoryArchiveMetadata
+	if err := json.Unmarshal(section.UnknownFields[memoryExportField], &metadata); err != nil {
 		t.Fatal(err)
 	}
-	sourceReport.Completed = false
-	sourceReport.Failures = []memory.TransferFailure{{Reason: "source limit reached"}}
-	section.UnknownFields[memoryExportField], _ = json.Marshal(sourceReport)
+	metadata.SourceExport.Completed = false
+	metadata.SourceExport.Failures = []memory.TransferFailure{{Reason: "source limit reached"}}
+	section.UnknownFields[memoryExportField], _ = json.Marshal(metadata)
 
 	destination, err := persistence.NewStore(filepath.Join(root, "outcomes.sqlite"))
 	if err != nil {
@@ -291,6 +295,414 @@ func TestStateMemoryV2DistinguishesExplicitEmptyFromUnrepresented(t *testing.T) 
 	skills := sectionByKind(archive.Index, SectionSkills)
 	if archive.Index.SectionRepresented(string(SectionSkills)) || skills == nil || !skills.Empty {
 		t.Fatalf("skills should be empty but unrepresented: %+v", skills)
+	}
+}
+
+func TestStateMemoryV2IncompleteStreamExportIsRestorable(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := persistence.NewStore(filepath.Join(root, "partial-source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	state := minimalPortableState("partial-stream")
+	if err = store.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	record := portableMemoryRecord("too-large", time.Now().UTC(), memory.Content{MediaType: "text/plain", Transport: memory.TransportStream})
+	envelope, _ := memory.EncodeRecord(record)
+	bounds := DefaultStateMemoryBounds()
+	bounds.MemoryBytes = uint64(len(envelope) + 3)
+	provider := &partialStreamExportProvider{record: record, payload: []byte("payload exceeds remaining bound")}
+	var output bytes.Buffer
+	report, err := EncodeStateMemoryV2(ctx, state.Identity.DollID, store, provider, &output, bounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Memory.Completed || report.Memory.Records != 1 || report.Memory.Bytes != bounds.MemoryBytes {
+		t.Fatalf("attempted export report = %+v", report.Memory)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := sectionByKind(archive.Index, SectionMemories)
+	if section == nil || !section.Empty {
+		t.Fatalf("unsuccessful streamed record was published: %+v", section)
+	}
+	destination, err := persistence.NewStore(filepath.Join(root, "partial-destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	result, err := RestoreStateMemoryV2(ctx, archive, destination, &emptyMemoryProvider{}, bounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SourceMemory.Completed || !result.Memory.Completed || !result.StateActivated {
+		t.Fatalf("partial restore report = %+v", result)
+	}
+}
+
+func TestStateMemoryV2UnavailablePermissionInspectionBlocksPendingIntentions(t *testing.T) {
+	ctx := context.Background()
+	state := minimalPortableState("uninspected")
+	state.Intentions.Items = []dollstate.IntentionItem{{ID: "pending", Subject: "possibly continued action", WakeTime: time.Now().UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}
+	store := &plainDollStore{state: state}
+	var output bytes.Buffer
+	report, err := EncodeStateMemoryV2(ctx, state.Identity.DollID, store, &emptyMemoryProvider{}, &output, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(report.UnsafeIntentions, []string{"pending"}) {
+		t.Fatalf("unsafe intentions = %+v", report.UnsafeIntentions)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, _, _, err := decodeStateMemoryArchive(ctx, archive, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		t.Fatalf("pending Intention became runnable: %+v", decoded.Intentions.Items[0])
+	}
+}
+
+func TestStateMemoryV2PreservesLegacySelfPresentationWithoutActiveRevision(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := persistence.NewStore(filepath.Join(root, "legacy-self.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	state := minimalPortableState("legacy-self")
+	state.Self = dollstate.Self{DisplayName: "Legacy Nova", Pronouns: "they/them", Tagline: "presentation survives"}
+	if err = store.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if _, err = EncodeStateMemoryV2(ctx, state.Identity.DollID, store, &emptyMemoryProvider{}, &output, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if section := sectionByKind(archive.Index, SectionSelf); section == nil || section.Empty {
+		t.Fatalf("legacy presentation-only Self omitted: %+v", section)
+	}
+	destination, err := persistence.NewStore(filepath.Join(root, "legacy-self-destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	if _, err = RestoreStateMemoryV2(ctx, archive, destination, &emptyMemoryProvider{}, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Self.Content != "" || restored.Self.DisplayName != state.Self.DisplayName || restored.Self.Pronouns != state.Self.Pronouns || restored.Self.Tagline != state.Self.Tagline {
+		t.Fatalf("legacy Self presentation changed: %+v", restored.Self)
+	}
+}
+
+func TestStateMemoryV2MemorySectionOwnershipAndOpaqueOptionalSections(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := persistence.NewStore(filepath.Join(root, "ownership-source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	state := minimalPortableState("ownership")
+	if err = store.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	provider, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "ownership-memory.sqlite"), DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+	payload := []byte("owned stream")
+	size := int64(len(payload))
+	record := portableMemoryRecord("owned", time.Now().UTC(), memory.Content{MediaType: "text/plain", Transport: memory.TransportStream, Size: &size})
+	rememberRecord(t, provider, record, payload)
+	var output bytes.Buffer
+	if _, err = EncodeStateMemoryV2(ctx, state.Identity.DollID, store, provider, &output, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	original, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unknown optional section remains opaque", func(t *testing.T) {
+		index := cloneIndex(t, original.Index)
+		payloads := clonePayloads(original.Payloads)
+		opaquePath := "memories/opaque.jsonl"
+		payloads[opaquePath] = []byte("this is deliberately not MemoryRecord JSON")
+		index.Sections = append(index.Sections, SectionIndex{ID: "future-memory", Kind: SectionKind("future-memory"), SchemaVersion: 1, Empty: false, Entries: []ArchiveEntry{newArchiveEntry(opaquePath, payloads[opaquePath])}})
+		index.Coverage.RepresentedSections = append(index.Coverage.RepresentedSections, "future-memory")
+		archive := rewriteArchive(t, index, payloads)
+		destination, openErr := persistence.NewStore(filepath.Join(root, "opaque-destination.sqlite"))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer destination.Close()
+		if _, restoreErr := RestoreStateMemoryV2(ctx, archive, destination, &emptyMemoryProvider{}, DefaultStateMemoryBounds()); restoreErr != nil {
+			t.Fatalf("opaque optional payload was interpreted: %v", restoreErr)
+		}
+	})
+
+	t.Run("stream payload must be owned by Memory section", func(t *testing.T) {
+		index := cloneIndex(t, original.Index)
+		payloads := clonePayloads(original.Payloads)
+		memorySection := sectionByKind(index, SectionMemories)
+		streamPath := memoryPayloadPath(record)
+		var retained []ArchiveEntry
+		for _, entry := range memorySection.Entries {
+			if entry.Path != streamPath {
+				retained = append(retained, entry)
+			}
+		}
+		memorySection.Entries = retained
+		index.Sections = append(index.Sections, SectionIndex{ID: "future-owner", Kind: SectionKind("future-owner"), SchemaVersion: 1, Empty: false, Entries: []ArchiveEntry{newArchiveEntry(streamPath, payloads[streamPath])}})
+		index.Coverage.RepresentedSections = append(index.Coverage.RepresentedSections, "future-owner")
+		archive := rewriteArchive(t, index, payloads)
+		destination, openErr := persistence.NewStore(filepath.Join(root, "misowned-destination.sqlite"))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer destination.Close()
+		if _, restoreErr := RestoreStateMemoryV2(ctx, archive, destination, &emptyMemoryProvider{}, DefaultStateMemoryBounds()); restoreErr == nil {
+			t.Fatal("Memory used a stream payload owned by an unknown section")
+		}
+		if _, loadErr := destination.LoadDoll(ctx, state.Identity.DollID); !errors.Is(loadErr, persistence.ErrDollNotFound) {
+			t.Fatalf("invalid ownership partially created Doll: %v", loadErr)
+		}
+	})
+}
+
+func TestStateMemoryV2FailedMemoryImportResumesWithoutActivatingIntentions(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source, err := persistence.NewStore(filepath.Join(root, "recovery-source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	state := minimalPortableState("recoverable")
+	state.Intentions.Items = []dollstate.IntentionItem{{ID: "later", Subject: "continue after restore", WakeTime: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}
+	if err = source.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	sourceMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "recovery-source-memory.sqlite"), DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceMemory.Close()
+	rememberRecord(t, sourceMemory, portableMemoryRecord("recoverable-memory", time.Now().UTC(), memory.Content{MediaType: "text/plain", Transport: memory.TransportInline, Data: json.RawMessage(`"recover me"`)}), nil)
+	var output bytes.Buffer
+	if _, err = EncodeStateMemoryV2(ctx, state.Identity.DollID, source, sourceMemory, &output, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := persistence.NewStore(filepath.Join(root, "recovery-destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	provider := &recoveringImportProvider{emptyMemoryProvider: emptyMemoryProvider{}, failOnce: true, retained: make(map[string]memory.Record)}
+	first, err := RestoreStateMemoryV2(ctx, archive, destination, provider, DefaultStateMemoryBounds())
+	if err == nil || first.StateActivated {
+		t.Fatalf("failed import activated state: report=%+v err=%v", first, err)
+	}
+	staged, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		t.Fatalf("unfinished restore Intention is runnable: %+v", staged.Intentions.Items[0])
+	}
+	staged.Preferences.Values = map[string]json.RawMessage{"destination": json.RawMessage(`true`)}
+	if err = destination.SaveDoll(ctx, staged); err != nil {
+		t.Fatal(err)
+	}
+	second, err := RestoreStateMemoryV2(ctx, archive, destination, provider, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.Resumed || !second.StateActivated || len(provider.retained) != 1 {
+		t.Fatalf("recovery report=%+v retained=%d", second, len(provider.retained))
+	}
+	active, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.Intentions.Items[0].ResumeSafety != "" || string(active.Preferences.Values["destination"]) != "true" {
+		t.Fatalf("retry overwrote destination state or failed activation: %+v", active)
+	}
+}
+
+func TestStateMemoryV2InterruptedAfterMemoryImportRecoversIdempotently(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source, sourceMemory, archive := stateMemoryFixture(t, root, 1)
+	defer source.Close()
+	defer sourceMemory.Close()
+	destination, err := persistence.NewStore(filepath.Join(root, "interrupted.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	checkpoint := destination.(restoreCheckpointStore)
+	store := &failCompleteStore{DollStateStore: destination, checkpoint: checkpoint, failNext: true}
+	provider := &recoveringImportProvider{emptyMemoryProvider: emptyMemoryProvider{}, retained: make(map[string]memory.Record)}
+	if report, restoreErr := RestoreStateMemoryV2(ctx, archive, store, provider, DefaultStateMemoryBounds()); restoreErr == nil || report.StateActivated {
+		t.Fatalf("interrupted completion report=%+v err=%v", report, restoreErr)
+	}
+	if report, restoreErr := RestoreStateMemoryV2(ctx, archive, store, provider, DefaultStateMemoryBounds()); restoreErr != nil || !report.Resumed || !report.StateActivated {
+		t.Fatalf("resumed completion report=%+v err=%v", report, restoreErr)
+	}
+	if len(provider.retained) != 1 || provider.importCalls != 2 {
+		t.Fatalf("idempotent provider state=%d calls=%d", len(provider.retained), provider.importCalls)
+	}
+}
+
+func TestStateMemoryV2FreshDestinationConflictDoesNotOverwrite(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source, sourceMemory, archive := stateMemoryFixture(t, root, 0)
+	defer source.Close()
+	defer sourceMemory.Close()
+	destinationPath := filepath.Join(root, "conflict.sqlite")
+	firstStore, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstStore.Close()
+	if _, err = RestoreStateMemoryV2(ctx, archive, firstStore, &emptyMemoryProvider{}, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	// Rewriting the same Doll's identity payload produces a distinct restore ID.
+	otherArchive := rewriteArchive(t, cloneIndex(t, archive.Index), clonePayloads(archive.Payloads))
+	otherArchive.Payloads["soul.md"] = []byte("different source state")
+	section := sectionByKind(otherArchive.Index, SectionSoul)
+	for index := range section.Entries {
+		if section.Entries[index].Path == "soul.md" {
+			section.Entries[index] = newArchiveEntry("soul.md", otherArchive.Payloads["soul.md"])
+		}
+	}
+	otherArchive = rewriteArchive(t, otherArchive.Index, otherArchive.Payloads)
+	secondStore, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondStore.Close()
+	if _, err = RestoreStateMemoryV2(ctx, otherArchive, secondStore, &emptyMemoryProvider{}, DefaultStateMemoryBounds()); !errors.Is(err, persistence.ErrRestoreConflict) {
+		t.Fatalf("conflicting restore error = %v", err)
+	}
+	retained, err := secondStore.LoadDoll(ctx, "fixture-doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Soul.Content == "different source state" {
+		t.Fatal("conflicting restore overwrote committed Doll")
+	}
+}
+
+func TestStateMemoryV2ConcurrentFreshCreationHasOneWinner(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "concurrent-create.sqlite")
+	first, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := persistence.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	states := []*dollstate.DollState{minimalPortableState("one-winner"), minimalPortableState("one-winner")}
+	states[0].Soul.Content = "first"
+	states[1].Soul.Content = "second"
+	stores := []restoreCheckpointStore{first.(restoreCheckpointStore), second.(restoreCheckpointStore)}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wait sync.WaitGroup
+	for index := range stores {
+		wait.Add(1)
+		go func(index int) {
+			defer wait.Done()
+			<-start
+			_, beginErr := stores[index].BeginDollCardRestore(ctx, states[index], fmt.Sprintf("restore-%d", index))
+			results <- beginErr
+		}(index)
+	}
+	close(start)
+	wait.Wait()
+	close(results)
+	var successes, conflicts int
+	for result := range results {
+		switch {
+		case result == nil:
+			successes++
+		case errors.Is(result, persistence.ErrRestoreConflict):
+			conflicts++
+		default:
+			t.Fatalf("unexpected concurrent create result: %v", result)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
+	}
+}
+
+func TestStateMemoryV2CompletionDoesNotOverwriteChangedIntentions(t *testing.T) {
+	ctx := context.Background()
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "completion-cas.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	checkpoint := store.(restoreCheckpointStore)
+	final := dollstate.Intentions{Items: []dollstate.IntentionItem{{ID: "work", Subject: "original", WakeTime: time.Now().UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}}
+	staged := final
+	staged.Items = append([]dollstate.IntentionItem(nil), final.Items...)
+	staged.Items[0].ResumeSafety = dollstate.IntentionResumeRequiresReview
+	staged.Items[0].ResumeReason = "DollCard Memory restore has not completed"
+	state := minimalPortableState("completion-cas")
+	state.Intentions = staged
+	if status, beginErr := checkpoint.BeginDollCardRestore(ctx, state, "restore-cas"); beginErr != nil || status != "created" {
+		t.Fatalf("begin status=%q err=%v", status, beginErr)
+	}
+	changed, err := store.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed.Intentions.Items[0].Subject = "destination changed this commitment"
+	if err = store.SaveDoll(ctx, changed); err != nil {
+		t.Fatal(err)
+	}
+	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, "restore-cas", staged, final); !errors.Is(err, persistence.ErrRestoreConflict) {
+		t.Fatalf("completion overwrite error = %v", err)
+	}
+	retained, err := store.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Intentions.Items[0].Subject != changed.Intentions.Items[0].Subject || retained.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		t.Fatalf("completion overwrote changed staged state: %+v", retained.Intentions.Items[0])
 	}
 }
 
@@ -358,6 +770,40 @@ func openArchiveFile(t *testing.T, path string, bounds ImportBounds) *Archive {
 	return archive
 }
 
+func cloneIndex(t *testing.T, source *IndexV2) *IndexV2 {
+	t.Helper()
+	encoded, err := json.Marshal(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result IndexV2
+	if err = json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	return &result
+}
+
+func clonePayloads(source map[string][]byte) map[string][]byte {
+	result := make(map[string][]byte, len(source))
+	for path, data := range source {
+		result[path] = append([]byte(nil), data...)
+	}
+	return result
+}
+
+func rewriteArchive(t *testing.T, index *IndexV2, payloads map[string][]byte) *Archive {
+	t.Helper()
+	var output bytes.Buffer
+	if err := WriteArchiveV2(&output, *index, payloads, DefaultImportBounds()); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return archive
+}
+
 type capturingMemorySink struct{ items []archivedMemory }
 
 func (sink *capturingMemorySink) Put(ctx context.Context, transfer memory.Transfer) error {
@@ -419,4 +865,132 @@ func (provider *outcomeImportProvider) Import(ctx context.Context, request memor
 	}
 	report.Records, report.Bytes = bounded.Usage()
 	return report, nil
+}
+
+func minimalPortableState(id string) *dollstate.DollState {
+	return &dollstate.DollState{
+		Version:  dollstate.CurrentStateVersion,
+		Identity: dollstate.Identity{DollID: id, CanonicalName: "Portable " + id},
+		Soul:     dollstate.Soul{Revision: 1, Content: "foundation"},
+	}
+}
+
+type plainDollStore struct{ state *dollstate.DollState }
+
+func (store *plainDollStore) LoadDoll(context.Context, string) (*dollstate.DollState, error) {
+	copy := *store.state
+	copy.Intentions.Items = append([]dollstate.IntentionItem(nil), store.state.Intentions.Items...)
+	return &copy, nil
+}
+
+func (store *plainDollStore) SaveDoll(context.Context, *dollstate.DollState) error { return nil }
+
+type emptyMemoryProvider struct{}
+
+func (*emptyMemoryProvider) Remember(context.Context, memory.RememberRequest) (memory.RememberResult, error) {
+	return memory.RememberResult{}, memory.ErrUnavailable
+}
+func (*emptyMemoryProvider) Recall(context.Context, memory.RecallRequest) (memory.RecallResult, error) {
+	return memory.RecallResult{}, memory.ErrUnavailable
+}
+func (*emptyMemoryProvider) Export(_ context.Context, _ memory.ExportRequest, _ memory.ExportSink) (memory.ExportReport, error) {
+	return memory.ExportReport{Completed: true}, nil
+}
+func (*emptyMemoryProvider) Import(ctx context.Context, request memory.ImportRequest, source memory.ImportSource) (memory.ImportReport, error) {
+	bounded, err := memory.NewBoundedImportSource(request, source)
+	if err != nil {
+		return memory.ImportReport{}, err
+	}
+	report := memory.ImportReport{}
+	for {
+		transfer, nextErr := bounded.Next(ctx)
+		if errors.Is(nextErr, io.EOF) {
+			report.Completed = true
+			report.Records, report.Bytes = bounded.Usage()
+			return report, nil
+		}
+		if nextErr != nil {
+			return report, nextErr
+		}
+		if transfer.Payload != nil {
+			if _, nextErr = memory.CopyBounded(ctx, memory.Writer(io.Discard), transfer.Payload, request.MaxBytes); nextErr != nil {
+				return report, nextErr
+			}
+		}
+	}
+}
+func (*emptyMemoryProvider) Capabilities(context.Context) (memory.Capabilities, error) {
+	return memory.Capabilities{ContractVersion: memory.ContractVersion}, nil
+}
+func (*emptyMemoryProvider) Health(context.Context) (memory.Health, error) {
+	return memory.Health{Status: memory.HealthHealthy}, nil
+}
+
+type partialStreamExportProvider struct {
+	emptyMemoryProvider
+	record  memory.Record
+	payload []byte
+}
+
+func (provider *partialStreamExportProvider) Export(ctx context.Context, request memory.ExportRequest, sink memory.ExportSink) (memory.ExportReport, error) {
+	err := sink.Put(ctx, memory.Transfer{Record: provider.record, Payload: memory.Reader(bytes.NewReader(provider.payload))})
+	return memory.ExportReport{Completed: false, Records: 1, Bytes: request.MaxBytes, Failures: []memory.TransferFailure{{Reference: provider.record.Reference(), Reason: memory.ErrTransferLimit.Error()}}}, err
+}
+
+type recoveringImportProvider struct {
+	emptyMemoryProvider
+	failOnce    bool
+	importCalls int
+	retained    map[string]memory.Record
+}
+
+func (provider *recoveringImportProvider) Import(ctx context.Context, request memory.ImportRequest, source memory.ImportSource) (memory.ImportReport, error) {
+	provider.importCalls++
+	bounded, err := memory.NewBoundedImportSource(request, source)
+	if err != nil {
+		return memory.ImportReport{}, err
+	}
+	report := memory.ImportReport{}
+	for {
+		transfer, nextErr := bounded.Next(ctx)
+		if errors.Is(nextErr, io.EOF) {
+			report.Completed = true
+			report.Records, report.Bytes = bounded.Usage()
+			return report, nil
+		}
+		if nextErr != nil {
+			return report, nextErr
+		}
+		if transfer.Payload != nil {
+			if _, nextErr = memory.CopyBounded(ctx, memory.Writer(io.Discard), transfer.Payload, request.MaxBytes); nextErr != nil {
+				return report, nextErr
+			}
+		}
+		provider.retained[transfer.Record.ID] = transfer.Record
+		reference := transfer.Record.Reference()
+		report.Outcomes = append(report.Outcomes, memory.ImportOutcome{Source: reference, Retained: &reference, Disposition: memory.ImportStored})
+		if provider.failOnce {
+			provider.failOnce = false
+			report.Records, report.Bytes = bounded.Usage()
+			return report, errors.New("injected external Memory import interruption")
+		}
+	}
+}
+
+type failCompleteStore struct {
+	DollStateStore
+	checkpoint restoreCheckpointStore
+	failNext   bool
+}
+
+func (store *failCompleteStore) BeginDollCardRestore(ctx context.Context, state *dollstate.DollState, restoreID string) (string, error) {
+	return store.checkpoint.BeginDollCardRestore(ctx, state, restoreID)
+}
+
+func (store *failCompleteStore) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions) error {
+	if store.failNext {
+		store.failNext = false
+		return errors.New("injected completion interruption")
+	}
+	return store.checkpoint.CompleteDollCardRestore(ctx, dollID, restoreID, staged, final)
 }
