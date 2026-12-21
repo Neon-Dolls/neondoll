@@ -78,6 +78,11 @@ func TestPulseToolLoopRebuildsBoundedContextEachIteration(t *testing.T) {
 	if got := messageToolResults(provider.requests[3].Messages); len(got) != 2 || got[0].ToolCallID != "call_A" || got[1].ToolCallID != "call_B" {
 		t.Fatalf("third Plan iteration message results = %+v, want correlated call_A and call_B history", got)
 	}
+	for _, message := range provider.requests[3].Messages {
+		if message.ToolResult != nil && (message.Role != "tool" || message.TrustLevel != string(contextbuilder.TrustCoreExecution)) {
+			t.Fatalf("active Cognition tool pairing lost data role/trust: %+v", message)
+		}
+	}
 	lastContext := joinedInferenceContent(provider.requests[3].Messages)
 	for _, evidence := range []string{"call_A", "call_B", "Tool result for call call_B"} {
 		if !strings.Contains(lastContext, evidence) {

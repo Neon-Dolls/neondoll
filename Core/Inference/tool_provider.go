@@ -240,6 +240,9 @@ func FormatToolResultForPrompt(tr ToolResult) string {
 	}
 	if tr.Error != nil {
 		result += fmt.Sprintf("Error [%s]: %s\n", tr.Error.Code, tr.Error.Message)
+		if tr.Error.PermissionRequestID != "" {
+			result += fmt.Sprintf("Permission request created by original call %s: %s\n", tr.ToolCallID, tr.Error.PermissionRequestID)
+		}
 	}
 	for _, rejected := range tr.CandidateRejections {
 		result += fmt.Sprintf("Candidate %s rejected: %s\n", rejected.BodyID, strings.Join(rejected.Reasons, ", "))

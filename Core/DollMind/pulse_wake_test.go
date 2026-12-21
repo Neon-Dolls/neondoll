@@ -453,7 +453,7 @@ func TestEnterPulseWake_EventTypeIsPulseSpontaneous(t *testing.T) {
 	if len(lastReq.Messages) == 0 {
 		t.Fatal("no messages in provider request")
 	}
-	systemContent := lastReq.Messages[0].Content
+	systemContent := joinedInferenceContent(lastReq.Messages)
 
 	// Must use Pulse-specific language, NOT TypeInternalWake language
 	if strings.Contains(systemContent, "An intention from within your own mind") {
@@ -533,7 +533,7 @@ func TestEnterPulseWake_EvidenceInOrientPrompt(t *testing.T) {
 	if len(lastReq.Messages) == 0 {
 		t.Fatal("no messages in provider request")
 	}
-	systemContent := lastReq.Messages[0].Content
+	systemContent := joinedInferenceContent(lastReq.Messages)
 	wants := []string{
 		"initiated by your own continuing internal runtime state",
 		"No external event triggered it",

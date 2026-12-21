@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,11 +22,13 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/DollMind"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	memory "github.com/Neon-Dolls/neondoll/Core/Memory"
+	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
+	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
 
 type interactionSelfReader struct{ value dollstate.Self }
@@ -258,6 +261,185 @@ func TestSessionInteractionLongHistoryUsesBoundedSuffix(t *testing.T) {
 	}
 }
 
+func TestInteractionProductionStrategyCompactsOldTurnsWithoutMutatingHistory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "context.db")
+	store, err := persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedDoll(t, store, "compact-doll", "CompactDoll")
+	sessions, history := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "body-compact")
+	tools := sizedInteractionTools{output: strings.Repeat("large-tool-output ", 600) + " side effect completed successfully"}
+	toolProvider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "historic-call-1", Name: "runtime.info__read"}}},
+		{Content: "historic tool work complete"},
+	}}
+	toolService := New(store, toolProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(tools))
+	toolEvent := newResponse("compact-doll", "perform the historic tool work")
+	if _, err = toolService.HandleInteraction(context.Background(), created, &toolEvent); err != nil {
+		t.Fatal(err)
+	}
+	oldMessages, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(oldMessages) != 3 || oldMessages[1].Role != contextbuilder.RoleTool {
+		t.Fatalf("normal tool path did not persist correlated history: %+v err=%v", oldMessages, err)
+	}
+	recentProvider := &sessionContextProvider{responses: []string{"recent complete answer"}}
+	recentService := New(store, recentProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration))
+	recentEvent := newResponse("compact-doll", "recent complete question")
+	if _, err = recentService.HandleInteraction(context.Background(), created, &recentEvent); err != nil {
+		t.Fatal(err)
+	}
+	before, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	history = store.(contextbuilder.HistoryStore)
+	provider := &sessionContextProvider{responses: []string{"current answer"}}
+	model := config.ModelConfiguration{Name: "compact", Provider: "openai", Model: "compact-interaction", Endpoint: inference.DefaultBaseURL,
+		Budget: inference.ModelContextBudget{ContextTokens: 1800, OutputTokens: 100, RequiredOverheadTokens: 100}}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model))
+	event := newResponse("compact-doll", "current required input")
+	if _, err = service.HandleInteraction(context.Background(), created, &event); err != nil {
+		t.Fatal(err)
+	}
+	request := provider.requests[0]
+	content := strings.Join(messageContents(request.Messages), "\n")
+	for _, expected := range []string{"Deterministic compact context record", oldMessages[0].ID, oldMessages[1].ID, oldMessages[2].ID, "historic-call-1", "SUCCESS", "side effect completed successfully", "recent complete question", "recent complete answer", "current required input"} {
+		if !strings.Contains(content, expected) {
+			t.Errorf("production Interaction context missing %q", expected)
+		}
+	}
+	compactFound := false
+	systemInstructionFound := false
+	for _, message := range request.Messages {
+		if message.Role == "system" && message.Provenance == "" && message.TrustLevel == "" {
+			systemInstructionFound = true
+		}
+		if strings.HasPrefix(message.Provenance, "context.compacted.") {
+			compactFound = true
+			if message.Role == "system" || message.TrustLevel == "" {
+				t.Fatalf("provider compact history role/trust=%+v", message)
+			}
+		}
+	}
+	if !compactFound {
+		t.Fatal("provider did not receive compacted historic tool turn")
+	}
+	if !systemInstructionFound {
+		t.Fatal("genuine Interaction system instructions lost their role")
+	}
+	after, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("context construction mutated canonical history: before=%#v after=%#v", before, after)
+	}
+}
+
+func TestInteractionCompactionPreservesPermissionRequestCorrelation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "permission-context.db")
+	store, err := persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peers, err := peerfixture.New(context.Background(), store, "permission-context-doll", peerfixture.Binding{PeerID: "primary", BindingID: "primary-binding", Gateway: "gateway", Platform: "test", Subject: "primary", Protected: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, history := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "permission-context")
+	registry := body.NewRegistry()
+	guard := body.NewGuard(registry, body.NewRuleEvaluator(body.AuthorityRule{Doll: "permission-context-doll", Body: body.LocalBodyID, Capability: "runtime.info", Operation: "read", Decision: body.AuthorityAllow}))
+	policy, err := actionpolicy.New([]actionpolicy.Rule{{Capability: "runtime.info", Operation: "read", Decision: actionpolicy.DecisionRequireApproval, Reason: "approval required for regression"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := permissionrequest.New(store.(permissionrequest.Store), policy)
+	executor := dollmind.NewToolExecutor(registry, guard, policy, "permission-context-doll", dollmind.WithPeerRelationships(peers), dollmind.WithPermissionRequests(requests, time.Hour))
+	longCallID := strings.Repeat("approval-history-call-", 16)
+	provider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: longCallID, Name: "runtime.info__read"}}},
+		{Content: "approval is pending"},
+	}}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(testModelConfiguration), WithToolExecutor(executor))
+	oldInput := strings.Repeat("request guarded runtime information ", 400)
+	event := newResponse("permission-context-doll", oldInput)
+	if _, err = service.HandleInteraction(context.Background(), created, &event); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := requests.ListPending(context.Background())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending requests=%+v err=%v", pending, err)
+	}
+	permissionID := string(pending[0].ID)
+	before, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(before) != 3 || before[1].ToolCallID != longCallID || before[1].PermissionRequestID != permissionID {
+		t.Fatalf("durable permission tool history=%+v err=%v", before, err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = persistence.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	history = store.(contextbuilder.HistoryStore)
+	laterProvider := &sessionContextProvider{responses: []string{"later response"}}
+	model := config.ModelConfiguration{Name: "permission-compact", Provider: "openai", Model: "permission-compact", Endpoint: inference.DefaultBaseURL,
+		Budget: inference.ModelContextBudget{ContextTokens: 1800, OutputTokens: 100, RequiredOverheadTokens: 100}}
+	policyOverride := contextbuilder.DeterministicCompactionPolicy{Name: "permission-short-excerpt", Estimator: contextbuilder.ApproximateEstimator{}, MaxCompactedGroups: 4, ExcerptRunes: 8}
+	laterService := New(store, laterProvider, logger.New(logger.ErrorLevel, io.Discard), WithModelConfiguration(model), WithContextWindowPolicy(policyOverride))
+	later := newResponse("permission-context-doll", "continue after approval request")
+	if _, err = laterService.HandleInteraction(context.Background(), created, &later); err != nil {
+		t.Fatal(err)
+	}
+	var compactContent string
+	for _, message := range laterProvider.requests[0].Messages {
+		if strings.HasPrefix(message.Provenance, "context.compacted.") {
+			compactContent = message.Content
+		}
+	}
+	arrayAt := strings.Index(compactContent, "[")
+	if arrayAt < 0 {
+		t.Fatalf("missing compact record: %s", compactContent)
+	}
+	var entries []struct {
+		Excerpt             string `json:"excerpt"`
+		OriginalToolCallID  string `json:"original_tool_call_id"`
+		PermissionRequestID string `json:"permission_request_id"`
+	}
+	if err = json.Unmarshal([]byte(compactContent[arrayAt:]), &entries); err != nil {
+		t.Fatalf("decode compact entries: %v; %s", err, compactContent)
+	}
+	paired := false
+	for _, entry := range entries {
+		if entry.OriginalToolCallID == longCallID && entry.PermissionRequestID == permissionID {
+			paired = true
+			if strings.Contains(entry.Excerpt, longCallID) || strings.Contains(entry.Excerpt, permissionID) {
+				t.Fatalf("short excerpt unexpectedly carried full correlation IDs: %q", entry.Excerpt)
+			}
+		}
+	}
+	if !paired {
+		t.Fatalf("typed approval pair missing from compact record: %s", compactContent)
+	}
+	after, err := history.ListSessionMessages(context.Background(), created.ID)
+	if err != nil || len(after) != len(before)+2 || !reflect.DeepEqual(after[:len(before)], before) {
+		t.Fatalf("context construction mutated permission history: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
 func TestSessionInteractionRejectsOversizedRequiredInput(t *testing.T) {
 	store := openStore(t)
 	seedDoll(t, store, "oversized-doll", "OversizedDoll")
@@ -449,16 +631,21 @@ func TestInteractionUsesUnifiedMultiStepExecutionAndPersistsOneTurn(t *testing.T
 	if got := interactionMessageToolResults(provider.requests[2].Messages); len(got) != 2 || got[0].ToolCallID != "interaction_A" || got[1].ToolCallID != "interaction_B" {
 		t.Fatalf("third iteration results = %+v", got)
 	}
+	for _, message := range provider.requests[2].Messages {
+		if message.ToolResult != nil && (message.Role != "tool" || message.TrustLevel != string(contextbuilder.TrustCoreExecution)) {
+			t.Fatalf("active Interaction tool pairing lost data role/trust: %+v", message)
+		}
+	}
 	stored, err := history.ListSessionMessages(context.Background(), created.ID)
-	if err != nil || len(stored) != 2 {
+	if err != nil || len(stored) != 4 {
 		t.Fatalf("stored history=%+v err=%v", stored, err)
 	}
-	if stored[0].TurnID != turnID || stored[1].TurnID != turnID || stored[0].Role != contextbuilder.RoleUser || stored[1].Role != contextbuilder.RoleAssistant {
+	if stored[0].TurnID != turnID || stored[3].TurnID != turnID || stored[0].Role != contextbuilder.RoleUser || stored[1].Role != contextbuilder.RoleTool || stored[2].Role != contextbuilder.RoleTool || stored[3].Role != contextbuilder.RoleAssistant {
 		t.Fatalf("durable turn = %+v", stored)
 	}
-	for _, message := range stored {
-		if message.Role == contextbuilder.RoleTool {
-			t.Fatalf("ephemeral tool exchange was persisted: %+v", stored)
+	for _, message := range stored[1:3] {
+		if message.Provenance != "interaction.tool_exchange.history" || message.TrustLevel != contextbuilder.TrustCoreExecution {
+			t.Fatalf("durable tool provenance/trust = %+v", message)
 		}
 	}
 }
@@ -512,7 +699,7 @@ func TestInteractionToolWindowOmitsConsumedExchangeButKeepsUnresolved(t *testing
 		t.Fatalf("bounded final exchanges = %+v, want only unresolved call_B", got)
 	}
 	stored, err := history.ListSessionMessages(context.Background(), created.ID)
-	if err != nil || len(stored) != 2 || stored[0].TurnID != stored[1].TurnID {
+	if err != nil || len(stored) != 4 || stored[0].TurnID != stored[3].TurnID {
 		t.Fatalf("durable turn=%+v err=%v", stored, err)
 	}
 }

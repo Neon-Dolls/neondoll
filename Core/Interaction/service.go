@@ -34,6 +34,7 @@ type Service struct {
 	sessions           keyedLocks
 	dolls              keyedLocks
 	modelConfiguration config.ModelConfiguration
+	windowPolicy       contextbuilder.WindowPolicy
 	toolExecutor       cognitiveexecution.ToolExecutor
 	selfReader         interface {
 		Current(context.Context) (dollstate.Self, error)
@@ -69,6 +70,13 @@ func WithModelConfiguration(model config.ModelConfiguration) Option {
 	return func(service *Service) { service.modelConfiguration = model }
 }
 
+// WithContextWindowPolicy overrides the Interaction context strategy. The
+// production default keeps recent complete turns and deterministically
+// compacts older records under pressure.
+func WithContextWindowPolicy(policy contextbuilder.WindowPolicy) Option {
+	return func(service *Service) { service.windowPolicy = policy }
+}
+
 // WithToolExecutor enables authorized multi-step Body tools for one
 // Interaction turn through Core's shared cognitive execution engine.
 func WithToolExecutor(executor cognitiveexecution.ToolExecutor) Option {
@@ -90,9 +98,10 @@ func WithPeerRelationships(peers *peer.Service) Option {
 
 func New(store persistence.Store, provider inference.Provider, log *logger.Logger, opts ...Option) *Service {
 	service := &Service{
-		store:    store,
-		provider: provider,
-		log:      log,
+		store:        store,
+		provider:     provider,
+		log:          log,
+		windowPolicy: contextbuilder.InteractionWindowPolicy(nil),
 	}
 	for _, opt := range opts {
 		opt(service)
@@ -100,7 +109,7 @@ func New(store persistence.Store, provider inference.Provider, log *logger.Logge
 	sessionStore, sessionOK := store.(session.Store)
 	history, historyOK := store.(contextbuilder.HistoryStore)
 	if sessionOK && historyOK {
-		service.builder, _ = contextbuilder.New(session.New(sessionStore), history, nil)
+		service.builder, _ = contextbuilder.NewWithPolicy(session.New(sessionStore), history, nil, service.windowPolicy)
 		service.history = history
 	}
 	return service
@@ -164,7 +173,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 					if primary.PeerID != "" {
 						content = "Current logical Primary Peer: " + string(primary.PeerID) + "; last_event_id: " + primary.LastEventID + "; release_requested: " + fmt.Sprint(primary.ReleaseRequested) + ". Allegiance is a fundamental relationship, not blanket permission for every action."
 					}
-					transient = append(transient, contextbuilder.TransientMessage{ID: "interaction/primary/" + primary.LastEventID, Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: "doll.primary_allegiance"}})
+					transient = append(transient, contextbuilder.TransientMessage{ID: "interaction/primary/" + primary.LastEventID, Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: "doll.primary_allegiance", TrustLevel: contextbuilder.TrustCanonicalState}})
 				}
 			}
 			if attribution, present := CurrentPeerAttribution(ctx); present {
@@ -185,7 +194,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 						}
 					}
 				}
-				transient = append(transient, contextbuilder.TransientMessage{ID: "interaction/peer-attribution", Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: provenance}})
+				transient = append(transient, contextbuilder.TransientMessage{ID: "interaction/peer-attribution", Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: provenance, TrustLevel: contextbuilder.TrustCoreEvidence}})
 			}
 			currentSelf := state.Self
 			if s.selfReader != nil {
@@ -198,7 +207,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 			if content := selfstate.ContextText(currentSelf); content != "" {
 				transient = append(transient, contextbuilder.TransientMessage{
 					ID:      "interaction/self/" + currentSelf.RevisionID,
-					Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: "doll.self"},
+					Message: contextbuilder.Message{Role: contextbuilder.RoleSystem, Content: content, Provenance: "doll.self", TrustLevel: contextbuilder.TrustCanonicalState},
 				})
 			}
 			for index, exchange := range execution.Exchanges {
@@ -209,7 +218,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 				id := fmt.Sprintf("%s/tool/%d", turnID, index)
 				transient = append(transient, contextbuilder.TransientMessage{
 					ID: id, Required: exchange.Required, WindowGroup: id,
-					Message: contextbuilder.Message{Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange"},
+					Message: contextbuilder.Message{Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange", TrustLevel: contextbuilder.TrustCoreExecution},
 				})
 			}
 			built, buildErr := s.builder.Build(ctx, contextbuilder.Request{
@@ -224,7 +233,7 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 			}
 			messages := make([]inference.Message, len(built.Messages))
 			for index, message := range built.Messages {
-				messages[index] = inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance}
+				messages[index] = inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance, TrustLevel: string(message.TrustLevel)}
 			}
 			if bindErr := cognitiveexecution.BindToolContext(messages, execution.Tools, execution.Exchanges, "interaction.tool_exchange"); bindErr != nil {
 				return nil, bindErr
@@ -247,10 +256,23 @@ func (s *Service) handleInteraction(ctx context.Context, sessionID session.ID, t
 		result.Content = strings.ReplaceAll(result.Content, sensitive, "[REDACTED CREDENTIAL]")
 	}
 
-	if _, err := s.history.AppendSessionMessages(ctx, sessionID, []contextbuilder.NewHistoryMessage{
-		{TurnID: turnID, Role: contextbuilder.RoleUser, Content: currentInput},
-		{TurnID: turnID, Role: contextbuilder.RoleAssistant, Content: result.Content},
-	}); err != nil {
+	historyRecords := []contextbuilder.NewHistoryMessage{{TurnID: turnID, Role: contextbuilder.RoleUser, Content: currentInput, Provenance: "interaction.dialogue.user", TrustLevel: contextbuilder.TrustObservedSession}}
+	for _, exchange := range executionResult.Exchanges {
+		content, formatErr := cognitiveexecution.FormatToolExchange(exchange)
+		if formatErr != nil {
+			return nil, fmt.Errorf("interaction turn %s: format durable tool exchange: %w", turnID, formatErr)
+		}
+		for _, sensitive := range executionResult.SensitiveValues {
+			content = strings.ReplaceAll(content, sensitive, "[REDACTED CREDENTIAL]")
+		}
+		permissionRequestID := ""
+		if exchange.Result.Error != nil {
+			permissionRequestID = exchange.Result.Error.PermissionRequestID
+		}
+		historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleTool, Content: content, Provenance: "interaction.tool_exchange.history", TrustLevel: contextbuilder.TrustCoreExecution, ToolCallID: exchange.Call.ID, PermissionRequestID: permissionRequestID})
+	}
+	historyRecords = append(historyRecords, contextbuilder.NewHistoryMessage{TurnID: turnID, Role: contextbuilder.RoleAssistant, Content: result.Content, Provenance: "interaction.dialogue.assistant", TrustLevel: contextbuilder.TrustObservedSession})
+	if _, err := s.history.AppendSessionMessages(ctx, sessionID, historyRecords); err != nil {
 		s.log.Error("failed to persist interaction session history", diagnostics, map[string]any{"error": err.Error()})
 		errResp := events.NewErrorResponse(event.ID, event.DollID, "failed to persist interaction")
 		return &errResp, nil

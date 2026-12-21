@@ -369,7 +369,18 @@ func FormatToolExchange(exchange ToolExchange) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "Tool call:\n" + string(encodedCall) + "\n" + inference.FormatToolResultForPrompt(exchange.Result), nil
+	content := "Tool call:\n" + string(encodedCall) + "\n" + inference.FormatToolResultForPrompt(exchange.Result)
+	if exchange.Result.Error != nil && exchange.Result.Error.PermissionRequestID != "" {
+		correlation, correlationErr := json.Marshal(struct {
+			OriginalToolCallID  string `json:"original_tool_call_id"`
+			PermissionRequestID string `json:"permission_request_id"`
+		}{OriginalToolCallID: exchange.Call.ID, PermissionRequestID: exchange.Result.Error.PermissionRequestID})
+		if correlationErr != nil {
+			return "", correlationErr
+		}
+		content += "Structured approval correlation:\n" + string(correlation) + "\n"
+	}
+	return content, nil
 }
 
 // BindToolContext attaches tools and correlated exchanges to their existing

@@ -26,7 +26,7 @@ type cognitionRunExecution struct {
 	intentionID string
 }
 
-func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI) (*cognitionRunExecution, error) {
+func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI, policy contextbuilder.WindowPolicy) (*cognitionRunExecution, error) {
 	resolver, err := contextbuilder.NewCognitionRunResolver(contextbuilder.CognitionRun{
 		ID:           id,
 		Objective:    objective,
@@ -35,7 +35,10 @@ func newCognitionRunExecution(id, objective, wakeEvidence string, mind MindAPI) 
 	if err != nil {
 		return nil, fmt.Errorf("create cognition run resolver: %w", err)
 	}
-	builder, err := contextbuilder.NewWithResolver(resolver, nil, contextbuilder.SlidingWindowPolicy{})
+	if policy == nil {
+		policy = contextbuilder.CognitionWindowPolicy(nil)
+	}
+	builder, err := contextbuilder.NewWithResolver(resolver, nil, policy)
 	if err != nil {
 		return nil, fmt.Errorf("create cognition context builder: %w", err)
 	}
@@ -48,7 +51,7 @@ func (s *Scheduler) ensureCognitionRun(ctx context.Context, objective, evidence 
 	if run := cognitionRunFromContext(ctx); run != nil {
 		return ctx, run, nil
 	}
-	run, err := newCognitionRunExecution(uuid.NewString(), objective, evidence, s.mindAPI)
+	run, err := newCognitionRunExecution(uuid.NewString(), objective, evidence, s.mindAPI, s.contextPolicy)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -142,11 +145,11 @@ func (run *cognitionRunExecution) messages(ctx context.Context, tokenBudget int,
 		// Existing provider adapters receive cognition instructions as one
 		// system message. Coalescing preserves that contract while selection
 		// and budgeting remain record-aware inside Context Builder.
-		if message.Role == contextbuilder.RoleSystem && len(messages) > 0 && messages[len(messages)-1].Role == "system" {
+		if message.Role == contextbuilder.RoleSystem && message.Provenance == "" && message.TrustLevel == "" && len(messages) > 0 && messages[len(messages)-1].Role == "system" && messages[len(messages)-1].Provenance == "" && messages[len(messages)-1].TrustLevel == "" {
 			messages[len(messages)-1].Content += "\n\n" + message.Content
 			continue
 		}
-		messages = append(messages, inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance})
+		messages = append(messages, inference.Message{Role: string(message.Role), Content: message.Content, Provenance: message.Provenance, TrustLevel: string(message.TrustLevel)})
 	}
 	if len(messages) > 0 {
 		messages[0].Content = strings.TrimSpace(messages[0].Content)
