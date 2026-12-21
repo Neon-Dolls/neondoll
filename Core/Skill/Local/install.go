@@ -90,7 +90,7 @@ func (catalog *Catalog) install(ctx context.Context, id skill.ID, operation stri
 	if !seen["SKILL.md"] {
 		return skill.ErrInvalidSkill
 	}
-	loaded, err := inspectDirectory(stagingParent, string(id), catalog.configuration)
+	loaded, err := inspectDirectory(stagingParent, string(id), catalog.configuration, catalog.availability)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func (catalog *Catalog) install(ctx context.Context, id skill.ID, operation stri
 	}
 	configuration := catalog.configuration
 	configuration.Directory = catalog.root
-	refreshed, err := Open(configuration, Options{})
+	refreshed, err := Open(configuration, Options{Availability: catalog.availability})
 	if err != nil {
 		rollback()
 		return err

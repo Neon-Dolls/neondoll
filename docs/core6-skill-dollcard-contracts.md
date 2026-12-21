@@ -1,7 +1,10 @@
 # Core 6 Skill and DollCard contracts
 
-Core 6 M1.3 defines contracts only. The production `DollCard.Encode` and
-`DollCard.Decode` paths remain version 1 and are deliberately unchanged.
+Core 6 M10.1 adds an explicit DollCard v2 archive path for validated copying
+and native Skill transfer. The existing `DollCard.Encode` and
+`DollCard.Decode` entry points remain the version 1 compatibility path; v2 is
+selected explicitly through `ReadArchive`, `WriteArchiveV2`,
+`EncodeSkillsV2`, and `ImportSkillsV2`.
 
 ## Portable Agent Skills
 
@@ -37,7 +40,9 @@ catalog from becoming automatic context injection. The same contract supports
 Interaction, Orient, Plan, and Reflection. `SelectionRecord` retains only the
 task reference, selected revision, considered alternatives, a short explicit
 summary, and observable outcome; it is not a hidden chain-of-thought journal.
-M1.3 does not implement discovery, selection, context loading, or execution.
+Skill discovery, selective loading, acquisition, and authoring are implemented
+by the native Skill Manager. DollCard transfer uses that same catalog rather
+than a second Skill registry.
 
 ## DollCard version 2 index
 
@@ -75,12 +80,19 @@ Representative paths include `skills/catalog.json`, `skills/<dir>/SKILL.md`,
 authority decision/delegation/consumption files. Paths are index data rather
 than hard-coded production extraction behavior.
 
-Version 2 validation rejects traversal, duplicate/conflicting archive paths,
-duplicate known sections, malformed hashes, unsupported schema versions, and
-declared transfer bounds. A future archive reader must reject duplicate ZIP
-entries before extraction and verify actual bytes against each indexed size
-and hash. M1.3 supplies index and entry validation but does not replace the v1
-archive pipeline.
+Version 2 validation rejects traversal, non-canonical or duplicate ZIP paths,
+unindexed ZIP entries, duplicate known sections, malformed hashes,
+unsupported schema versions, size mismatches, and bounded decompression
+violations. `ReadArchive` validates the complete ZIP and every indexed byte
+before returning state that an importer can apply. The default v2 bound is 64
+sections, 4,096 entries, and 64 MiB of declared/decompressed payload. Callers
+may supply a smaller bound. ZIP contents are never extracted to caller-chosen
+paths.
+
+`CopyArchiveV2` is a validating copy operation. It retains unknown optional
+sections, unknown JSON fields, and their exact indexed payload bytes. Unknown
+required sections are retained by copying but reported as incompatible and
+cause `ImportSkillsV2` to stop before modifying the Skill catalog.
 
 ## Compatibility and import reporting
 
@@ -100,7 +112,7 @@ archive pipeline.
 - `PreserveIndexedPayloads` is the contract-level payload pass-through helper:
   it verifies every referenced size and digest and returns independent copies
   under identical archive paths. This proves path-and-byte preservation for
-  in-memory fixtures without implementing the production v2 ZIP pipeline.
+  in-memory fixtures and is also used by the production v2 ZIP writer.
 - If an extension field contains invalid or duplicate-key JSON, collides with
   a known field, or an indexed payload is absent or fails integrity, encoding
   or pass-through fails explicitly rather than producing a lossy card.
@@ -114,20 +126,43 @@ archive pipeline.
   `requires_setup`; they are availability failures, not permission denials.
 - Unavailable destination capabilities do not erase Skill contents.
 
+The M10.1 Skill exporter writes every required section. It reports identity,
+Soul, Self, Avatar, Preferences, Secrets, Memories, Peers, authority, Drives,
+Goals, Intentions, extensions, and legacy sections as `unrepresented` rather
+than implying that its empty sections are authoritative exports. Live Peer,
+authority, and Memory migration is reserved for later slices.
+
 The index contains Doll-owned state only. Provider endpoints, local paths,
 extension installations, host credentials, runtime caches, and other
 installation configuration remain outside DollCard.
 
+## Native Skill round-trip
+
+`EncodeSkillsV2` snapshots the complete native catalog: descriptors, stable
+revision, desired activation, dependencies and compatibility requirements,
+`SKILL.md`, scripts, references, binary assets, and any other bounded regular
+files. Relative paths and file bytes are preserved exactly. Import validates
+all packages in staging and rejects path or ID conflicts before publishing any
+directory. A failed multi-Skill import therefore leaves the destination
+catalog unchanged.
+
+Import is offline and does not consult the originating Package Source. The
+destination catalog evaluates dependencies against its own environment. A
+Skill whose desired activation cannot be met remains installed and dormant;
+its files are not discarded. Importing knowledge does not grant capabilities
+or change ActionPolicy, Body Guard, host authorization, or credentials.
+
+Version 1 cards remain readable. Because v1 cannot represent a complete native
+Skill directory, the v2 Skill importer reports Skills as `unrepresented` and
+does not manufacture an empty catalog.
+
 ## Known compatibility limitations
 
-The current v1 implementation uses a minimal `{ "version": 1 }` index,
+The version 1 implementation uses a minimal `{ "version": 1 }` index,
 structured `self/self.json`, legacy `owner/owner.md`, Core 1 memory items, and
 does not encode complete Skill directories, Secrets, Peer state, or authority.
-Changing that production pipeline requires a later migration PR with real
-archive round-trip and no-silent-loss tests. M1.3 does not claim v2 cards can
-yet be imported or exported by production Core.
-
-Open decisions for that work include archive streaming implementation,
-section/file size defaults, atomic conflict handling, whole-container
-protection, and the exact trusted verification process for imported Peer and
-authority provenance.
+M10.1 does not reinterpret those omissions. V2 Peer verification, authority,
+Memory Provider transfer, whole-container confidentiality/authenticity, and a
+complete Core state export/apply coordinator remain follow-up work. Archive
+validation is bounded but currently buffers each accepted payload in memory;
+the 64 MiB default bounds that cost.

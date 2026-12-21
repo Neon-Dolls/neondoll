@@ -165,7 +165,7 @@ func (i IndexV2) Validate(bounds ImportBounds) error {
 			if validateUnknownFields(entry.UnknownFields, "path", "sha256", "size") != nil {
 				return ErrInvalidContractIndex
 			}
-			if !skill.SafeRelativePath(entry.Path) || paths[entry.Path] || len(entry.SHA256) != 64 {
+			if entry.Path == "card.json" || !skill.SafeRelativePath(entry.Path) || paths[entry.Path] || len(entry.SHA256) != 64 {
 				return ErrInvalidContractIndex
 			}
 			if _, err := hex.DecodeString(entry.SHA256); err != nil {
@@ -319,6 +319,7 @@ const (
 	ImportRejected             ImportDisposition = "rejected"
 	ImportRequiresVerification ImportDisposition = "requires_verification"
 	ImportRequiresSetup        ImportDisposition = "requires_setup"
+	ImportUnrepresented        ImportDisposition = "unrepresented"
 )
 
 type ImportItemResult struct {

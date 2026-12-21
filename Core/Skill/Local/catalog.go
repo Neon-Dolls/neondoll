@@ -21,7 +21,10 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 )
 
-type Options struct{ DataRoot string }
+type Options struct {
+	DataRoot     string
+	Availability skill.Availability
+}
 
 type entry struct {
 	descriptor skill.Descriptor
@@ -37,6 +40,7 @@ type Catalog struct {
 	entries       map[skill.ID]entry
 	ordered       []skill.ID
 	beforeCommit  func() error
+	availability  skill.Availability
 }
 
 func Open(configuration skill.Configuration, options Options) (*Catalog, error) {
@@ -54,7 +58,11 @@ func Open(configuration skill.Configuration, options Options) (*Catalog, error) 
 	if err != nil {
 		return nil, fmt.Errorf("skill local: read catalog: %w", err)
 	}
-	catalog := &Catalog{root: root, configuration: configuration, entries: make(map[skill.ID]entry)}
+	availability := options.Availability
+	if availability == nil {
+		availability = skill.AvailabilityFunc(func(skill.Dependency) bool { return true })
+	}
+	catalog := &Catalog{root: root, configuration: configuration, entries: make(map[skill.ID]entry), availability: availability}
 	for _, directory := range directories {
 		if !directory.IsDir() || directory.Type()&os.ModeSymlink != 0 {
 			continue
@@ -62,7 +70,7 @@ func Open(configuration skill.Configuration, options Options) (*Catalog, error) 
 		if uint32(len(catalog.entries)) >= configuration.MaxSkills {
 			return nil, fmt.Errorf("%w: local catalog exceeds max_skills", skill.ErrTransferBounds)
 		}
-		loaded, loadErr := inspectDirectory(root, directory.Name(), configuration)
+		loaded, loadErr := inspectDirectory(root, directory.Name(), configuration, availability)
 		if loadErr != nil {
 			return nil, loadErr
 		}

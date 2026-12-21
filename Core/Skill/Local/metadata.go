@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -22,7 +23,7 @@ type frontmatter struct {
 	AllowedTools  string            `yaml:"allowed-tools,omitempty"`
 }
 
-func inspectDirectory(root, name string, configuration skill.Configuration) (entry, error) {
+func inspectDirectory(root, name string, configuration skill.Configuration, availability skill.Availability) (entry, error) {
 	directory := filepath.Join(root, name)
 	data, err := secureReadNoContext(directory, "SKILL.md", configuration.MaxInstructionBytes)
 	if err != nil {
@@ -44,10 +45,20 @@ func inspectDirectory(root, name string, configuration skill.Configuration) (ent
 	}
 	desiredActive := strings.TrimSpace(metadata.Metadata["neondoll.active"]) != "false"
 	descriptor := skill.Descriptor{SchemaVersion: skill.SchemaVersion, ID: skill.ID(metadata.Name), Revision: revision, Name: metadata.Name, Description: metadata.Description, Directory: name, DesiredActive: desiredActive}
+	if raw := strings.TrimSpace(metadata.Metadata["neondoll.dependencies"]); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &descriptor.Dependencies); err != nil {
+			return entry{}, fmt.Errorf("%w: invalid neondoll.dependencies", skill.ErrInvalidSkill)
+		}
+	}
+	if raw := strings.TrimSpace(metadata.Metadata["neondoll.compatibility"]); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &descriptor.Compatibility); err != nil {
+			return entry{}, fmt.Errorf("%w: invalid neondoll.compatibility", skill.ErrInvalidSkill)
+		}
+	}
 	if err := descriptor.Validate(); err != nil {
 		return entry{}, err
 	}
-	state, err := skill.ResolveInstalledState(descriptor, skill.AvailabilityFunc(func(skill.Dependency) bool { return true }))
+	state, err := skill.ResolveInstalledState(descriptor, availability)
 	if err != nil {
 		return entry{}, err
 	}
