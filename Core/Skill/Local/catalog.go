@@ -118,7 +118,11 @@ func (catalog *Catalog) Discover(ctx context.Context, request skill.DiscoverRequ
 		if query != "" && !strings.Contains(haystack, query) {
 			continue
 		}
-		result = append(result, skill.Summary{Reference: skill.Reference{ID: id, Revision: entry.descriptor.Revision}, Name: entry.descriptor.Name, Description: entry.descriptor.Description, Activation: entry.state.Activation, Source: "local", Directory: entry.descriptor.Directory})
+		state, stateErr := skill.ResolveInstalledState(entry.descriptor, catalog.availability)
+		if stateErr != nil {
+			return nil, stateErr
+		}
+		result = append(result, skill.Summary{Reference: skill.Reference{ID: id, Revision: entry.descriptor.Revision}, Name: entry.descriptor.Name, Description: entry.descriptor.Description, Activation: state.Activation, Source: "local", Directory: entry.descriptor.Directory})
 		if len(result) == limit {
 			break
 		}
@@ -136,7 +140,11 @@ func (catalog *Catalog) Load(ctx context.Context, request skill.LoadRequest) (sk
 	if !ok || entry.descriptor.Revision != request.Reference.Revision {
 		return skill.Loaded{}, skill.ErrNotFound
 	}
-	if entry.state.Activation != skill.ActivationActive {
+	state, err := skill.ResolveInstalledState(entry.descriptor, catalog.availability)
+	if err != nil {
+		return skill.Loaded{}, err
+	}
+	if state.Activation != skill.ActivationActive {
 		return skill.Loaded{}, skill.ErrUnavailable
 	}
 	instructions, err := secureRead(ctx, entry.directory, "SKILL.md", catalog.configuration.MaxInstructionBytes)

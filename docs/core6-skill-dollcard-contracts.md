@@ -168,8 +168,12 @@ Production startup evaluates `capability` dependencies against capabilities
 that the destination Body registry currently marks available. A dependency
 kind Core cannot verify, a missing capability, or a constraint for which Core
 has no verifier is unavailable. Core does not optimistically activate such a
-Skill. Reopening the catalog repeats this destination evaluation while
-preserving the Skill's requested activation and exact directory bytes.
+Skill. `Discover` and `Load` repeat this destination evaluation against the
+live registry, so a Skill can become active when a remote Body connects and
+dormant again when it disconnects without rebuilding the catalog. Reopening
+the catalog preserves the Skill's requested activation and exact directory
+bytes. Availability never grants execution authority: ActionPolicy and Body
+Guard still evaluate every attempted operation.
 
 Version 1 cards remain readable. Because v1 cannot represent a complete native
 Skill directory, the v2 Skill importer reports Skills as `unrepresented` and

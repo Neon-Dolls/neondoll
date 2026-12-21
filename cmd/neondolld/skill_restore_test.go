@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Neon-Dolls/neondoll/Core/Body"
@@ -75,6 +76,75 @@ func TestProductionSkillCatalogRestoresActiveAndDormantSkills(t *testing.T) {
 	}
 	assertPortableBytes(t, filepath.Join(dataRoot, "skills", "runtime-reader", "assets", "payload.bin"), activeAsset)
 	assertPortableBytes(t, filepath.Join(dataRoot, "skills", "missing-runtime", "assets", "payload.bin"), dormantAsset)
+}
+
+func TestProductionSkillCatalogTracksRemoteBodyAvailability(t *testing.T) {
+	root := t.TempDir()
+	writePortableSkill(t, root, "remote-camera", `[{"id":"camera.capture","kind":"capability"}]`, []byte("camera asset"))
+	configuration := skill.DefaultConfiguration()
+	configuration.Directory = root
+	registry := body.NewRegistry()
+	catalog, err := openProductionSkillCatalog(configuration, "", registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := skill.Reference{ID: "remote-camera", Revision: 1}
+	assertSkillActivation(t, catalog, skill.ActivationDormant)
+	if _, err = catalog.Load(context.Background(), skill.LoadRequest{Reference: reference}); !errors.Is(err, skill.ErrUnavailable) {
+		t.Fatalf("load before connection = %v", err)
+	}
+
+	remote := &availabilityBody{id: "remote-camera-body"}
+	remote.available.Store(true)
+	if err = registry.Register(remote); err != nil {
+		t.Fatal(err)
+	}
+	assertSkillActivation(t, catalog, skill.ActivationActive)
+	if _, err = catalog.Load(context.Background(), skill.LoadRequest{Reference: reference}); err != nil {
+		t.Fatalf("load after connection = %v", err)
+	}
+
+	remote.available.Store(false)
+	assertSkillActivation(t, catalog, skill.ActivationDormant)
+	if _, err = catalog.Load(context.Background(), skill.LoadRequest{Reference: reference}); !errors.Is(err, skill.ErrUnavailable) {
+		t.Fatalf("load after disconnection = %v", err)
+	}
+}
+
+func assertSkillActivation(t *testing.T, catalog *skilllocal.Catalog, expected skill.Activation) {
+	t.Helper()
+	summaries, err := catalog.Discover(context.Background(), skill.DiscoverRequest{Surface: skill.SurfaceInteraction, Limit: 10})
+	if err != nil || len(summaries) != 1 || summaries[0].Activation != expected {
+		t.Fatalf("summaries=%+v err=%v, want activation %s", summaries, err, expected)
+	}
+}
+
+type availabilityBody struct {
+	id        body.BodyID
+	available atomic.Bool
+}
+
+func (candidate *availabilityBody) ID() body.BodyID { return candidate.id }
+func (*availabilityBody) Kind() body.BodyKind       { return body.BodyKindRemote }
+func (*availabilityBody) Name() string              { return "availability fixture" }
+func (candidate *availabilityBody) Describe() []body.Capability {
+	return []body.Capability{{ID: "camera.capture", Operations: []string{"read"}, Available: candidate.available.Load()}}
+}
+func (candidate *availabilityBody) ResolveCapability(capability, operation string) error {
+	if capability != "camera.capture" {
+		return body.ErrUnsupportedCapability
+	}
+	if operation != "read" {
+		return body.ErrUnsupportedOperation
+	}
+	if !candidate.available.Load() {
+		return body.ErrUnavailable
+	}
+	return nil
+}
+func (*availabilityBody) RegisterCapability(body.Capability) error { return nil }
+func (*availabilityBody) Execute(body.ExecutionRequest) (*body.ExecutionResult, error) {
+	return &body.ExecutionResult{Status: body.StatusSuccess}, nil
 }
 
 func writePortableSkill(t *testing.T, root, name, dependencies string, asset []byte) {
