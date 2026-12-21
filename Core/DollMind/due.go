@@ -38,6 +38,9 @@ func (s *Scheduler) DueIntentions() ([]dollstate.IntentionItem, error) {
 		if item.State != dollstate.IntentionStatePending {
 			continue
 		}
+		if item.ResumeSafety == dollstate.IntentionResumeRequiresReview {
+			continue
+		}
 		waiting, err := s.toolExecutor.intentionAwaitingPermission(context.Background(), item.ID, "")
 		if err != nil {
 			return nil, fmt.Errorf("due intentions: permission state for %q: %w", item.ID, err)

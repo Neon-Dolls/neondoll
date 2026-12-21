@@ -185,6 +185,26 @@ func TestDueIntentions_Completed_NotDue(t *testing.T) {
 	}
 }
 
+func TestDueIntentions_RestoreReviewRequired_NotDue(t *testing.T) {
+	blocked := pendingIntention("blocked", "2035-06-15T11:00:00Z", "source-only continuation")
+	blocked.ResumeSafety = dollstate.IntentionResumeRequiresReview
+	s := &Scheduler{
+		mindAPI: &mockMindAPI{s: &dollstate.DollState{Intentions: dollstate.Intentions{Items: []dollstate.IntentionItem{
+			blocked,
+			pendingIntention("safe", "2035-06-15T11:30:00Z", "portable work"),
+		}}}},
+		timeProvider: refTime,
+	}
+
+	due, err := s.DueIntentions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].ID != "safe" {
+		t.Fatalf("due intentions = %+v", due)
+	}
+}
+
 func TestDueIntentions_MalformedWakeTime_Error(t *testing.T) {
 	s := &Scheduler{
 		mindAPI: &mockMindAPI{

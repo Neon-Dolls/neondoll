@@ -364,6 +364,9 @@ func (s *Scheduler) EnterWake(ctx context.Context, payload events.IntentionWakeP
 				return nil, fmt.Errorf("enter wake: intention %q is in state %q, expected %q",
 					payload.IntentionID, state.Intentions.Items[i].State, dollstate.IntentionStatePending)
 			}
+			if state.Intentions.Items[i].ResumeSafety == dollstate.IntentionResumeRequiresReview {
+				return nil, fmt.Errorf("enter wake: intention %q requires explicit restore review: %s", payload.IntentionID, state.Intentions.Items[i].ResumeReason)
+			}
 			found = true
 			break
 		}

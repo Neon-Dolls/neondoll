@@ -1,6 +1,9 @@
 package dollstate
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Version of the Doll State model.
 const CurrentStateVersion = 1
@@ -10,6 +13,8 @@ type DollState struct {
 	Version       int            `json:"version"`
 	Identity      Identity       `json:"identity,omitempty"`
 	Soul          Soul           `json:"soul,omitempty"`
+	Avatar        Avatar         `json:"avatar,omitempty"`
+	Preferences   Preferences    `json:"preferences,omitempty"`
 	Provenance    []Provenance   `json:"provenance,omitempty"`
 	Self          Self           `json:"self,omitempty"`
 	Memories      Memories       `json:"memories,omitempty"`
@@ -20,6 +25,24 @@ type DollState struct {
 	Auth          Auth           `json:"auth,omitempty"`
 	Secrets       Secrets        `json:"secrets,omitempty"`
 	ExtensionData map[string]any `json:"extensions,omitempty"`
+}
+
+// Avatar is the Doll-owned presentation material portable with identity.
+// Assets contain exact bytes and portable relative paths, never host paths.
+type Avatar struct {
+	Assets []AvatarAsset `json:"assets,omitempty"`
+}
+
+type AvatarAsset struct {
+	Path      string `json:"path"`
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"`
+}
+
+// Preferences is deliberately open JSON Doll state. Runtime configuration,
+// Body routing preferences, credentials, and authority are not stored here.
+type Preferences struct {
+	Values map[string]json.RawMessage `json:"values,omitempty"`
 }
 
 // Identity — which Doll is this?
@@ -194,7 +217,13 @@ type IntentionItem struct {
 	Description string `json:"description,omitempty"`
 	WakeTime    string `json:"wake_time"`
 	State       string `json:"state"`
+	// ResumeSafety blocks automatic wake dispatch when a restored commitment
+	// depended on non-portable source-side continuation state.
+	ResumeSafety string `json:"resume_safety,omitempty"`
+	ResumeReason string `json:"resume_reason,omitempty"`
 }
+
+const IntentionResumeRequiresReview = "requires_review"
 
 // Auth — authentication and authorization state.
 type Auth struct {

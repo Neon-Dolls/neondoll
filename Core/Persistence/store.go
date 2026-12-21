@@ -149,6 +149,8 @@ func createSchema(db *sql.DB) error {
 		{"goals_json", "ALTER TABLE dolls ADD COLUMN goals_json TEXT NOT NULL DEFAULT '[]'"},
 		{"intentions_json", "ALTER TABLE dolls ADD COLUMN intentions_json TEXT NOT NULL DEFAULT '[]'"},
 		{"self_json", "ALTER TABLE dolls ADD COLUMN self_json TEXT NOT NULL DEFAULT '{}'"},
+		{"avatar_json", "ALTER TABLE dolls ADD COLUMN avatar_json TEXT NOT NULL DEFAULT '{}'"},
+		{"preferences_json", "ALTER TABLE dolls ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}'"},
 	}
 	for _, c := range cols {
 		exists, err := columnExists(db, "dolls", c.name)
@@ -662,6 +664,14 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if err != nil {
 		return fmt.Errorf("%w: self: %v", ErrCannotSave, err)
 	}
+	avatarJSON, err := json.Marshal(state.Avatar)
+	if err != nil {
+		return fmt.Errorf("%w: avatar: %v", ErrCannotSave, err)
+	}
+	preferencesJSON, err := json.Marshal(state.Preferences)
+	if err != nil {
+		return fmt.Errorf("%w: preferences: %v", ErrCannotSave, err)
+	}
 
 	// Marshal Drives and Goals for JSON columns.
 	// We track whether each was explicitly provided (non-nil Items) so we can
@@ -669,7 +679,14 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	var (
 		drivesJSON, goalsJSON, intentionsJSON []byte
 		hasDrives, hasGoals, hasIntentions    bool
+		hasAvatar, hasPreferences             bool
 	)
+	if state.Avatar.Assets != nil {
+		hasAvatar = true
+	}
+	if state.Preferences.Values != nil {
+		hasPreferences = true
+	}
 	if state.Drives.Items != nil {
 		drivesJSON, err = json.Marshal(state.Drives)
 		if err != nil {
@@ -703,11 +720,11 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	// Determine the final JSON values for drives_json and goals_json columns.
 	// If the caller provided non-nil Items we use the marshaled value;
 	// otherwise we read the existing column to preserve it (nil-preserve semantic).
-	var drivesStr, goalsStr, intentionsStr string
+	var drivesStr, goalsStr, intentionsStr, avatarStr, preferencesStr string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT drives_json, goals_json, intentions_json FROM dolls WHERE doll_id = ?`,
+		`SELECT drives_json, goals_json, intentions_json, avatar_json, preferences_json FROM dolls WHERE doll_id = ?`,
 		state.Identity.DollID,
-	).Scan(&drivesStr, &goalsStr, &intentionsStr); err != nil {
+	).Scan(&drivesStr, &goalsStr, &intentionsStr, &avatarStr, &preferencesStr); err != nil {
 		if err != sql.ErrNoRows {
 			return fmt.Errorf("%w: read existing drives/goals/intentions: %v", ErrCannotSave, err)
 		}
@@ -715,6 +732,8 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 		drivesStr = "[]"
 		goalsStr = "[]"
 		intentionsStr = "[]"
+		avatarStr = "{}"
+		preferencesStr = "{}"
 	}
 	if hasDrives {
 		drivesStr = string(drivesJSON)
@@ -725,22 +744,30 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if hasIntentions {
 		intentionsStr = string(intentionsJSON)
 	}
+	if hasAvatar {
+		avatarStr = string(avatarJSON)
+	}
+	if hasPreferences {
+		preferencesStr = string(preferencesJSON)
+	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(doll_id) DO UPDATE SET
 			version=excluded.version,
 			identity_json=excluded.identity_json,
 			soul_json=excluded.soul_json,
 			provenance_json=excluded.provenance_json,
+			avatar_json=excluded.avatar_json,
+			preferences_json=excluded.preferences_json,
 			drives_json=excluded.drives_json,
 			goals_json=excluded.goals_json,
 			intentions_json=excluded.intentions_json,
 			updated_at=excluded.updated_at`,
 		state.Identity.DollID, state.Version,
 		string(identityJSON), string(soulJSON), string(provenanceJSON), string(selfJSON),
-		drivesStr, goalsStr, intentionsStr,
+		avatarStr, preferencesStr, drivesStr, goalsStr, intentionsStr,
 		now, now,
 	)
 	if err != nil {
@@ -778,14 +805,14 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	var (
 		version                                int
 		identityJSON, soulJSON, provenanceJSON string
-		selfJSON                               string
+		selfJSON, avatarJSON, preferencesJSON  string
 		drivesJSON, goalsJSON                  string
 		intentionsJSON                         string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json
+		`SELECT version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json
 		 FROM dolls WHERE doll_id = ?`, dollID,
-	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
+	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &avatarJSON, &preferencesJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
 	if err == sql.ErrNoRows {
 		return nil, ErrDollNotFound
 	}
@@ -812,6 +839,16 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	if selfJSON != "{}" {
 		if err := json.Unmarshal([]byte(selfJSON), &state.Self); err != nil {
 			return nil, fmt.Errorf("%w: self: %v", ErrCannotDecode, err)
+		}
+	}
+	if avatarJSON != "{}" {
+		if err := json.Unmarshal([]byte(avatarJSON), &state.Avatar); err != nil {
+			return nil, fmt.Errorf("%w: avatar: %v", ErrCannotDecode, err)
+		}
+	}
+	if preferencesJSON != "{}" {
+		if err := json.Unmarshal([]byte(preferencesJSON), &state.Preferences); err != nil {
+			return nil, fmt.Errorf("%w: preferences: %v", ErrCannotDecode, err)
 		}
 	}
 
