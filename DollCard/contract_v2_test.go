@@ -61,7 +61,7 @@ func TestVersion2IndexParsingAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Version != 2 || parsed.V2 == nil || parsed.Report.Status != CompatibilityCompatible {
+	if parsed.Version != 2 || parsed.V2 == nil || parsed.Report.Status != CompatibilityCompatible || !parsed.Report.FullRestoreEligible {
 		t.Fatalf("parsed=%+v", parsed)
 	}
 	asset := sectionOfKind(t, index, SectionSkills).Entries[2]

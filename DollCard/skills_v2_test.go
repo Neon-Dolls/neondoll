@@ -34,16 +34,35 @@ func TestSkillsV2OfflineRoundTripWithBinaryAndDormantRestore(t *testing.T) {
 	}
 
 	var card bytes.Buffer
-	report, err := EncodeSkillsV2(ctx, "doll-skills", source, &card, DefaultImportBounds())
+	_, err = EncodeSkillsV2(ctx, "doll-skills", source, &card, DefaultImportBounds())
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(report.Unrepresented) != len(requiredV2Sections)-1 {
-		t.Fatalf("unrepresented sections = %v", report.Unrepresented)
 	}
 	archive, err := ReadArchiveBytes(card.Bytes(), DefaultImportBounds())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if archive.Parsed.Report.Status != CompatibilityDegraded || archive.Parsed.Report.FullRestoreEligible {
+		t.Fatalf("partial compatibility = %+v", archive.Parsed.Report)
+	}
+	for _, section := range []string{"identity", "authority", "memories", "self"} {
+		if !hasIssue(archive.Parsed.Report, "section_unrepresented", section) {
+			t.Fatalf("%s was not reported unrepresented: %+v", section, archive.Parsed.Report)
+		}
+	}
+	if !archive.Index.SectionRepresented("skills") {
+		t.Fatal("Skill section was not represented")
+	}
+	var copied bytes.Buffer
+	if err = CopyArchiveV2(bytes.NewReader(card.Bytes()), int64(card.Len()), &copied, DefaultImportBounds()); err != nil {
+		t.Fatal(err)
+	}
+	copiedArchive, err := ReadArchiveBytes(copied.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copiedArchive.Parsed.Report.FullRestoreEligible || !hasIssue(copiedArchive.Parsed.Report, "section_unrepresented", "identity") {
+		t.Fatalf("copy lost partial coverage: %+v", copiedArchive.Parsed.Report)
 	}
 
 	destinationRoot := t.TempDir()

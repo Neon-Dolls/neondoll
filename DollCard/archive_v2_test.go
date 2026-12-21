@@ -3,7 +3,9 @@ package dollcard
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Neon-Dolls/neondoll/DollState"
@@ -43,6 +45,36 @@ func TestArchiveV2CopyPreservesUnknownIndexedSection(t *testing.T) {
 	}
 	if !bytes.Equal(archive.Payloads["future/opaque.bin"], opaque) || !hasIssue(archive.Parsed.Report, "unknown_optional_section", "future") {
 		t.Fatalf("unknown section was not preserved: %+v", archive.Parsed.Report)
+	}
+}
+
+func TestArchiveV2WriterAndReaderShareIndexSizeBound(t *testing.T) {
+	index := emptyV2Index("bounded-index")
+	index.UnknownFields = UnknownFields{
+		"opaque_metadata": json.RawMessage(`"` + strings.Repeat("x", 257) + `"`),
+	}
+	card, err := json.Marshal(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atLimit := DefaultImportBounds()
+	atLimit.MaxDeclaredBytes = uint64(len(card))
+	var accepted bytes.Buffer
+	if err = WriteArchiveV2(&accepted, index, nil, atLimit); err != nil {
+		t.Fatalf("index at limit: %v", err)
+	}
+	if _, err = ReadArchiveBytes(accepted.Bytes(), atLimit); err != nil {
+		t.Fatalf("read index at limit: %v", err)
+	}
+
+	over := atLimit
+	over.MaxDeclaredBytes--
+	var rejected bytes.Buffer
+	if err = WriteArchiveV2(&rejected, index, nil, over); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("oversized index = %v", err)
+	}
+	if rejected.Len() != 0 {
+		t.Fatalf("writer emitted %d bytes before rejecting the index", rejected.Len())
 	}
 }
 

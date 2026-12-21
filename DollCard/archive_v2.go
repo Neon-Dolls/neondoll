@@ -138,6 +138,9 @@ func WriteArchiveV2(dst io.Writer, index IndexV2, payloads map[string][]byte, bo
 	if err != nil {
 		return err
 	}
+	if uint64(len(card)) > bounds.MaxDeclaredBytes {
+		return ErrInvalidArchive
+	}
 	zw := zip.NewWriter(dst)
 	if err = writeZIPBytes(zw, "card.json", card); err != nil {
 		return err

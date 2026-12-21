@@ -50,9 +50,13 @@ than a second Skill registry.
 Every portable section has an ID, kind, schema version, required flag,
 an explicit empty marker, compatibility requirements, and complete file list
 with relative path, declared size, and SHA-256. A present section with
-`"empty": true` is intentionally empty and has no entries. It is not
-equivalent to an omitted section; `"empty": false` requires at least one
-entry. The index explicitly represents:
+`"empty": true` is intentionally empty only when that section is covered by
+the archive. It is not equivalent to an omitted section; `"empty": false`
+requires at least one entry. The optional top-level `coverage` marker is
+`full`, or `partial` with an explicit list of represented section IDs. An
+absent marker retains the original full-v2 meaning for existing cards. Empty
+sections outside a partial archive's represented set are unrepresented, not
+assertions that the Doll has no state in those areas. The index defines:
 
 - identity;
 - Soul and the latest active Self;
@@ -86,18 +90,25 @@ unsupported schema versions, size mismatches, and bounded decompression
 violations. `ReadArchive` validates the complete ZIP and every indexed byte
 before returning state that an importer can apply. The default v2 bound is 64
 sections, 4,096 entries, and 64 MiB of declared/decompressed payload. Callers
-may supply a smaller bound. ZIP contents are never extracted to caller-chosen
-paths.
+may supply a smaller bound. The same byte bound is applied to serialized
+`card.json` before the writer emits ZIP bytes and when the reader opens it.
+ZIP contents are never extracted to caller-chosen paths.
 
 `CopyArchiveV2` is a validating copy operation. It retains unknown optional
 sections, unknown JSON fields, and their exact indexed payload bytes. Unknown
 required sections are retained by copying but reported as incompatible and
 cause `ImportSkillsV2` to stop before modifying the Skill catalog.
+Coverage metadata is retained as indexed card data, so a validating copy of a
+partial card cannot become eligible for full restore.
 
 ## Compatibility and import reporting
 
 - Version 1 remains a legacy input for the existing reader. Missing v2
   authority is reported as `unknown/unrepresented`, never allow or prohibit.
+- A partial v2 card produces a degraded compatibility report with
+  `full_restore_eligible: false` and an explicit `section_unrepresented` issue
+  for every uncovered section. A section-specific importer may accept a
+  partial card only when its own section is represented.
 - `IndexV2`, `SectionIndex`, and `ArchiveEntry` retain unknown fields as opaque
   `json.RawMessage` values. Decode/encode preserves their JSON values,
   including nested objects and arrays, without assigning semantics. JSON
@@ -126,10 +137,11 @@ cause `ImportSkillsV2` to stop before modifying the Skill catalog.
   `requires_setup`; they are availability failures, not permission denials.
 - Unavailable destination capabilities do not erase Skill contents.
 
-The M10.1 Skill exporter writes every required section. It reports identity,
-Soul, Self, Avatar, Preferences, Secrets, Memories, Peers, authority, Drives,
-Goals, Intentions, extensions, and legacy sections as `unrepresented` rather
-than implying that its empty sections are authoritative exports. Live Peer,
+The M10.1 Skill exporter writes every required section and persists partial
+coverage with only `skills` represented. Reopening the ZIP therefore reports
+identity, Soul, Self, Avatar, Preferences, Secrets, Memories, Peers,
+authority, Drives, Goals, Intentions, extensions, and legacy sections as
+`unrepresented`; the Go return report is only a convenience. Live Peer,
 authority, and Memory migration is reserved for later slices.
 
 The index contains Doll-owned state only. Provider endpoints, local paths,
@@ -151,6 +163,13 @@ destination catalog evaluates dependencies against its own environment. A
 Skill whose desired activation cannot be met remains installed and dormant;
 its files are not discarded. Importing knowledge does not grant capabilities
 or change ActionPolicy, Body Guard, host authorization, or credentials.
+
+Production startup evaluates `capability` dependencies against capabilities
+that the destination Body registry currently marks available. A dependency
+kind Core cannot verify, a missing capability, or a constraint for which Core
+has no verifier is unavailable. Core does not optimistically activate such a
+Skill. Reopening the catalog repeats this destination evaluation while
+preserving the Skill's requested activation and exact directory bytes.
 
 Version 1 cards remain readable. Because v1 cannot represent a complete native
 Skill directory, the v2 Skill importer reports Skills as `unrepresented` and

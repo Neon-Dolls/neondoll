@@ -38,6 +38,7 @@ import (
 	selfstate "github.com/Neon-Dolls/neondoll/Core/Self"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
+	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 	"github.com/Neon-Dolls/neondoll/DollLink/WebSocket"
 	"github.com/Neon-Dolls/neondoll/DollState"
@@ -108,6 +109,32 @@ func newProductionToolExecutor(registry *body.Registry, dollID string, actionRul
 	}
 	options = append(options, dollmind.WithBodyPreferences(preferences))
 	return dollmind.NewToolExecutor(registry, body.NewGuard(registry, bodyAuthority), actionPolicy, dollID, options...), nil
+}
+
+func openProductionSkillCatalog(configuration skill.Configuration, dataRoot string, registry *body.Registry) (*skilllocal.Catalog, error) {
+	return skilllocal.Open(configuration, skilllocal.Options{
+		DataRoot:     dataRoot,
+		Availability: productionSkillAvailability(registry),
+	})
+}
+
+// productionSkillAvailability activates only dependencies Core can verify in
+// the destination's live capability registry. Unknown kinds and constraints
+// without a verifier remain unavailable rather than being assumed present.
+func productionSkillAvailability(registry *body.Registry) skill.Availability {
+	return skill.AvailabilityFunc(func(dependency skill.Dependency) bool {
+		if registry == nil || dependency.Kind != "capability" || dependency.Constraint != "" {
+			return false
+		}
+		for _, capabilities := range registry.AllCapabilities() {
+			for _, capability := range capabilities {
+				if capability.ID == dependency.ID && capability.Available {
+					return true
+				}
+			}
+		}
+		return false
+	})
 }
 
 func productionBodyAuthorityRules(dollID string, configured []config.BodyAuthorizationRule) ([]body.AuthorityRule, error) {
@@ -395,7 +422,7 @@ func run() int {
 		log.Error("developing Self setup error", map[string]any{"error": err.Error()})
 		return 1
 	}
-	skillCatalog, err := skilllocal.Open(cfg.Skills, skilllocal.Options{DataRoot: cfg.Paths.DataDir})
+	skillCatalog, err := openProductionSkillCatalog(cfg.Skills, cfg.Paths.DataDir, bodyRegistry)
 	if err != nil {
 		log.Error("local Skill catalog setup error", map[string]any{"error": err.Error()})
 		return 1

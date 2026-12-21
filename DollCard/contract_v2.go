@@ -76,6 +76,41 @@ type SectionIndex struct {
 	UnknownFields UnknownFields  `json:"-"`
 }
 
+type CoverageMode string
+
+const (
+	CoverageFull    CoverageMode = "full"
+	CoveragePartial CoverageMode = "partial"
+)
+
+// ArchiveCoverage distinguishes a complete card from an intentionally scoped
+// export. An absent marker preserves the original v2 meaning: every indexed
+// section is represented, including sections explicitly marked empty.
+type ArchiveCoverage struct {
+	Mode                CoverageMode  `json:"mode"`
+	RepresentedSections []string      `json:"represented_sections,omitempty"`
+	UnknownFields       UnknownFields `json:"-"`
+}
+
+func (c *ArchiveCoverage) UnmarshalJSON(data []byte) error {
+	type knownCoverage ArchiveCoverage
+	var known knownCoverage
+	unknown, err := decodeExtensibleObject(data, &known, "mode", "represented_sections")
+	if err != nil {
+		return err
+	}
+	*c = ArchiveCoverage(known)
+	c.UnknownFields = unknown
+	return nil
+}
+
+func (c ArchiveCoverage) MarshalJSON() ([]byte, error) {
+	type knownCoverage ArchiveCoverage
+	known := knownCoverage(c)
+	known.UnknownFields = nil
+	return marshalExtensibleObject(known, c.UnknownFields, "mode", "represented_sections")
+}
+
 func (s *SectionIndex) UnmarshalJSON(data []byte) error {
 	type knownSection SectionIndex
 	var known knownSection
@@ -98,16 +133,17 @@ func (s SectionIndex) MarshalJSON() ([]byte, error) {
 // IndexV2 is the next DollCard card.json contract. Production v1 encoding and
 // decoding intentionally remain unchanged in this milestone.
 type IndexV2 struct {
-	Version       int            `json:"version"`
-	DollID        string         `json:"doll_id"`
-	Sections      []SectionIndex `json:"sections"`
-	UnknownFields UnknownFields  `json:"-"`
+	Version       int              `json:"version"`
+	DollID        string           `json:"doll_id"`
+	Coverage      *ArchiveCoverage `json:"coverage,omitempty"`
+	Sections      []SectionIndex   `json:"sections"`
+	UnknownFields UnknownFields    `json:"-"`
 }
 
 func (i *IndexV2) UnmarshalJSON(data []byte) error {
 	type knownIndex IndexV2
 	var known knownIndex
-	unknown, err := decodeExtensibleObject(data, &known, "version", "doll_id", "sections")
+	unknown, err := decodeExtensibleObject(data, &known, "version", "doll_id", "coverage", "sections")
 	if err != nil {
 		return err
 	}
@@ -120,7 +156,7 @@ func (i IndexV2) MarshalJSON() ([]byte, error) {
 	type knownIndex IndexV2
 	known := knownIndex(i)
 	known.UnknownFields = nil
-	return marshalExtensibleObject(known, i.UnknownFields, "version", "doll_id", "sections")
+	return marshalExtensibleObject(known, i.UnknownFields, "version", "doll_id", "coverage", "sections")
 }
 
 type ImportBounds struct {
@@ -133,7 +169,7 @@ func (i IndexV2) Validate(bounds ImportBounds) error {
 	if i.Version != ContractVersion2 || strings.TrimSpace(i.DollID) == "" || bounds.MaxSections == 0 || bounds.MaxEntries == 0 || bounds.MaxDeclaredBytes == 0 || uint64(len(i.Sections)) > bounds.MaxSections {
 		return ErrInvalidContractIndex
 	}
-	if validateUnknownFields(i.UnknownFields, "version", "doll_id", "sections") != nil {
+	if validateUnknownFields(i.UnknownFields, "version", "doll_id", "coverage", "sections") != nil {
 		return ErrInvalidContractIndex
 	}
 	sections, paths, kinds := map[string]bool{}, map[string]bool{}, map[SectionKind]bool{}
@@ -182,7 +218,48 @@ func (i IndexV2) Validate(bounds ImportBounds) error {
 			}
 		}
 	}
+	if i.Coverage != nil {
+		if validateUnknownFields(i.Coverage.UnknownFields, "mode", "represented_sections") != nil {
+			return ErrInvalidContractIndex
+		}
+		switch i.Coverage.Mode {
+		case CoverageFull:
+			if len(i.Coverage.RepresentedSections) != 0 {
+				return ErrInvalidContractIndex
+			}
+		case CoveragePartial:
+			if len(i.Coverage.RepresentedSections) == 0 {
+				return ErrInvalidContractIndex
+			}
+			represented := make(map[string]bool, len(i.Coverage.RepresentedSections))
+			for _, id := range i.Coverage.RepresentedSections {
+				if !sections[id] || represented[id] {
+					return ErrInvalidContractIndex
+				}
+				represented[id] = true
+			}
+			for _, section := range i.Sections {
+				if !represented[section.ID] && !section.Empty {
+					return ErrInvalidContractIndex
+				}
+			}
+		default:
+			return ErrInvalidContractIndex
+		}
+	}
 	return nil
+}
+
+func (i IndexV2) SectionRepresented(id string) bool {
+	if i.Coverage == nil || i.Coverage.Mode == CoverageFull {
+		return true
+	}
+	for _, represented := range i.Coverage.RepresentedSections {
+		if represented == id {
+			return true
+		}
+	}
+	return false
 }
 
 func ValidateEntryData(entry ArchiveEntry, data []byte) error {
@@ -227,8 +304,10 @@ type CompatibilityIssue struct {
 	Message   string `json:"message"`
 }
 type CompatibilityReport struct {
-	Status CompatibilityStatus  `json:"status"`
-	Issues []CompatibilityIssue `json:"issues,omitempty"`
+	Status                CompatibilityStatus  `json:"status"`
+	FullRestoreEligible   bool                 `json:"full_restore_eligible"`
+	UnrepresentedSections []string             `json:"unrepresented_sections,omitempty"`
+	Issues                []CompatibilityIssue `json:"issues,omitempty"`
 }
 type ParsedIndex struct {
 	Version int
@@ -264,7 +343,7 @@ func ParseContractIndex(data []byte, bounds ImportBounds) (ParsedIndex, error) {
 		return ParsedIndex{}, ErrInvalidContractIndex
 	}
 	if version == 1 {
-		return ParsedIndex{Version: 1, Report: CompatibilityReport{Status: CompatibilityDegraded, Issues: []CompatibilityIssue{
+		return ParsedIndex{Version: 1, Report: CompatibilityReport{Status: CompatibilityDegraded, FullRestoreEligible: false, Issues: []CompatibilityIssue{
 			{Code: "legacy_v1", Message: "DollCard v1 remains readable by the existing importer"},
 			{Code: "authority_unrepresented", SectionID: "authority", Message: "missing authority is unknown, not allow or prohibit"},
 			{Code: "skills_legacy", SectionID: "skills", Message: "v1 has no complete indexed Skill catalog guarantee"},
@@ -282,7 +361,18 @@ func ParseContractIndex(data []byte, bounds ImportBounds) (ParsedIndex, error) {
 }
 
 func assessCompatibility(index IndexV2) CompatibilityReport {
-	report := CompatibilityReport{Status: CompatibilityCompatible}
+	report := CompatibilityReport{Status: CompatibilityCompatible, FullRestoreEligible: true}
+	if index.Coverage != nil && index.Coverage.Mode == CoveragePartial {
+		report.Status = CompatibilityDegraded
+		report.FullRestoreEligible = false
+		for _, section := range index.Sections {
+			if index.SectionRepresented(section.ID) {
+				continue
+			}
+			report.UnrepresentedSections = append(report.UnrepresentedSections, section.ID)
+			report.Issues = append(report.Issues, CompatibilityIssue{Code: "section_unrepresented", SectionID: section.ID, Message: "partial archive does not represent this section"})
+		}
+	}
 	seenKinds := map[SectionKind]bool{}
 	for _, section := range index.Sections {
 		supported, known := knownSectionVersions[section.Kind]
@@ -305,6 +395,9 @@ func assessCompatibility(index IndexV2) CompatibilityReport {
 			report.Status = CompatibilityIncompatible
 			report.Issues = append(report.Issues, CompatibilityIssue{Code: "missing_section", SectionID: string(kind), Message: "v2 index must explicitly represent this portable area"})
 		}
+	}
+	if report.Status == CompatibilityIncompatible {
+		report.FullRestoreEligible = false
 	}
 	return report
 }

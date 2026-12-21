@@ -68,7 +68,15 @@ func EncodeSkillsV2(ctx context.Context, dollID string, catalog *local.Catalog, 
 			}
 		}
 	}
-	index := IndexV2{Version: ContractVersion2, DollID: dollID, Sections: sections}
+	index := IndexV2{
+		Version: ContractVersion2,
+		DollID:  dollID,
+		Coverage: &ArchiveCoverage{
+			Mode:                CoveragePartial,
+			RepresentedSections: []string{string(SectionSkills)},
+		},
+		Sections: sections,
+	}
 	return report, WriteArchiveV2(dst, index, payloads, bounds)
 }
 
@@ -113,6 +121,9 @@ func ImportSkillsV2(ctx context.Context, archive *Archive, catalog *local.Catalo
 	}
 	if section == nil {
 		return report, ErrInvalidArchive
+	}
+	if !archive.Index.SectionRepresented(section.ID) {
+		return report, fmt.Errorf("%w: %s", ErrUnsupportedRequired, section.ID)
 	}
 	if section.Empty {
 		return report, nil
