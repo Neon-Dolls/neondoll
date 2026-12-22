@@ -510,12 +510,11 @@ func RestoreStateMemoryV2(ctx context.Context, archive *Archive, store DollState
 	}
 	finalIntentions := state.Intentions
 	finalIntentions.Items = append([]dollstate.IntentionItem(nil), state.Intentions.Items...)
+	if !sourceReport.Completed {
+		enforceRestoreIntentionReview(&finalIntentions, "source Memory export was incomplete; consequential continuation evidence may be absent", &report.Limitations)
+	}
 	if memoryImportLacksEvidence(importReport) {
-		var newlyUnsafe []string
-		markPendingIntentionsForReview(&finalIntentions, "destination Memory import did not retain all consequential evidence", &newlyUnsafe)
-		for _, id := range newlyUnsafe {
-			report.Limitations = append(report.Limitations, RestoreLimitation{Kind: "intention", ID: id, Reason: "destination Memory import rejected or failed retained evidence"})
-		}
+		enforceRestoreIntentionReview(&finalIntentions, "destination Memory import rejected, failed, or transformed consequential evidence", &report.Limitations)
 	}
 	completedJSON, err := json.Marshal(completedMemoryRestore{Memory: report.Memory, CompatibilityMemory: report.Compatibility.Memory, Limitations: report.Limitations})
 	if err != nil {
@@ -528,12 +527,36 @@ func RestoreStateMemoryV2(ctx context.Context, archive *Archive, store DollState
 	return report, nil
 }
 
+func enforceRestoreIntentionReview(intentions *dollstate.Intentions, reason string, limitations *[]RestoreLimitation) {
+	var unsafe []string
+	markPendingIntentionsForReview(intentions, reason, &unsafe)
+	for _, id := range unsafe {
+		duplicate := false
+		for _, limitation := range *limitations {
+			if limitation.Kind == "intention" && limitation.ID == id && limitation.Reason == reason {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			*limitations = append(*limitations, RestoreLimitation{Kind: "intention", ID: id, Reason: reason})
+		}
+	}
+}
+
 func memoryImportLacksEvidence(report memory.ImportReport) bool {
-	if len(report.Failures) != 0 {
+	if len(report.Failures) != 0 || uint64(len(report.Outcomes)) < report.Records {
 		return true
 	}
 	for _, outcome := range report.Outcomes {
-		if outcome.Disposition == memory.ImportRejected {
+		switch outcome.Disposition {
+		case memory.ImportStored, memory.ImportIdempotent:
+			if outcome.Retained == nil {
+				return true
+			}
+		case memory.ImportRejected, memory.ImportTransformed:
+			return true
+		default:
 			return true
 		}
 	}

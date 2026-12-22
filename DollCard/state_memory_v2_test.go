@@ -257,6 +257,47 @@ func TestStateMemoryV2ReportsProviderOutcomesAndIncompleteSource(t *testing.T) {
 	}
 }
 
+func TestStateMemoryV2TransformedMemoryKeepsContinuationUnderReview(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	sourceStore, sourceMemory, archive := stateMemoryFixture(t, root, 1)
+	defer sourceStore.Close()
+	defer sourceMemory.Close()
+	intentions := dollstate.Intentions{Items: []dollstate.IntentionItem{{ID: "transformed-work", Subject: "continue using exact evidence", WakeTime: time.Now().UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}}
+	encoded, _ := json.Marshal(intentions)
+	archive.Payloads["intentions/intentions.json"] = encoded
+	section := sectionByKind(archive.Index, SectionIntentions)
+	section.Empty = false
+	section.Entries = []ArchiveEntry{newArchiveEntry("intentions/intentions.json", encoded)}
+	archive = rewriteArchive(t, archive.Index, archive.Payloads)
+
+	destination, err := persistence.NewStore(filepath.Join(root, "transformed-destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	sqliteDestination, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "transformed-memory.sqlite"), DollID: "fixture-doll"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqliteDestination.Close()
+	provider := &transformingImportProvider{Provider: sqliteDestination}
+	report, err := RestoreStateMemoryV2(ctx, archive, destination, provider, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Memory.Outcomes) != 1 || report.Memory.Outcomes[0].Disposition != memory.ImportTransformed || !hasLimitation(report.Limitations, "intention", "transformed-work") {
+		t.Fatalf("transformed restore report = %+v", report)
+	}
+	restored, err := destination.LoadDoll(ctx, "fixture-doll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		t.Fatalf("transformed evidence activated Intention: %+v", restored.Intentions.Items[0])
+	}
+}
+
 func TestStateMemoryV2DistinguishesExplicitEmptyFromUnrepresented(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -328,6 +369,19 @@ func TestStateMemoryV2IncompleteStreamExportIsRestorable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate an older or independently produced card that truthfully reports
+	// incomplete Memory but did not pre-annotate Intention safety. Restore must
+	// enforce the boundary itself.
+	var unmarked dollstate.Intentions
+	if err = json.Unmarshal(archive.Payloads["intentions/intentions.json"], &unmarked); err != nil {
+		t.Fatal(err)
+	}
+	unmarked.Items[0].ResumeSafety, unmarked.Items[0].ResumeReason = "", ""
+	unmarkedJSON, _ := json.Marshal(unmarked)
+	archive.Payloads["intentions/intentions.json"] = unmarkedJSON
+	intentionsSection := sectionByKind(archive.Index, SectionIntentions)
+	intentionsSection.Entries[0] = newArchiveEntry("intentions/intentions.json", unmarkedJSON)
+	archive = rewriteArchive(t, archive.Index, archive.Payloads)
 	section := sectionByKind(archive.Index, SectionMemories)
 	if section == nil || !section.Empty {
 		t.Fatalf("unsuccessful streamed record was published: %+v", section)
@@ -1015,6 +1069,22 @@ func (provider *outcomeImportProvider) Import(ctx context.Context, request memor
 		report.Outcomes = append(report.Outcomes, outcome)
 	}
 	report.Records, report.Bytes = bounded.Usage()
+	return report, nil
+}
+
+type transformingImportProvider struct{ memory.Provider }
+
+func (provider *transformingImportProvider) Import(ctx context.Context, request memory.ImportRequest, source memory.ImportSource) (memory.ImportReport, error) {
+	report, err := provider.Provider.Import(ctx, request, source)
+	if err != nil {
+		return report, err
+	}
+	for index := range report.Outcomes {
+		if report.Outcomes[index].Disposition == memory.ImportStored || report.Outcomes[index].Disposition == memory.ImportIdempotent {
+			report.Outcomes[index].Disposition = memory.ImportTransformed
+			report.Outcomes[index].Reason = "destination normalized potentially consequential content"
+		}
+	}
 	return report, nil
 }
 
