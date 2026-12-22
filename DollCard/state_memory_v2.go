@@ -67,7 +67,8 @@ type DollStateStore interface {
 type restoreCheckpointStore interface {
 	DollStateStore
 	BeginDollCardRestore(context.Context, *dollstate.DollState, string) (string, error)
-	CompleteDollCardRestore(context.Context, string, string, dollstate.Intentions, dollstate.Intentions) error
+	CompleteDollCardRestore(context.Context, string, string, dollstate.Intentions, dollstate.Intentions, []byte) error
+	LoadDollCardRestoreReport(context.Context, string, string) ([]byte, error)
 }
 
 type permissionIntentionInspector interface {
@@ -94,6 +95,12 @@ type StateMemoryRestoreReport struct {
 	Resumed          bool                      `json:"resumed,omitempty"`
 	AlreadyCompleted bool                      `json:"already_completed,omitempty"`
 	StateActivated   bool                      `json:"state_activated"`
+}
+
+type completedMemoryRestore struct {
+	Memory              memory.ImportReport    `json:"memory"`
+	CompatibilityMemory []memory.ImportOutcome `json:"compatibility_memory,omitempty"`
+	Limitations         []RestoreLimitation    `json:"limitations,omitempty"`
 }
 
 type identityState struct {
@@ -175,9 +182,11 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 	payloads := make(map[string][]byte)
 	sections := requiredEmptySections()
 	setSectionPayload(sections, SectionIdentity, map[string][]byte{"identity.json": mustJSON(identityState{StateVersion: portable.Version, Identity: portable.Identity})}, payloads)
-	setSectionPayload(sections, SectionSoul, map[string][]byte{
-		"soul.md": []byte(portable.Soul.Content), "soul/metadata.json": mustJSON(soulMetadata{Revision: portable.Soul.Revision}),
-	}, payloads)
+	if portable.Soul.Revision != 0 || portable.Soul.Content != "" {
+		setSectionPayload(sections, SectionSoul, map[string][]byte{
+			"soul.md": []byte(portable.Soul.Content), "soul/metadata.json": mustJSON(soulMetadata{Revision: portable.Soul.Revision}),
+		}, payloads)
+	}
 	if hasPortableSelf(portable.Self) {
 		setSectionPayload(sections, SectionSelf, map[string][]byte{
 			"self/self.md":       []byte(portable.Self.Content),
@@ -204,10 +213,6 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 	if len(portable.Goals.Items) > 0 {
 		setSectionPayload(sections, SectionGoals, map[string][]byte{"goals/goals.json": mustJSON(portable.Goals)}, payloads)
 	}
-	if len(portable.Intentions.Items) > 0 {
-		setSectionPayload(sections, SectionIntentions, map[string][]byte{"intentions/intentions.json": mustJSON(portable.Intentions)}, payloads)
-	}
-
 	memorySink := &archiveMemorySink{maxBytes: bounds.MemoryBytes, payloads: make(map[string][]byte)}
 	exportRequest := memory.ExportRequest{MaxRecords: bounds.MemoryRecords, MaxBytes: bounds.MemoryBytes}
 	boundedMemorySink, err := memory.NewBoundedExportSink(exportRequest, memorySink)
@@ -228,6 +233,12 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 		if len(report.Memory.Failures) == 0 {
 			report.Memory.Failures = append(report.Memory.Failures, memory.TransferFailure{Reason: exportErr.Error()})
 		}
+	}
+	if !report.Memory.Completed {
+		markPendingIntentionsForReview(&portable.Intentions, "source Memory export was incomplete; consequential continuation evidence may be absent", &report.UnsafeIntentions)
+	}
+	if len(portable.Intentions.Items) > 0 {
+		setSectionPayload(sections, SectionIntentions, map[string][]byte{"intentions/intentions.json": mustJSON(portable.Intentions)}, payloads)
 	}
 	memoryPayloads, err := memorySink.payloadSet()
 	if err != nil {
@@ -266,6 +277,27 @@ func EncodeStateMemoryV2(ctx context.Context, dollID string, store DollStateStor
 func hasPortableSelf(self dollstate.Self) bool {
 	return strings.TrimSpace(self.Content) != "" || self.RevisionID != "" || self.Revision != 0 ||
 		!self.CreatedAt.IsZero() || !self.UpdatedAt.IsZero() || self.DisplayName != "" || self.Pronouns != "" || self.Tagline != ""
+}
+
+func markPendingIntentionsForReview(intentions *dollstate.Intentions, reason string, unsafe *[]string) {
+	seen := make(map[string]bool, len(*unsafe))
+	for _, id := range *unsafe {
+		seen[id] = true
+	}
+	for index := range intentions.Items {
+		item := &intentions.Items[index]
+		if item.State != dollstate.IntentionStatePending {
+			continue
+		}
+		if item.ResumeSafety != dollstate.IntentionResumeRequiresReview {
+			item.ResumeSafety = dollstate.IntentionResumeRequiresReview
+			item.ResumeReason = reason
+		}
+		if !seen[item.ID] {
+			*unsafe = append(*unsafe, item.ID)
+			seen[item.ID] = true
+		}
+	}
 }
 
 func requiredEmptySections() []SectionIndex {
@@ -450,6 +482,17 @@ func RestoreStateMemoryV2(ctx context.Context, archive *Archive, store DollState
 	case "pending":
 		report.Resumed = true
 	case "completed":
+		persisted, loadErr := checkpoint.LoadDollCardRestoreReport(ctx, state.Identity.DollID, restoreID)
+		if loadErr != nil {
+			return report, loadErr
+		}
+		var completed completedMemoryRestore
+		if err = strictJSON(persisted, &completed); err != nil {
+			return report, err
+		}
+		report.Memory = completed.Memory
+		report.Compatibility.Memory = append(report.Compatibility.Memory, completed.CompatibilityMemory...)
+		report.Limitations = append([]RestoreLimitation(nil), completed.Limitations...)
 		report.AlreadyCompleted = true
 		report.StateActivated = true
 		return report, nil
@@ -465,11 +508,36 @@ func RestoreStateMemoryV2(ctx context.Context, archive *Archive, store DollState
 	if !importReport.Completed {
 		return report, fmt.Errorf("%w: destination Memory import incomplete", memory.ErrInvalidResult)
 	}
-	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, restoreID, staged.Intentions, state.Intentions); err != nil {
+	finalIntentions := state.Intentions
+	finalIntentions.Items = append([]dollstate.IntentionItem(nil), state.Intentions.Items...)
+	if memoryImportLacksEvidence(importReport) {
+		var newlyUnsafe []string
+		markPendingIntentionsForReview(&finalIntentions, "destination Memory import did not retain all consequential evidence", &newlyUnsafe)
+		for _, id := range newlyUnsafe {
+			report.Limitations = append(report.Limitations, RestoreLimitation{Kind: "intention", ID: id, Reason: "destination Memory import rejected or failed retained evidence"})
+		}
+	}
+	completedJSON, err := json.Marshal(completedMemoryRestore{Memory: report.Memory, CompatibilityMemory: report.Compatibility.Memory, Limitations: report.Limitations})
+	if err != nil {
+		return report, err
+	}
+	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, restoreID, staged.Intentions, finalIntentions, completedJSON); err != nil {
 		return report, err
 	}
 	report.StateActivated = true
 	return report, nil
+}
+
+func memoryImportLacksEvidence(report memory.ImportReport) bool {
+	if len(report.Failures) != 0 {
+		return true
+	}
+	for _, outcome := range report.Outcomes {
+		if outcome.Disposition == memory.ImportRejected {
+			return true
+		}
+	}
+	return false
 }
 
 func stateMemoryRestoreID(archive *Archive) (string, error) {
@@ -513,14 +581,18 @@ func decodeStateMemoryArchive(ctx context.Context, archive *Archive, bounds Stat
 	}
 	state.Version, state.Identity = identity.StateVersion, identity.Identity
 
-	if _, err := requireSectionEntries(archive, SectionSoul, "soul.md", "soul/metadata.json"); err != nil {
+	if soulSection := sectionByKind(archive.Index, SectionSoul); soulSection == nil {
 		return nil, nil, memory.ExportReport{}, nil, ErrInvalidArchive
+	} else if !soulSection.Empty {
+		if _, err := requireSectionEntries(archive, SectionSoul, "soul.md", "soul/metadata.json"); err != nil {
+			return nil, nil, memory.ExportReport{}, nil, ErrInvalidArchive
+		}
+		var soulMeta soulMetadata
+		if err := strictJSON(archive.Payloads["soul/metadata.json"], &soulMeta); err != nil {
+			return nil, nil, memory.ExportReport{}, nil, err
+		}
+		state.Soul = dollstate.Soul{Revision: soulMeta.Revision, Content: string(archive.Payloads["soul.md"])}
 	}
-	var soulMeta soulMetadata
-	if err := strictJSON(archive.Payloads["soul/metadata.json"], &soulMeta); err != nil {
-		return nil, nil, memory.ExportReport{}, nil, err
-	}
-	state.Soul = dollstate.Soul{Revision: soulMeta.Revision, Content: string(archive.Payloads["soul.md"])}
 
 	if section := sectionByKind(archive.Index, SectionSelf); section != nil && !section.Empty {
 		if _, err := requireSectionEntries(archive, SectionSelf, "self/self.md", "self/metadata.json"); err != nil {
@@ -655,7 +727,12 @@ func strictJSON(data []byte, value any) error {
 }
 
 func validatePortableState(state dollstate.DollState, bounds StateMemoryBounds) error {
-	if state.Version <= 0 || strings.TrimSpace(state.Identity.DollID) == "" || strings.TrimSpace(state.Identity.CanonicalName) == "" || state.Soul.Revision <= 0 || strings.TrimSpace(state.Soul.Content) == "" {
+	if state.Version <= 0 || strings.TrimSpace(state.Identity.DollID) == "" || strings.TrimSpace(state.Identity.CanonicalName) == "" {
+		return ErrInvalidArchive
+	}
+	emptySoul := state.Soul.Revision == 0 && state.Soul.Content == ""
+	activeSoul := state.Soul.Revision > 0 && strings.TrimSpace(state.Soul.Content) != ""
+	if !emptySoul && !activeSoul {
 		return ErrInvalidArchive
 	}
 	if strings.TrimSpace(state.Self.Content) != "" {

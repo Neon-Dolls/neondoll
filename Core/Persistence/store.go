@@ -139,6 +139,7 @@ func createSchema(db *sql.DB) error {
 		doll_id TEXT PRIMARY KEY,
 		restore_id TEXT NOT NULL,
 		status TEXT NOT NULL CHECK(status IN ('pending','completed')),
+		report_json TEXT NOT NULL DEFAULT '{}',
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL,
 		FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
@@ -171,6 +172,13 @@ func createSchema(db *sql.DB) error {
 			if _, err := db.Exec(c.alterSQL); err != nil {
 				return fmt.Errorf("migrate %s: %v", c.name, err)
 			}
+		}
+	}
+	if exists, err := columnExists(db, "dollcard_restores", "report_json"); err != nil {
+		return fmt.Errorf("columnExists(%q): %v", "report_json", err)
+	} else if !exists {
+		if _, err := db.Exec(`ALTER TABLE dollcard_restores ADD COLUMN report_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+			return fmt.Errorf("migrate report_json: %v", err)
 		}
 	}
 
@@ -873,7 +881,10 @@ func (s *store) BeginDollCardRestore(ctx context.Context, state *dollstate.DollS
 
 // CompleteDollCardRestore atomically activates the final Intention set only
 // after the external Memory Provider has completed its own import boundary.
-func (s *store) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions) error {
+func (s *store) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions, reportJSON []byte) error {
+	if len(reportJSON) == 0 || !json.Valid(reportJSON) {
+		return fmt.Errorf("%w: invalid DollCard restore report", ErrCannotSave)
+	}
 	stagedJSON, err := json.Marshal(staged)
 	if err != nil {
 		return fmt.Errorf("%w: staged intentions: %v", ErrCannotSave, err)
@@ -904,13 +915,27 @@ func (s *store) CompleteDollCardRestore(ctx context.Context, dollID, restoreID s
 	if rows, rowsErr := result.RowsAffected(); rowsErr != nil || rows != 1 {
 		return ErrRestoreConflict
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE dollcard_restores SET status='completed',updated_at=? WHERE doll_id=? AND restore_id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339Nano), dollID, restoreID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE dollcard_restores SET status='completed',report_json=?,updated_at=? WHERE doll_id=? AND restore_id=? AND status='pending'`, string(reportJSON), time.Now().UTC().Format(time.RFC3339Nano), dollID, restoreID); err != nil {
 		return fmt.Errorf("%w: complete DollCard checkpoint: %v", ErrCannotSave, err)
 	}
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("%w: commit DollCard completion: %v", ErrCannotSave, err)
 	}
 	return nil
+}
+
+func (s *store) LoadDollCardRestoreReport(ctx context.Context, dollID, restoreID string) ([]byte, error) {
+	var status, report string
+	if err := s.db.QueryRowContext(ctx, `SELECT status,report_json FROM dollcard_restores WHERE doll_id=? AND restore_id=?`, dollID, restoreID).Scan(&status, &report); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrRestoreConflict
+		}
+		return nil, fmt.Errorf("%w: load DollCard restore report: %v", ErrCannotDecode, err)
+	}
+	if status != "completed" || !json.Valid([]byte(report)) || report == "{}" {
+		return nil, ErrRestoreConflict
+	}
+	return []byte(report), nil
 }
 
 type encodedDollCardState struct {

@@ -72,13 +72,20 @@ Restore calls the destination Memory Provider's normal import contract. Its
 per-record retained, transformed, rejected, and failed outcomes are returned
 unchanged. A provider may therefore apply its own supported transformations;
 the card does not pretend that every source record was retained identically.
+Completed import outcomes and compatibility limitations are stored with the
+Core restore checkpoint. Reopening Core and reapplying the same card returns
+that durable report without calling the provider again or pretending rejected
+records were retained.
 Memory import is not transactionally coupled to Core's SQLite Doll-state
 commit because Memory Providers may be external systems. After complete
 validation, Core atomically creates a fresh Doll and a durable restore
 checkpoint, with all pending Intentions temporarily marked
 `requires_review`. It then imports Memory through the provider's transaction
 boundary. Only a completed import permits an atomic transition that publishes
-the card's final Intention safety state. A failed or interrupted import leaves
+the card's final Intention safety state. If the source export was incomplete,
+or the destination rejects or fails retained records, pending Intentions remain
+`requires_review` where consequential evidence cannot be established and the
+restore report identifies the limitation. A failed or interrupted import leaves
 the Doll staged and non-runnable. Reapplying the same card resumes import
 without replacing Core-owned state; a different card cannot claim or overwrite
 that Doll. Providers receive the same stable record identities on recovery and
@@ -101,3 +108,7 @@ If the source persistence boundary cannot inspect permission continuations,
 all pending Intentions are conservatively marked `requires_review`; absence of
 inspection is never interpreted as proof of safety. The source permission is
 never fabricated at the destination.
+
+Soul coverage is explicit even for the valid empty Soul produced by initial
+daemon state. Such a card uses an empty represented `soul` section and restores
+the zero Soul unchanged; export never manufactures Markdown or a revision.

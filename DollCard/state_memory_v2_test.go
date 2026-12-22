@@ -307,6 +307,7 @@ func TestStateMemoryV2IncompleteStreamExportIsRestorable(t *testing.T) {
 	}
 	defer store.Close()
 	state := minimalPortableState("partial-stream")
+	state.Intentions.Items = []dollstate.IntentionItem{{ID: "partial-work", Subject: "continue after evidence", WakeTime: time.Now().UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}
 	if err = store.SaveDoll(ctx, state); err != nil {
 		t.Fatal(err)
 	}
@@ -336,12 +337,24 @@ func TestStateMemoryV2IncompleteStreamExportIsRestorable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer destination.Close()
-	result, err := RestoreStateMemoryV2(ctx, archive, destination, &emptyMemoryProvider{}, bounds)
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "partial-destination-memory.sqlite"), DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationMemory.Close()
+	result, err := RestoreStateMemoryV2(ctx, archive, destination, destinationMemory, bounds)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.SourceMemory.Completed || !result.Memory.Completed || !result.StateActivated {
 		t.Fatalf("partial restore report = %+v", result)
+	}
+	restored, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview || !hasLimitation(result.Limitations, "intention", "partial-work") {
+		t.Fatalf("incomplete source activated Intention: state=%+v report=%+v", restored.Intentions.Items, result)
 	}
 }
 
@@ -409,6 +422,135 @@ func TestStateMemoryV2PreservesLegacySelfPresentationWithoutActiveRevision(t *te
 	}
 	if restored.Self.Content != "" || restored.Self.DisplayName != state.Self.DisplayName || restored.Self.Pronouns != state.Self.Pronouns || restored.Self.Tagline != state.Self.Tagline {
 		t.Fatalf("legacy Self presentation changed: %+v", restored.Self)
+	}
+}
+
+func TestStateMemoryV2RoundTripsProductionEmptySoul(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source, err := persistence.NewStore(filepath.Join(root, "empty-soul-source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	state := dollstate.NewDollState()
+	state.Identity = dollstate.Identity{DollID: "empty-soul", CanonicalName: "Daemon Doll"}
+	if err = source.SaveDoll(ctx, &state); err != nil {
+		t.Fatal(err)
+	}
+	sourceMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "empty-soul-memory.sqlite"), DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceMemory.Close()
+	var output bytes.Buffer
+	if _, err = EncodeStateMemoryV2(ctx, state.Identity.DollID, source, sourceMemory, &output, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	soul := sectionByKind(archive.Index, SectionSoul)
+	if soul == nil || !soul.Empty || !archive.Index.SectionRepresented(string(SectionSoul)) {
+		t.Fatalf("empty Soul coverage = %+v", soul)
+	}
+	destination, err := persistence.NewStore(filepath.Join(root, "empty-soul-destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "empty-soul-destination-memory.sqlite"), DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationMemory.Close()
+	if _, err = RestoreStateMemoryV2(ctx, archive, destination, destinationMemory, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Soul.Revision != 0 || restored.Soul.Content != "" {
+		t.Fatalf("empty Soul was invented: %+v", restored.Soul)
+	}
+}
+
+func TestStateMemoryV2RejectedMemoryKeepsIntentionsSafeAndOutcomesSurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source, err := persistence.NewStore(filepath.Join(root, "rejected-source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := minimalPortableState("rejected-memory")
+	state.Intentions.Items = []dollstate.IntentionItem{{ID: "evidence-work", Subject: "act from retained evidence", WakeTime: time.Now().UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}
+	if err = source.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0, 1, 2, 3}
+	size := int64(len(payload))
+	record := portableMemoryRecord("unsupported-image", time.Now().UTC(), memory.Content{MediaType: "image/png", Transport: memory.TransportStream, Size: &size})
+	provider := &fixedExportProvider{record: record, payload: payload}
+	var output bytes.Buffer
+	if _, err = EncodeStateMemoryV2(ctx, state.Identity.DollID, source, provider, &output, DefaultStateMemoryBounds()); err != nil {
+		t.Fatal(err)
+	}
+	if err = source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ReadArchiveBytes(output.Bytes(), DefaultImportBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationPath := filepath.Join(root, "rejected-destination.sqlite")
+	destination, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memoryPath := filepath.Join(root, "rejected-destination-memory.sqlite")
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: memoryPath, DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := RestoreStateMemoryV2(ctx, archive, destination, destinationMemory, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Memory.Outcomes) != 1 || first.Memory.Outcomes[0].Disposition != memory.ImportRejected || !hasLimitation(first.Limitations, "intention", "evidence-work") {
+		t.Fatalf("first rejected import report = %+v", first)
+	}
+	restored, err := destination.LoadDoll(ctx, state.Identity.DollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		t.Fatalf("rejected evidence activated Intention: %+v", restored.Intentions.Items[0])
+	}
+	if err = destinationMemory.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = destination.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	reopenedMemory, err := memorysqlite.Open(memorysqlite.Config{Path: memoryPath, DollID: state.Identity.DollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedMemory.Close()
+	second, err := RestoreStateMemoryV2(ctx, archive, reopened, reopenedMemory, DefaultStateMemoryBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.AlreadyCompleted || !reflect.DeepEqual(second.Memory, first.Memory) || !reflect.DeepEqual(second.Compatibility.Memory, first.Compatibility.Memory) || !reflect.DeepEqual(second.Limitations, first.Limitations) {
+		t.Fatalf("durable outcome mismatch:\nfirst=%+v\nsecond=%+v", first, second)
 	}
 }
 
@@ -694,7 +836,7 @@ func TestStateMemoryV2CompletionDoesNotOverwriteChangedIntentions(t *testing.T) 
 	if err = store.SaveDoll(ctx, changed); err != nil {
 		t.Fatal(err)
 	}
-	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, "restore-cas", staged, final); !errors.Is(err, persistence.ErrRestoreConflict) {
+	if err = checkpoint.CompleteDollCardRestore(ctx, state.Identity.DollID, "restore-cas", staged, final, []byte(`{"completed":true}`)); !errors.Is(err, persistence.ErrRestoreConflict) {
 		t.Fatalf("completion overwrite error = %v", err)
 	}
 	retained, err := store.LoadDoll(ctx, state.Identity.DollID)
@@ -802,6 +944,15 @@ func rewriteArchive(t *testing.T, index *IndexV2, payloads map[string][]byte) *A
 		t.Fatal(err)
 	}
 	return archive
+}
+
+func hasLimitation(limitations []RestoreLimitation, kind, id string) bool {
+	for _, limitation := range limitations {
+		if limitation.Kind == kind && limitation.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 type capturingMemorySink struct{ items []archivedMemory }
@@ -932,6 +1083,23 @@ type partialStreamExportProvider struct {
 	payload []byte
 }
 
+type fixedExportProvider struct {
+	emptyMemoryProvider
+	record  memory.Record
+	payload []byte
+}
+
+func (provider *fixedExportProvider) Export(ctx context.Context, _ memory.ExportRequest, sink memory.ExportSink) (memory.ExportReport, error) {
+	if err := sink.Put(ctx, memory.Transfer{Record: provider.record, Payload: memory.Reader(bytes.NewReader(provider.payload))}); err != nil {
+		return memory.ExportReport{}, err
+	}
+	envelope, err := memory.EncodeRecord(provider.record)
+	if err != nil {
+		return memory.ExportReport{}, err
+	}
+	return memory.ExportReport{Completed: true, Records: 1, Bytes: uint64(len(envelope) + len(provider.payload))}, nil
+}
+
 func (provider *partialStreamExportProvider) Export(ctx context.Context, request memory.ExportRequest, sink memory.ExportSink) (memory.ExportReport, error) {
 	err := sink.Put(ctx, memory.Transfer{Record: provider.record, Payload: memory.Reader(bytes.NewReader(provider.payload))})
 	return memory.ExportReport{Completed: false, Records: 1, Bytes: request.MaxBytes, Failures: []memory.TransferFailure{{Reference: provider.record.Reference(), Reason: memory.ErrTransferLimit.Error()}}}, err
@@ -987,10 +1155,14 @@ func (store *failCompleteStore) BeginDollCardRestore(ctx context.Context, state 
 	return store.checkpoint.BeginDollCardRestore(ctx, state, restoreID)
 }
 
-func (store *failCompleteStore) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions) error {
+func (store *failCompleteStore) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions, report []byte) error {
 	if store.failNext {
 		store.failNext = false
 		return errors.New("injected completion interruption")
 	}
-	return store.checkpoint.CompleteDollCardRestore(ctx, dollID, restoreID, staged, final)
+	return store.checkpoint.CompleteDollCardRestore(ctx, dollID, restoreID, staged, final, report)
+}
+
+func (store *failCompleteStore) LoadDollCardRestoreReport(ctx context.Context, dollID, restoreID string) ([]byte, error) {
+	return store.checkpoint.LoadDollCardRestoreReport(ctx, dollID, restoreID)
 }
