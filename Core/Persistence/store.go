@@ -19,11 +19,12 @@ import (
 
 // Common errors returned by Store operations.
 var (
-	ErrDollNotFound  = errors.New("persistence: doll not found")
-	ErrInvalidDollID = errors.New("persistence: invalid doll ID")
-	ErrCannotOpen    = errors.New("persistence: cannot open database")
-	ErrCannotSave    = errors.New("persistence: cannot save doll")
-	ErrCannotDecode  = errors.New("persistence: cannot decode stored state")
+	ErrDollNotFound    = errors.New("persistence: doll not found")
+	ErrInvalidDollID   = errors.New("persistence: invalid doll ID")
+	ErrCannotOpen      = errors.New("persistence: cannot open database")
+	ErrCannotSave      = errors.New("persistence: cannot save doll")
+	ErrCannotDecode    = errors.New("persistence: cannot decode stored state")
+	ErrRestoreConflict = errors.New("persistence: DollCard restore conflicts with existing state")
 )
 
 // Store is the public interface for Doll persistence.
@@ -55,6 +56,7 @@ func NewStore(dbPath string) (Store, error) {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA foreign_keys=ON",
+		"PRAGMA busy_timeout=5000",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -132,6 +134,15 @@ func createSchema(db *sql.DB) error {
 		timestamp      TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (doll_id, seq),
 		FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
+	);
+	CREATE TABLE IF NOT EXISTS dollcard_restores (
+		doll_id TEXT PRIMARY KEY,
+		restore_id TEXT NOT NULL,
+		status TEXT NOT NULL CHECK(status IN ('pending','completed')),
+		report_json TEXT NOT NULL DEFAULT '{}',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		FOREIGN KEY (doll_id) REFERENCES dolls(doll_id)
 	);`
 	if _, err := db.Exec(schema); err != nil {
 		return err
@@ -149,6 +160,8 @@ func createSchema(db *sql.DB) error {
 		{"goals_json", "ALTER TABLE dolls ADD COLUMN goals_json TEXT NOT NULL DEFAULT '[]'"},
 		{"intentions_json", "ALTER TABLE dolls ADD COLUMN intentions_json TEXT NOT NULL DEFAULT '[]'"},
 		{"self_json", "ALTER TABLE dolls ADD COLUMN self_json TEXT NOT NULL DEFAULT '{}'"},
+		{"avatar_json", "ALTER TABLE dolls ADD COLUMN avatar_json TEXT NOT NULL DEFAULT '{}'"},
+		{"preferences_json", "ALTER TABLE dolls ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}'"},
 	}
 	for _, c := range cols {
 		exists, err := columnExists(db, "dolls", c.name)
@@ -159,6 +172,13 @@ func createSchema(db *sql.DB) error {
 			if _, err := db.Exec(c.alterSQL); err != nil {
 				return fmt.Errorf("migrate %s: %v", c.name, err)
 			}
+		}
+	}
+	if exists, err := columnExists(db, "dollcard_restores", "report_json"); err != nil {
+		return fmt.Errorf("columnExists(%q): %v", "report_json", err)
+	} else if !exists {
+		if _, err := db.Exec(`ALTER TABLE dollcard_restores ADD COLUMN report_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+			return fmt.Errorf("migrate report_json: %v", err)
 		}
 	}
 
@@ -662,6 +682,14 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if err != nil {
 		return fmt.Errorf("%w: self: %v", ErrCannotSave, err)
 	}
+	avatarJSON, err := json.Marshal(state.Avatar)
+	if err != nil {
+		return fmt.Errorf("%w: avatar: %v", ErrCannotSave, err)
+	}
+	preferencesJSON, err := json.Marshal(state.Preferences)
+	if err != nil {
+		return fmt.Errorf("%w: preferences: %v", ErrCannotSave, err)
+	}
 
 	// Marshal Drives and Goals for JSON columns.
 	// We track whether each was explicitly provided (non-nil Items) so we can
@@ -669,7 +697,14 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	var (
 		drivesJSON, goalsJSON, intentionsJSON []byte
 		hasDrives, hasGoals, hasIntentions    bool
+		hasAvatar, hasPreferences             bool
 	)
+	if state.Avatar.Assets != nil {
+		hasAvatar = true
+	}
+	if state.Preferences.Values != nil {
+		hasPreferences = true
+	}
 	if state.Drives.Items != nil {
 		drivesJSON, err = json.Marshal(state.Drives)
 		if err != nil {
@@ -703,11 +738,11 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	// Determine the final JSON values for drives_json and goals_json columns.
 	// If the caller provided non-nil Items we use the marshaled value;
 	// otherwise we read the existing column to preserve it (nil-preserve semantic).
-	var drivesStr, goalsStr, intentionsStr string
+	var drivesStr, goalsStr, intentionsStr, avatarStr, preferencesStr string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT drives_json, goals_json, intentions_json FROM dolls WHERE doll_id = ?`,
+		`SELECT drives_json, goals_json, intentions_json, avatar_json, preferences_json FROM dolls WHERE doll_id = ?`,
 		state.Identity.DollID,
-	).Scan(&drivesStr, &goalsStr, &intentionsStr); err != nil {
+	).Scan(&drivesStr, &goalsStr, &intentionsStr, &avatarStr, &preferencesStr); err != nil {
 		if err != sql.ErrNoRows {
 			return fmt.Errorf("%w: read existing drives/goals/intentions: %v", ErrCannotSave, err)
 		}
@@ -715,6 +750,8 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 		drivesStr = "[]"
 		goalsStr = "[]"
 		intentionsStr = "[]"
+		avatarStr = "{}"
+		preferencesStr = "{}"
 	}
 	if hasDrives {
 		drivesStr = string(drivesJSON)
@@ -725,22 +762,30 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if hasIntentions {
 		intentionsStr = string(intentionsJSON)
 	}
+	if hasAvatar {
+		avatarStr = string(avatarJSON)
+	}
+	if hasPreferences {
+		preferencesStr = string(preferencesJSON)
+	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(doll_id) DO UPDATE SET
 			version=excluded.version,
 			identity_json=excluded.identity_json,
 			soul_json=excluded.soul_json,
 			provenance_json=excluded.provenance_json,
+			avatar_json=excluded.avatar_json,
+			preferences_json=excluded.preferences_json,
 			drives_json=excluded.drives_json,
 			goals_json=excluded.goals_json,
 			intentions_json=excluded.intentions_json,
 			updated_at=excluded.updated_at`,
 		state.Identity.DollID, state.Version,
 		string(identityJSON), string(soulJSON), string(provenanceJSON), string(selfJSON),
-		drivesStr, goalsStr, intentionsStr,
+		avatarStr, preferencesStr, drivesStr, goalsStr, intentionsStr,
 		now, now,
 	)
 	if err != nil {
@@ -769,6 +814,147 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	return tx.Commit()
 }
 
+// BeginDollCardRestore atomically publishes a fresh Doll in a non-runnable
+// restore stage. Repeating the same restore is resumable; a different card or
+// pre-existing Doll is a conflict and is never overwritten.
+func (s *store) BeginDollCardRestore(ctx context.Context, state *dollstate.DollState, restoreID string) (string, error) {
+	if state == nil || state.Identity.DollID == "" || restoreID == "" {
+		return "", ErrInvalidDollID
+	}
+	encoded, err := encodeDollCardRestoreState(state)
+	if err != nil {
+		return "", err
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%w: acquire DollCard restore writer: %v", ErrCannotSave, err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, `PRAGMA busy_timeout=5000`); err != nil {
+		return "", fmt.Errorf("%w: configure DollCard restore writer: %v", ErrCannotSave, err)
+	}
+	if _, err = conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return "", fmt.Errorf("%w: begin DollCard restore: %v", ErrCannotSave, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+	var existingID, status string
+	lookupErr := conn.QueryRowContext(ctx, `SELECT restore_id,status FROM dollcard_restores WHERE doll_id=?`, state.Identity.DollID).Scan(&existingID, &status)
+	if lookupErr == nil {
+		if existingID != restoreID {
+			return "", ErrRestoreConflict
+		}
+		return status, nil
+	}
+	if !errors.Is(lookupErr, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: inspect DollCard restore: %v", ErrCannotSave, lookupErr)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := conn.ExecContext(ctx, `INSERT INTO dolls
+		(doll_id,version,identity_json,soul_json,provenance_json,self_json,avatar_json,preferences_json,drives_json,goals_json,intentions_json,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(doll_id) DO NOTHING`,
+		state.Identity.DollID, state.Version, encoded.identity, encoded.soul, encoded.provenance, encoded.self,
+		encoded.avatar, encoded.preferences, encoded.drives, encoded.goals, encoded.intentions, now, now)
+	if err != nil {
+		return "", fmt.Errorf("%w: create DollCard Doll: %v", ErrCannotSave, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("%w: inspect DollCard create: %v", ErrCannotSave, err)
+	}
+	if rows != 1 {
+		return "", ErrRestoreConflict
+	}
+	if _, err = conn.ExecContext(ctx, `INSERT INTO dollcard_restores(doll_id,restore_id,status,created_at,updated_at) VALUES(?,?,'pending',?,?)`, state.Identity.DollID, restoreID, now, now); err != nil {
+		return "", fmt.Errorf("%w: checkpoint DollCard restore: %v", ErrCannotSave, err)
+	}
+	if _, err = conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return "", fmt.Errorf("%w: commit DollCard restore: %v", ErrCannotSave, err)
+	}
+	committed = true
+	return "created", nil
+}
+
+// CompleteDollCardRestore atomically activates the final Intention set only
+// after the external Memory Provider has completed its own import boundary.
+func (s *store) CompleteDollCardRestore(ctx context.Context, dollID, restoreID string, staged, final dollstate.Intentions, reportJSON []byte) error {
+	if len(reportJSON) == 0 || !json.Valid(reportJSON) {
+		return fmt.Errorf("%w: invalid DollCard restore report", ErrCannotSave)
+	}
+	stagedJSON, err := json.Marshal(staged)
+	if err != nil {
+		return fmt.Errorf("%w: staged intentions: %v", ErrCannotSave, err)
+	}
+	intentionsJSON, err := json.Marshal(final)
+	if err != nil {
+		return fmt.Errorf("%w: intentions: %v", ErrCannotSave, err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin DollCard completion: %v", ErrCannotSave, err)
+	}
+	defer tx.Rollback()
+	var status string
+	if err = tx.QueryRowContext(ctx, `SELECT status FROM dollcard_restores WHERE doll_id=? AND restore_id=?`, dollID, restoreID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrRestoreConflict
+		}
+		return fmt.Errorf("%w: read DollCard checkpoint: %v", ErrCannotSave, err)
+	}
+	if status == "completed" {
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE dolls SET intentions_json=?,updated_at=? WHERE doll_id=? AND intentions_json=?`, string(intentionsJSON), time.Now().UTC().Format(time.RFC3339Nano), dollID, string(stagedJSON))
+	if err != nil {
+		return fmt.Errorf("%w: activate restored intentions: %v", ErrCannotSave, err)
+	}
+	if rows, rowsErr := result.RowsAffected(); rowsErr != nil || rows != 1 {
+		return ErrRestoreConflict
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE dollcard_restores SET status='completed',report_json=?,updated_at=? WHERE doll_id=? AND restore_id=? AND status='pending'`, string(reportJSON), time.Now().UTC().Format(time.RFC3339Nano), dollID, restoreID); err != nil {
+		return fmt.Errorf("%w: complete DollCard checkpoint: %v", ErrCannotSave, err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit DollCard completion: %v", ErrCannotSave, err)
+	}
+	return nil
+}
+
+func (s *store) LoadDollCardRestoreReport(ctx context.Context, dollID, restoreID string) ([]byte, error) {
+	var status, report string
+	if err := s.db.QueryRowContext(ctx, `SELECT status,report_json FROM dollcard_restores WHERE doll_id=? AND restore_id=?`, dollID, restoreID).Scan(&status, &report); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrRestoreConflict
+		}
+		return nil, fmt.Errorf("%w: load DollCard restore report: %v", ErrCannotDecode, err)
+	}
+	if status != "completed" || !json.Valid([]byte(report)) || report == "{}" {
+		return nil, ErrRestoreConflict
+	}
+	return []byte(report), nil
+}
+
+type encodedDollCardState struct {
+	identity, soul, provenance, self, avatar, preferences, drives, goals, intentions string
+}
+
+func encodeDollCardRestoreState(state *dollstate.DollState) (encodedDollCardState, error) {
+	values := []any{state.Identity, state.Soul, state.Provenance, state.Self, state.Avatar, state.Preferences, state.Drives, state.Goals, state.Intentions}
+	encoded := make([]string, len(values))
+	for index, value := range values {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return encodedDollCardState{}, fmt.Errorf("%w: DollCard state: %v", ErrCannotSave, err)
+		}
+		encoded[index] = string(data)
+	}
+	return encodedDollCardState{identity: encoded[0], soul: encoded[1], provenance: encoded[2], self: encoded[3], avatar: encoded[4], preferences: encoded[5], drives: encoded[6], goals: encoded[7], intentions: encoded[8]}, nil
+}
+
 // LoadDoll retrieves a Doll's state by its stable DollID.
 func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollState, error) {
 	if dollID == "" {
@@ -778,14 +964,14 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	var (
 		version                                int
 		identityJSON, soulJSON, provenanceJSON string
-		selfJSON                               string
+		selfJSON, avatarJSON, preferencesJSON  string
 		drivesJSON, goalsJSON                  string
 		intentionsJSON                         string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT version, identity_json, soul_json, provenance_json, self_json, drives_json, goals_json, intentions_json
+		`SELECT version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json
 		 FROM dolls WHERE doll_id = ?`, dollID,
-	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
+	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &avatarJSON, &preferencesJSON, &drivesJSON, &goalsJSON, &intentionsJSON)
 	if err == sql.ErrNoRows {
 		return nil, ErrDollNotFound
 	}
@@ -812,6 +998,16 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	if selfJSON != "{}" {
 		if err := json.Unmarshal([]byte(selfJSON), &state.Self); err != nil {
 			return nil, fmt.Errorf("%w: self: %v", ErrCannotDecode, err)
+		}
+	}
+	if avatarJSON != "{}" {
+		if err := json.Unmarshal([]byte(avatarJSON), &state.Avatar); err != nil {
+			return nil, fmt.Errorf("%w: avatar: %v", ErrCannotDecode, err)
+		}
+	}
+	if preferencesJSON != "{}" {
+		if err := json.Unmarshal([]byte(preferencesJSON), &state.Preferences); err != nil {
+			return nil, fmt.Errorf("%w: preferences: %v", ErrCannotDecode, err)
 		}
 	}
 

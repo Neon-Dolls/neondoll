@@ -141,8 +141,16 @@ The M10.1 Skill exporter writes every required section and persists partial
 coverage with only `skills` represented. Reopening the ZIP therefore reports
 identity, Soul, Self, Avatar, Preferences, Secrets, Memories, Peers,
 authority, Drives, Goals, Intentions, extensions, and legacy sections as
-`unrepresented`; the Go return report is only a convenience. Live Peer,
-authority, and Memory migration is reserved for later slices.
+`unrepresented`; the Go return report is only a convenience. Live Peer and
+authority migration remains reserved for later slices; retained Memory is
+covered by the separate M10.2 exporter below.
+
+M10.2 adds a separate partial exporter for `identity`, `soul`, `self`,
+`avatar`, `preferences`, `memories`, `drives`, `goals`, and `intentions`.
+Its state, retained-Memory transport, and safe Intention continuation rules are
+documented in `docs/core6-dollcard-state-memory.md`. It does not change the
+M10.1 Skill archive or treat an unrepresented Skill section as an empty
+catalog.
 
 The index contains Doll-owned state only. Provider endpoints, local paths,
 extension installations, host credentials, runtime caches, and other

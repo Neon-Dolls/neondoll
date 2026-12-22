@@ -461,6 +461,14 @@ type BoundedImportSource struct {
 	source ImportSource
 }
 
+// remainingImportSource lets a bounded wrapper distinguish an exact record
+// boundary from overflow without consuming a record past the configured
+// limit. Sources with an in-memory or indexed transfer set should implement
+// it; streaming sources retain the conservative ErrTransferLimit behavior.
+type remainingImportSource interface {
+	RemainingTransfers() uint64
+}
+
 func NewBoundedImportSource(request ImportRequest, source ImportSource) (*BoundedImportSource, error) {
 	budget, err := NewTransferBudget(request.MaxRecords, request.MaxBytes)
 	if err != nil {
@@ -478,6 +486,9 @@ func (s *BoundedImportSource) Next(ctx context.Context) (Transfer, error) {
 	// ImportSource is a sequential pull contract. Check the record bound before
 	// advancing it so a rejected request cannot consume an upstream record.
 	if !s.budget.hasRecordCapacity() {
+		if remaining, ok := s.source.(remainingImportSource); ok && remaining.RemainingTransfers() == 0 {
+			return Transfer{}, io.EOF
+		}
 		return Transfer{}, ErrTransferLimit
 	}
 	transfer, err := s.source.Next(ctx)
