@@ -109,7 +109,109 @@ func (s *store) ExportPortablePeerAuthorityState(ctx context.Context, dollID str
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		err = e
 	}
+	if err == nil {
+		err = s.mergeQuarantinedPortableState(ctx, dollID, &out)
+	}
 	return out, err
+}
+
+// PendingAuthorityVerification reports only unresolved, exact-scope imported
+// prohibitions. Imported allowances never become authority, and imported
+// revocations cannot lift a prohibition until destination verification has
+// established the provenance of both records.
+func (s *store) PendingAuthorityVerification(ctx context.Context, dollID string, subject peer.AuthoritySubject, action peer.ActionScope, at time.Time) ([]string, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return pendingAuthorityVerificationConn(ctx, conn, dollID, subject, action, at)
+}
+
+type authorityVerificationQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func pendingAuthorityVerificationConn(ctx context.Context, q authorityVerificationQuerier, dollID string, subject peer.AuthoritySubject, action peer.ActionScope, at time.Time) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT record_json FROM dollcard_unverified_records WHERE doll_id=? AND kind='authority' ORDER BY record_id`, dollID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var data []byte
+		var decision peer.AuthorityDecision
+		if err = rows.Scan(&data); err != nil || json.Unmarshal(data, &decision) != nil {
+			return nil, peer.ErrInvalidDecision
+		}
+		if decision.Effect != peer.EffectProhibit || decision.Subject != subject || decision.Action != action || decision.IssuedAt.After(at) || (decision.ExpiresAt != nil && !decision.ExpiresAt.After(at)) {
+			continue
+		}
+		ids = append(ids, decision.DecisionID)
+	}
+	return ids, rows.Err()
+}
+
+func (s *store) mergeQuarantinedPortableState(ctx context.Context, dollID string, out *PortablePeerAuthorityState) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT kind,record_json FROM dollcard_unverified_records WHERE doll_id=? ORDER BY kind,record_id`, dollID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var data []byte
+		if err = rows.Scan(&kind, &data); err != nil {
+			return err
+		}
+		switch kind {
+		case "binding":
+			var v peer.Binding
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.Bindings = append(out.Bindings, v)
+			}
+		case "evidence":
+			var v peer.TransportEvidence
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.Evidence = append(out.Evidence, v)
+			}
+		case "credential":
+			var v PortableCredential
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.Credentials = append(out.Credentials, v)
+			}
+		case "authority":
+			var v peer.AuthorityDecision
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.AuthorityDecisions = append(out.AuthorityDecisions, v)
+			}
+		case "delegation":
+			var v peer.DelegationEvent
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.DelegationEvents = append(out.DelegationEvents, v)
+			}
+		case "consumption":
+			var v peer.ApprovalConsumption
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.ApprovalConsumptions = append(out.ApprovalConsumptions, v)
+			}
+		case "legacy_owner":
+			var v dollstate.Provenance
+			if err = json.Unmarshal(data, &v); err == nil {
+				out.LegacyOwner = append(out.LegacyOwner, v)
+			}
+		case "legacy_auth":
+			if err = json.Unmarshal(data, &out.LegacyAuth); err == nil {
+			}
+		default:
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("decode quarantined %s: %w", kind, err)
+		}
+	}
+	return rows.Err()
 }
 
 func (s *store) ListApprovalConsumptions(ctx context.Context, dollID string) ([]peer.ApprovalConsumption, error) {
@@ -159,7 +261,11 @@ func (s *store) ImportPortablePeerAuthorityState(ctx context.Context, dollID, im
 	if json.Unmarshal(existingSecrets, &current) != nil {
 		return ErrCannotDecode
 	}
-	if len(current.Items) != 0 && len(in.Secrets.Items) != 0 {
+	// Secrets use replace-only-on-empty semantics. An empty incoming section is
+	// explicit state, not permission to erase destination knowledge. Identical
+	// non-empty state is accepted for idempotent composition; every other
+	// non-empty destination is a conflict.
+	if len(current.Items) != 0 && (len(in.Secrets.Items) == 0 || !samePortableSecrets(current, in.Secrets)) {
 		return ErrRestoreConflict
 	}
 	for _, id := range in.Identities {
@@ -211,9 +317,11 @@ func (s *store) ImportPortablePeerAuthorityState(ctx context.Context, dollID, im
 			return err
 		}
 	}
-	secrets, _ := json.Marshal(in.Secrets)
-	if _, err = w.conn.ExecContext(ctx, `UPDATE dolls SET secrets_json=? WHERE doll_id=?`, secrets, dollID); err != nil {
-		return err
+	if len(current.Items) == 0 {
+		secrets, _ := json.Marshal(in.Secrets)
+		if _, err = w.conn.ExecContext(ctx, `UPDATE dolls SET secrets_json=? WHERE doll_id=?`, secrets, dollID); err != nil {
+			return err
+		}
 	}
 	if !in.AuthorityHighWater.IsZero() {
 		if _, err = w.conn.ExecContext(ctx, `INSERT INTO peer_authority_clock(doll_id,high_water_at) VALUES(?,?)`, dollID, in.AuthorityHighWater.UTC().Format(time.RFC3339Nano)); err != nil {
@@ -272,4 +380,20 @@ func (s *store) ImportPortablePeerAuthorityState(ctx context.Context, dollID, im
 		return err
 	}
 	return w.commit(ctx)
+}
+
+func samePortableSecrets(left, right dollstate.Secrets) bool {
+	if len(left.Items) != len(right.Items) {
+		return false
+	}
+	items := make(map[string]dollstate.SecretItem, len(left.Items))
+	for _, item := range left.Items {
+		items[item.Key] = item
+	}
+	for _, item := range right.Items {
+		if existing, ok := items[item.Key]; !ok || existing != item {
+			return false
+		}
+	}
+	return true
 }

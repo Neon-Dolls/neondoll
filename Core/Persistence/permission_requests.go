@@ -219,6 +219,13 @@ func (s *store) CommitPermissionContinuationDispatch(ctx context.Context, id per
 	if err != nil {
 		return nil, err
 	}
+	pending, err := pendingAuthorityVerificationConn(ctx, w.conn, request.DollID, query.Subject, query.Action, effective)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) > 0 {
+		return nil, fmt.Errorf("%w: imported prohibition requires verification", permissionrequest.ErrUnauthorized)
+	}
 	if current.Effect == peer.EffectiveProhibit {
 		return nil, fmt.Errorf("%w: action prohibited by %s", permissionrequest.ErrUnauthorized, current.BasisDecisionID)
 	}
@@ -338,6 +345,13 @@ func (s *store) CommitReusablePermissionContinuationDispatch(ctx context.Context
 	authority, err := peer.ReconcileAuthority(decisions, delegations, consumptions, peer.AuthorityQuery{Subject: peer.AuthoritySubject{DollID: request.DollID}, Action: scope, RequireExplicitApproval: true, At: effective})
 	if err != nil {
 		return err
+	}
+	pending, err := pendingAuthorityVerificationConn(ctx, w.conn, request.DollID, peer.AuthoritySubject{DollID: request.DollID}, scope, effective)
+	if err != nil {
+		return err
+	}
+	if len(pending) > 0 {
+		return permissionrequest.ErrUnauthorized
 	}
 	if authority.Effect != peer.EffectiveAllow || authority.DefaultAutonomy {
 		// Persist the final observation even on rejection. Otherwise a later
