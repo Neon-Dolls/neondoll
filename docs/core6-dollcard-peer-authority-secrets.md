@@ -35,6 +35,15 @@ delegations, revocations, consumptions, and legacy Owner/Auth evidence. Thus an
 A → B → C migration retains the unresolved material without activating it on B
 or C.
 
+Quarantine is serialized separately from live destination observations. When a
+stable record identity collides—most notably the deterministic Gateway evidence
+ID for the same account—export emits one quarantined record identity containing
+the distinct historical representations. It does not duplicate that identity
+in the canonical live array. This rule also covers binding, credential,
+authority-decision, delegation-event, and approval-consumption IDs. A later
+destination retains every representation as provenance, but none becomes
+trusted merely because an intermediate Core observed a same-ID live record.
+
 Doll-owned `Secrets` are portable knowledge and are restored as canonical Doll
 state only when the destination Secrets section is empty. An explicitly empty
 incoming section never erases existing destination Secrets. A non-empty

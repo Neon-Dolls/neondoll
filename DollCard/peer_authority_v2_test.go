@@ -3,6 +3,7 @@ package dollcard
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -157,7 +158,7 @@ func TestPeerAuthorityV2QuarantineReexportsAndBlocksExactPendingProhibition(t *t
 	primary := peer.ID("31111111-1111-4111-8111-111111111111")
 	ordinary := peer.ID("32222222-2222-4222-8222-222222222222")
 	action := peer.ActionScope{Capability: "core.communication", Operation: "send_text", Resource: string(ordinary)}
-	evidence := peer.TransportEvidence{EvidenceID: "chain-evidence", GatewayInstance: "gateway-a", Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: peer.EvidenceMethodGatewayAccount, AuthenticatedAt: now}
+	evidence := peer.TransportEvidence{EvidenceID: peer.GatewayEvidenceID("gateway-a", "telegram", "42"), GatewayInstance: "gateway-a", Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: peer.EvidenceMethodGatewayAccount, AuthenticatedAt: now}
 	binding := peer.Binding{SchemaVersion: 1, BindingID: "chain-binding", PeerID: primary, Claim: peer.Claim{Namespace: "telegram", Subject: "42", DisplayName: "Ada"}, Evidence: evidence, Verification: peer.Verification{Method: peer.VerificationMethodRecognition, Scope: []string{peer.ScopeConversation}, Assurance: peer.AssuranceAccount, VerifiedAt: now, Provenance: "source"}}
 	establish := peer.PrimaryEvent{SchemaVersion: 1, EventID: "chain-primary", Type: peer.PrimaryEstablish, At: now, TieBreaker: "a", ActorKind: peer.ActorPeer, ActorPeerID: primary, PeerID: primary, Assurance: peer.AssuranceReverified, Provenance: "source"}
 	prohibit := peer.AuthorityDecision{SchemaVersion: 1, DecisionID: "pending-prohibit", IssuerPeerID: primary, IssuerRoleAtIssue: peer.IssuerPrimaryPeer, Subject: peer.AuthoritySubject{DollID: dollID}, Action: action, Effect: peer.EffectProhibit, IssuedAt: now.Add(time.Minute), TieBreaker: "a", Provenance: "source", Assurance: peer.AssuranceReverified}
@@ -179,6 +180,20 @@ func TestPeerAuthorityV2QuarantineReexportsAndBlocksExactPendingProhibition(t *t
 	defer closeB()
 	if _, err := RestorePeerAuthorityV2(ctx, archiveA, storeB); err != nil {
 		t.Fatal(err)
+	}
+	// B observes the same deterministic Gateway evidence identity through its
+	// own trusted ingress. The fresh local observation must not overwrite or be
+	// confused with A's quarantined evidence.
+	observer, err := peer.NewService(storeB.(peer.Store), dollID, peer.WithClock(func() time.Time { return now.Add(30 * time.Minute) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := observer.ObserveGateway(ctx, "gateway-a", "telegram", "42", now.Add(30*time.Minute))
+	if err != nil || fresh.EvidenceID != evidence.EvidenceID {
+		t.Fatalf("fresh evidence=%+v err=%v", fresh, err)
+	}
+	if resolution, resolveErr := observer.ResolveEvidenceID(ctx, fresh.EvidenceID); resolveErr != nil || resolution.Status != peer.ResolutionUnknown {
+		t.Fatalf("imported binding was trusted by fresh evidence: %+v err=%v", resolution, resolveErr)
 	}
 
 	service, err := peer.NewService(storeB.(peer.Store), dollID, peer.WithClock(func() time.Time { return now.Add(3 * time.Hour) }))
@@ -204,14 +219,41 @@ func TestPeerAuthorityV2QuarantineReexportsAndBlocksExactPendingProhibition(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(exported.Bindings) != 1 || len(exported.Evidence) != 1 || len(exported.Credentials) != 1 || len(exported.AuthorityDecisions) != 4 || len(exported.DelegationEvents) != 2 || len(exported.ApprovalConsumptions) != 1 || len(exported.LegacyOwner) != 1 || exported.LegacyAuth.Token != "legacy" {
+	if len(exported.Bindings) != 0 || len(exported.Evidence) != 0 || len(exported.Credentials) != 0 || len(exported.AuthorityDecisions) != 0 || len(exported.DelegationEvents) != 0 || len(exported.ApprovalConsumptions) != 0 || len(exported.Quarantined) != 10 || len(exported.LegacyOwner) != 1 || exported.LegacyAuth.Token != "legacy" {
 		t.Fatalf("A-B-C quarantine loss: %+v", exported)
+	}
+	evidenceRecord := quarantinedRecord(t, exported, "evidence", evidence.EvidenceID)
+	if len(evidenceRecord.Versions) != 2 {
+		t.Fatalf("evidence provenance versions=%d", len(evidenceRecord.Versions))
+	}
+	var first, second peer.TransportEvidence
+	if json.Unmarshal(evidenceRecord.Versions[0], &first) != nil || json.Unmarshal(evidenceRecord.Versions[1], &second) != nil {
+		t.Fatal("decode evidence versions")
+	}
+	if first.AuthenticatedAt.Equal(second.AuthenticatedAt) || first.EvidenceID != second.EvidenceID {
+		t.Fatalf("evidence provenance not preserved: %+v %+v", first, second)
+	}
+	if live, listErr := storeC.(interface {
+		ListPeerEvidence(context.Context, string) ([]peer.TransportEvidence, error)
+	}).ListPeerEvidence(ctx, dollID); listErr != nil || len(live) != 0 {
+		t.Fatalf("C trusted migrated evidence: %+v err=%v", live, listErr)
 	}
 	service, _ = peer.NewService(storeC.(peer.Store), dollID, peer.WithClock(func() time.Time { return now.Add(3 * time.Hour) }))
 	result, err = service.ReconcileCurrent(ctx, peer.AuthorityQuery{Action: action})
 	if err != nil || result.Effect != peer.EffectivePendingVerification {
 		t.Fatalf("restart pending=%+v err=%v", result, err)
 	}
+}
+
+func quarantinedRecord(t *testing.T, state persistence.PortablePeerAuthorityState, kind, id string) persistence.PortableQuarantinedRecord {
+	t.Helper()
+	for _, record := range state.Quarantined {
+		if record.Kind == kind && record.RecordID == id {
+			return record
+		}
+	}
+	t.Fatalf("missing quarantined record %s/%s", kind, id)
+	return persistence.PortableQuarantinedRecord{}
 }
 
 func TestPeerAuthorityV2EmptyIncomingSecretsCannotEraseDestination(t *testing.T) {

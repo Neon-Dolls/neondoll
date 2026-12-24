@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -32,20 +33,30 @@ type PortableCredential struct {
 	RevokedAt    *time.Time            `json:"revoked_at,omitempty"`
 }
 
+// PortableQuarantinedRecord preserves one unresolved portable identity and
+// every distinct representation observed across migrations. Versions remain
+// opaque to live identity and authority tables until destination verification.
+type PortableQuarantinedRecord struct {
+	Kind     string            `json:"kind"`
+	RecordID string            `json:"record_id"`
+	Versions []json.RawMessage `json:"versions"`
+}
+
 type PortablePeerAuthorityState struct {
-	Identities           []peer.Identity            `json:"identities"`
-	Relationships        []PortableRelationship     `json:"relationships"`
-	PrimaryEvents        []peer.PrimaryEvent        `json:"primary_events"`
-	Bindings             []peer.Binding             `json:"bindings"`
-	Evidence             []peer.TransportEvidence   `json:"evidence"`
-	Credentials          []PortableCredential       `json:"credentials"`
-	AuthorityDecisions   []peer.AuthorityDecision   `json:"authority_decisions"`
-	DelegationEvents     []peer.DelegationEvent     `json:"delegation_events"`
-	ApprovalConsumptions []peer.ApprovalConsumption `json:"approval_consumptions"`
-	AuthorityHighWater   time.Time                  `json:"authority_high_water,omitempty"`
-	Secrets              dollstate.Secrets          `json:"secrets"`
-	LegacyOwner          []dollstate.Provenance     `json:"legacy_owner,omitempty"`
-	LegacyAuth           dollstate.Auth             `json:"legacy_auth,omitempty"`
+	Identities           []peer.Identity             `json:"identities"`
+	Relationships        []PortableRelationship      `json:"relationships"`
+	PrimaryEvents        []peer.PrimaryEvent         `json:"primary_events"`
+	Bindings             []peer.Binding              `json:"bindings"`
+	Evidence             []peer.TransportEvidence    `json:"evidence"`
+	Credentials          []PortableCredential        `json:"credentials"`
+	AuthorityDecisions   []peer.AuthorityDecision    `json:"authority_decisions"`
+	DelegationEvents     []peer.DelegationEvent      `json:"delegation_events"`
+	ApprovalConsumptions []peer.ApprovalConsumption  `json:"approval_consumptions"`
+	AuthorityHighWater   time.Time                   `json:"authority_high_water,omitempty"`
+	Secrets              dollstate.Secrets           `json:"secrets"`
+	LegacyOwner          []dollstate.Provenance      `json:"legacy_owner,omitempty"`
+	LegacyAuth           dollstate.Auth              `json:"legacy_auth,omitempty"`
+	Quarantined          []PortableQuarantinedRecord `json:"quarantined,omitempty"`
 }
 
 func (s *store) ExportPortablePeerAuthorityState(ctx context.Context, dollID string) (PortablePeerAuthorityState, error) {
@@ -141,77 +152,180 @@ func pendingAuthorityVerificationConn(ctx context.Context, q authorityVerificati
 	var ids []string
 	for rows.Next() {
 		var data []byte
-		var decision peer.AuthorityDecision
-		if err = rows.Scan(&data); err != nil || json.Unmarshal(data, &decision) != nil {
+		if err = rows.Scan(&data); err != nil {
 			return nil, peer.ErrInvalidDecision
 		}
-		if decision.Effect != peer.EffectProhibit || decision.Subject != subject || decision.Action != action || decision.IssuedAt.After(at) || (decision.ExpiresAt != nil && !decision.ExpiresAt.After(at)) {
-			continue
+		versions := []json.RawMessage{data}
+		var record PortableQuarantinedRecord
+		if json.Unmarshal(data, &record) == nil && record.Kind == "authority" && len(record.Versions) > 0 {
+			versions = record.Versions
 		}
-		ids = append(ids, decision.DecisionID)
+		for _, version := range versions {
+			var decision peer.AuthorityDecision
+			if json.Unmarshal(version, &decision) != nil {
+				return nil, peer.ErrInvalidDecision
+			}
+			if decision.Effect != peer.EffectProhibit || decision.Subject != subject || decision.Action != action || decision.IssuedAt.After(at) || (decision.ExpiresAt != nil && !decision.ExpiresAt.After(at)) {
+				continue
+			}
+			ids = append(ids, decision.DecisionID)
+			break
+		}
 	}
 	return ids, rows.Err()
 }
 
 func (s *store) mergeQuarantinedPortableState(ctx context.Context, dollID string, out *PortablePeerAuthorityState) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind,record_json FROM dollcard_unverified_records WHERE doll_id=? ORDER BY kind,record_id`, dollID)
+	rows, err := s.db.QueryContext(ctx, `SELECT kind,record_id,record_json FROM dollcard_unverified_records WHERE doll_id=? ORDER BY kind,record_id`, dollID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var kind string
+		var kind, recordID string
 		var data []byte
-		if err = rows.Scan(&kind, &data); err != nil {
+		if err = rows.Scan(&kind, &recordID, &data); err != nil {
 			return err
 		}
+		var record PortableQuarantinedRecord
+		if json.Unmarshal(data, &record) != nil || record.Kind == "" || record.RecordID == "" || len(record.Versions) == 0 {
+			record = PortableQuarantinedRecord{Kind: kind, RecordID: recordID, Versions: []json.RawMessage{append([]byte(nil), data...)}}
+		}
+		if record.Kind != kind || record.RecordID != recordID {
+			return fmt.Errorf("decode quarantined %s: identity mismatch", kind)
+		}
 		switch kind {
-		case "binding":
-			var v peer.Binding
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.Bindings = append(out.Bindings, v)
-			}
-		case "evidence":
-			var v peer.TransportEvidence
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.Evidence = append(out.Evidence, v)
-			}
-		case "credential":
-			var v PortableCredential
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.Credentials = append(out.Credentials, v)
-			}
-		case "authority":
-			var v peer.AuthorityDecision
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.AuthorityDecisions = append(out.AuthorityDecisions, v)
-			}
-		case "delegation":
-			var v peer.DelegationEvent
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.DelegationEvents = append(out.DelegationEvents, v)
-			}
-		case "consumption":
-			var v peer.ApprovalConsumption
-			if err = json.Unmarshal(data, &v); err == nil {
-				out.ApprovalConsumptions = append(out.ApprovalConsumptions, v)
-			}
 		case "legacy_owner":
 			var v dollstate.Provenance
-			if err = json.Unmarshal(data, &v); err == nil {
+			if err = json.Unmarshal(record.Versions[len(record.Versions)-1], &v); err == nil {
 				out.LegacyOwner = append(out.LegacyOwner, v)
 			}
 		case "legacy_auth":
-			if err = json.Unmarshal(data, &out.LegacyAuth); err == nil {
-			}
+			err = json.Unmarshal(record.Versions[len(record.Versions)-1], &out.LegacyAuth)
 		default:
-			continue
+			out.Quarantined = append(out.Quarantined, record)
 		}
 		if err != nil {
 			return fmt.Errorf("decode quarantined %s: %w", kind, err)
 		}
 	}
-	return rows.Err()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	return coalesceLiveQuarantine(out)
+}
+
+func coalesceLiveQuarantine(out *PortablePeerAuthorityState) error {
+	byKey := make(map[string]int, len(out.Quarantined))
+	for i := range out.Quarantined {
+		key := out.Quarantined[i].Kind + "\x00" + out.Quarantined[i].RecordID
+		if _, exists := byKey[key]; exists {
+			return fmt.Errorf("duplicate quarantined identity %s/%s", out.Quarantined[i].Kind, out.Quarantined[i].RecordID)
+		}
+		byKey[key] = i
+		out.Quarantined[i].Versions = uniqueJSONVersions(out.Quarantined[i].Versions)
+	}
+	coalesce := func(kind, id string, value any) (bool, error) {
+		index, exists := byKey[kind+"\x00"+id]
+		if !exists {
+			return false, nil
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			return false, err
+		}
+		out.Quarantined[index].Versions = uniqueJSONVersions(append(out.Quarantined[index].Versions, data))
+		return true, nil
+	}
+	var bindings []peer.Binding
+	for _, value := range out.Bindings {
+		merged, err := coalesce("binding", value.BindingID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			bindings = append(bindings, value)
+		}
+	}
+	out.Bindings = bindings
+	var evidence []peer.TransportEvidence
+	for _, value := range out.Evidence {
+		merged, err := coalesce("evidence", value.EvidenceID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			evidence = append(evidence, value)
+		}
+	}
+	out.Evidence = evidence
+	var credentials []PortableCredential
+	for _, value := range out.Credentials {
+		merged, err := coalesce("credential", value.CredentialID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			credentials = append(credentials, value)
+		}
+	}
+	out.Credentials = credentials
+	var decisions []peer.AuthorityDecision
+	for _, value := range out.AuthorityDecisions {
+		merged, err := coalesce("authority", value.DecisionID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			decisions = append(decisions, value)
+		}
+	}
+	out.AuthorityDecisions = decisions
+	var delegations []peer.DelegationEvent
+	for _, value := range out.DelegationEvents {
+		merged, err := coalesce("delegation", value.EventID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			delegations = append(delegations, value)
+		}
+	}
+	out.DelegationEvents = delegations
+	var consumptions []peer.ApprovalConsumption
+	for _, value := range out.ApprovalConsumptions {
+		merged, err := coalesce("consumption", value.ConsumptionID, value)
+		if err != nil {
+			return err
+		}
+		if !merged {
+			consumptions = append(consumptions, value)
+		}
+	}
+	out.ApprovalConsumptions = consumptions
+	return nil
+}
+
+func uniqueJSONVersions(values []json.RawMessage) []json.RawMessage {
+	unique := make([]json.RawMessage, 0, len(values))
+	for _, value := range values {
+		var compact bytes.Buffer
+		if json.Compact(&compact, value) != nil {
+			continue
+		}
+		data := append([]byte(nil), compact.Bytes()...)
+		duplicate := false
+		for _, prior := range unique {
+			if bytes.Equal(prior, data) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			unique = append(unique, data)
+		}
+	}
+	return unique
 }
 
 func (s *store) ListApprovalConsumptions(ctx context.Context, dollID string) ([]peer.ApprovalConsumption, error) {
@@ -364,6 +478,15 @@ func (s *store) ImportPortablePeerAuthorityState(ctx context.Context, dollID, im
 	for _, v := range in.ApprovalConsumptions {
 		if err = quarantine("consumption", v.ConsumptionID, v); err != nil {
 			return err
+		}
+	}
+	for _, v := range in.Quarantined {
+		data, e := json.Marshal(v)
+		if e != nil {
+			return e
+		}
+		if _, e = w.conn.ExecContext(ctx, `INSERT INTO dollcard_unverified_records(doll_id,import_id,kind,record_id,record_json) VALUES(?,?,?,?,?)`, dollID, importID, v.Kind, v.RecordID, data); e != nil {
+			return e
 		}
 	}
 	for i, v := range in.LegacyOwner {
