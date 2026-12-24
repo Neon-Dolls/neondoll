@@ -188,6 +188,11 @@ const (
 	EffectiveAllow           EffectiveEffect = "allow"
 	EffectiveProhibit        EffectiveEffect = "prohibit"
 	EffectiveRequireApproval EffectiveEffect = "require_approval"
+	// EffectivePendingVerification means an exact-scope imported prohibition
+	// exists but has not been verified by this installation. It is not an
+	// active authority decision; live execution fails closed for this scope so
+	// quarantine cannot accidentally widen authority through default autonomy.
+	EffectivePendingVerification EffectiveEffect = "pending_verification"
 )
 
 type AuthorityResult struct {

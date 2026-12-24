@@ -19,6 +19,10 @@ type authorityStore interface {
 	AppendPermissionReusableAuthority(context.Context, string, string, *time.Time, string, InteractionAttributionSnapshot, time.Time) (AuthorityDecision, error)
 }
 
+type pendingAuthorityStore interface {
+	PendingAuthorityVerification(context.Context, string, AuthoritySubject, ActionScope, time.Time) ([]string, error)
+}
+
 func PermissionReusableDecisionID(requestID string) string {
 	return "permission-reusable:" + strings.TrimSpace(requestID)
 }
@@ -294,5 +298,18 @@ func (s *Service) ReconcileCurrent(ctx context.Context, query AuthorityQuery) (A
 	}
 	query.Subject.DollID = s.dollID
 	query.At = effectiveAt
-	return ReconcileAuthority(records, delegations, consumptions, query)
+	result, err := ReconcileAuthority(records, delegations, consumptions, query)
+	if err != nil {
+		return AuthorityResult{}, err
+	}
+	if pendingStore, supported := s.store.(pendingAuthorityStore); supported {
+		pending, pendingErr := pendingStore.PendingAuthorityVerification(ctx, s.dollID, query.Subject, query.Action, effectiveAt)
+		if pendingErr != nil {
+			return AuthorityResult{}, pendingErr
+		}
+		if len(pending) > 0 && result.Effect != EffectiveProhibit {
+			return AuthorityResult{Effect: EffectivePendingVerification, BasisDecisionID: pending[0]}, nil
+		}
+	}
+	return result, nil
 }

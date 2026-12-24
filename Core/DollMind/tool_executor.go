@@ -338,6 +338,9 @@ func (executor *ToolExecutor) executeCall(ctx context.Context, correlation cogni
 		if authority.Effect == peer.EffectiveProhibit {
 			return failureResult(call.ID, "action_denied", "prohibited by Primary Peer authority decision "+authority.BasisDecisionID)
 		}
+		if authority.Effect == peer.EffectivePendingVerification {
+			return failureResult(call.ID, "authority_pending_verification", "an imported prohibition for this exact action requires destination verification")
+		}
 	}
 	switch decision.Decision {
 	case actionpolicy.DecisionAllow:
