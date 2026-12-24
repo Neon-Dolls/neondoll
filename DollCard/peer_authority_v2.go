@@ -101,7 +101,28 @@ func RestorePeerAuthorityV2(ctx context.Context, archive *Archive, store PeerAut
 			return report, fmt.Errorf("%w: %s", ErrUnsupportedRequired, kind)
 		}
 	}
+	state, err := decodePeerAuthorityState(archive)
+	if err != nil {
+		return report, err
+	}
+	report.RequiresVerification = unverifiedItems(state)
+	report.RequiresDestinationSetup = credentialItems(state)
+	reportBytes, _ := json.Marshal(report)
+	snapshot, _ := json.Marshal(state)
+	sum := sha256.Sum256(snapshot)
+	importID := hex.EncodeToString(sum[:])
+	if err = store.ImportPortablePeerAuthorityState(ctx, archive.Index.DollID, importID, state, reportBytes); err != nil {
+		return report, err
+	}
+	return report, nil
+}
+
+func decodePeerAuthorityState(archive *Archive) (persistence.PortablePeerAuthorityState, error) {
+	if archive == nil || archive.Index == nil {
+		return persistence.PortablePeerAuthorityState{}, ErrInvalidArchive
+	}
 	var state persistence.PortablePeerAuthorityState
+	var err error
 	var peers struct {
 		Identities    []peer.Identity                    `json:"identities"`
 		Relationships []persistence.PortableRelationship `json:"relationships"`
@@ -118,26 +139,26 @@ func RestorePeerAuthorityV2(ctx context.Context, archive *Archive, store PeerAut
 		Quarantined  []persistence.PortableQuarantinedRecord `json:"quarantined,omitempty"`
 	}
 	if err = decodeOwned(archive, SectionPeers, "peers/peers.json", &peers); err != nil {
-		return report, err
+		return state, err
 	}
 	if err = decodeOwned(archive, SectionAuthority, "authority/authority.json", &authority); err != nil {
-		return report, err
+		return state, err
 	}
 	if err = decodeOwned(archive, SectionSecrets, "secrets/secrets.json", &state.Secrets); err != nil {
-		return report, err
+		return state, err
 	}
 	if err = decodeOwned(archive, SectionLegacyOwner, "legacy/owner.json", &state.LegacyOwner); err != nil {
-		return report, err
+		return state, err
 	}
 	if err = decodeOwned(archive, SectionLegacyAuth, "legacy/auth.json", &state.LegacyAuth); err != nil {
-		return report, err
+		return state, err
 	}
 	state.Identities, state.Relationships, state.Bindings, state.Evidence, state.Credentials, state.PrimaryEvents = peers.Identities, peers.Relationships, peers.Bindings, peers.Evidence, peers.Credentials, peers.PrimaryEvents
 	state.AuthorityDecisions, state.DelegationEvents, state.ApprovalConsumptions = authority.Decisions, authority.Delegations, authority.Consumptions
 	state.Quarantined = authority.Quarantined
 	if len(authority.HighWater) > 0 && string(authority.HighWater) != "null" {
 		if err = json.Unmarshal(authority.HighWater, &state.AuthorityHighWater); err != nil {
-			return report, ErrInvalidArchive
+			return state, ErrInvalidArchive
 		}
 	}
 	for _, v := range state.AuthorityDecisions {
@@ -156,18 +177,9 @@ func RestorePeerAuthorityV2(ctx context.Context, archive *Archive, store PeerAut
 		}
 	}
 	if err = validatePeerAuthorityState(archive.Index.DollID, state); err != nil {
-		return report, err
+		return state, err
 	}
-	report.RequiresVerification = unverifiedItems(state)
-	report.RequiresDestinationSetup = credentialItems(state)
-	reportBytes, _ := json.Marshal(report)
-	snapshot, _ := json.Marshal(state)
-	sum := sha256.Sum256(snapshot)
-	importID := hex.EncodeToString(sum[:])
-	if err = store.ImportPortablePeerAuthorityState(ctx, archive.Index.DollID, importID, state, reportBytes); err != nil {
-		return report, err
-	}
-	return report, nil
+	return state, nil
 }
 
 func decodeOwned(archive *Archive, kind SectionKind, path string, dst any) error {

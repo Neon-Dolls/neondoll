@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -112,6 +111,64 @@ func ImportSkillsV2(ctx context.Context, archive *Archive, catalog *local.Catalo
 			return report, fmt.Errorf("%w: %s", ErrUnsupportedRequired, issue.SectionID)
 		}
 	}
+	packages, err := decodeSkillPackagesV2(archive)
+	if err != nil {
+		return report, err
+	}
+	existing, err := catalog.ExportPackages(ctx)
+	if err != nil {
+		return report, err
+	}
+	existingByID := make(map[skill.ID]skill.Package, len(existing))
+	for _, item := range existing {
+		existingByID[item.Descriptor.ID] = item
+	}
+	var pending []skill.Package
+	for _, item := range packages {
+		if current, ok := existingByID[item.Descriptor.ID]; ok {
+			if !equalSkillPackage(current, item) {
+				return report, skill.ErrConflict
+			}
+			continue
+		}
+		pending = append(pending, item)
+	}
+	states, err := catalog.RestorePackages(ctx, pending)
+	if err != nil {
+		return report, err
+	}
+	for _, item := range packages {
+		descriptor := item.Descriptor
+		state, ok := states[descriptor.ID]
+		activation := state.Activation
+		if !ok {
+			// Re-evaluate the installed descriptor through the normal live catalog.
+			found, discoverErr := catalog.Discover(ctx, skill.DiscoverRequest{Query: string(descriptor.ID), Limit: 1})
+			if discoverErr != nil || len(found) != 1 {
+				return report, skill.ErrConflict
+			}
+			activation = found[0].Activation
+		}
+		disposition, reason := ImportAccepted, ""
+		if activation == skill.ActivationDormant {
+			disposition = ImportDormant
+			reason = "desired activation cannot be satisfied in the destination environment"
+		}
+		report.Items = append(report.Items, ImportItemResult{Kind: "skill", ID: string(descriptor.ID), Disposition: disposition, Reason: reason})
+	}
+	return report, nil
+}
+
+func equalSkillPackage(left, right skill.Package) bool {
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
+}
+
+func decodeSkillPackagesV2(archive *Archive) ([]skill.Package, error) {
+	if archive == nil || archive.Index == nil {
+		return nil, ErrInvalidArchive
+	}
 	var section *SectionIndex
 	for index := range archive.Index.Sections {
 		if archive.Index.Sections[index].Kind == SectionSkills {
@@ -120,34 +177,34 @@ func ImportSkillsV2(ctx context.Context, archive *Archive, catalog *local.Catalo
 		}
 	}
 	if section == nil {
-		return report, ErrInvalidArchive
+		return nil, ErrInvalidArchive
 	}
 	if !archive.Index.SectionRepresented(section.ID) {
-		return report, fmt.Errorf("%w: %s", ErrUnsupportedRequired, section.ID)
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedRequired, section.ID)
 	}
 	if section.Empty {
-		return report, nil
+		return nil, nil
 	}
 	declaredPaths := make(map[string]struct{}, len(section.Entries))
 	for _, entry := range section.Entries {
 		declaredPaths[entry.Path] = struct{}{}
 	}
 	if _, ok := declaredPaths[skillCatalogPath]; !ok {
-		return report, fmt.Errorf("%w: skill catalog is not indexed by the skill section", ErrInvalidArchive)
+		return nil, fmt.Errorf("%w: skill catalog is not indexed by the skill section", ErrInvalidArchive)
 	}
 	catalogData, ok := archive.Payloads[skillCatalogPath]
 	if !ok {
-		return report, ErrInvalidArchive
+		return nil, ErrInvalidArchive
 	}
 	var descriptors []skill.Descriptor
 	if err := json.Unmarshal(catalogData, &descriptors); err != nil {
-		return report, ErrInvalidArchive
+		return nil, ErrInvalidArchive
 	}
 	packages := make([]skill.Package, 0, len(descriptors))
 	claimed := map[string]bool{skillCatalogPath: true}
 	for _, descriptor := range descriptors {
 		if err := descriptor.Validate(); err != nil {
-			return report, err
+			return nil, err
 		}
 		prefix := "skills/" + descriptor.Directory + "/"
 		item := skill.Package{Descriptor: descriptor}
@@ -157,11 +214,11 @@ func ImportSkillsV2(ctx context.Context, archive *Archive, catalog *local.Catalo
 			}
 			data, present := archive.Payloads[path]
 			if !present {
-				return report, fmt.Errorf("%w: missing skill payload %q", ErrInvalidArchive, path)
+				return nil, fmt.Errorf("%w: missing skill payload %q", ErrInvalidArchive, path)
 			}
 			relative := strings.TrimPrefix(path, prefix)
 			if !skill.SafeRelativePath(relative) {
-				return report, ErrInvalidArchive
+				return nil, ErrInvalidArchive
 			}
 			claimed[path] = true
 			item.Files = append(item.Files, skill.NewFile(relative, data))
@@ -171,24 +228,8 @@ func ImportSkillsV2(ctx context.Context, archive *Archive, catalog *local.Catalo
 	}
 	for _, entry := range section.Entries {
 		if !claimed[entry.Path] {
-			return report, ErrInvalidArchive
+			return nil, ErrInvalidArchive
 		}
 	}
-	states, err := catalog.RestorePackages(ctx, packages)
-	if err != nil {
-		if errors.Is(err, skill.ErrConflict) {
-			return report, err
-		}
-		return report, err
-	}
-	for _, descriptor := range descriptors {
-		state := states[descriptor.ID]
-		disposition, reason := ImportAccepted, ""
-		if state.Activation == skill.ActivationDormant {
-			disposition = ImportDormant
-			reason = "desired activation cannot be satisfied in the destination environment"
-		}
-		report.Items = append(report.Items, ImportItemResult{Kind: "skill", ID: string(descriptor.ID), Disposition: disposition, Reason: reason})
-	}
-	return report, nil
+	return packages, nil
 }

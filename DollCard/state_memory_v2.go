@@ -687,6 +687,16 @@ func decodeStateMemoryArchive(ctx context.Context, archive *Archive, bounds Stat
 			}
 		}
 	}
+	// The unified M10.4 archive owns the extension section. Partial M10.2
+	// archives leave it unrepresented, so this remains backwards compatible.
+	if section := sectionByKind(archive.Index, SectionExtensions); section != nil && archive.Index.SectionRepresented(section.ID) && !section.Empty {
+		if _, err := requireSectionEntries(archive, SectionExtensions, "extensions/extensions.json"); err != nil {
+			return nil, nil, memory.ExportReport{}, nil, err
+		}
+		if err := strictJSON(archive.Payloads["extensions/extensions.json"], &state.ExtensionData); err != nil {
+			return nil, nil, memory.ExportReport{}, nil, err
+		}
+	}
 	if err := validatePortableState(state, bounds); err != nil {
 		return nil, nil, memory.ExportReport{}, nil, err
 	}
