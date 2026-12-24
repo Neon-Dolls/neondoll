@@ -10,7 +10,7 @@ Run the cross-repository profile with the pinned Shell Body checkout:
 
 ```sh
 git clone https://github.com/Neon-Dolls/neondoll-shellbody.git /tmp/neondoll-shellbody
-git -C /tmp/neondoll-shellbody checkout 655e4ff676f29a9e73a573b0f8825edff818ffa8
+git -C /tmp/neondoll-shellbody checkout --detach efecbdafe371da3ecdc09aebb16e147baa393bd1
 make acceptance-external PROFILE=core5 SHELLBODY_SOURCE=/tmp/neondoll-shellbody
 ```
 
@@ -23,6 +23,29 @@ always builds from the pinned checkout.
 The command prints one result per scenario, exits nonzero when any required
 scenario fails or is skipped, and writes `acceptance-report.json`. Set
 `ACCEPTANCE_REPORT` to choose another path. Unknown profiles fail explicitly.
+
+## Combined and daemon acceptance (Linux)
+
+Using the same pinned Shell Body checkout as above, run from the Core checkout
+you want to test:
+
+```sh
+TMPDIR=/tmp make acceptance-shellbody-combined SHELLBODY_SOURCE=/tmp/neondoll-shellbody
+```
+
+Use clean checkouts, Go 1.25+, Python 3, and a short absolute `TMPDIR` to stay
+within the Unix socket path limit. Run on an isolated host or with WireGuard
+UDP port 51820 free. The target
+builds `neondolld` with `-tags=acceptance` and `neondollctl` from the current
+Core checkout, and builds `neondoll-shellbody` from the pinned checkout. It
+runs `TestCombinedTerminalExecutionRecovery` and
+`TestDaemonLocalChatDetachesAndResumes` directly in Shell Body's
+[`test/deploy/combined` harness](https://github.com/Neon-Dolls/neondoll-shellbody/tree/efecbdafe371da3ecdc09aebb16e147baa393bd1/test/deploy/combined).
+An ephemeral Go overlay sets the daemon test's hard-coded expected Core SHA
+to the current Core checkout. This leaves the pinned checkout untouched and
+keeps its clean-build and revision assertions on both Core binaries intact.
+The target fails if a prerequisite is missing or either test does not report
+a pass. CI runs this separately from the seven-scenario external profile.
 
 ## Structure
 

@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Neon-Dolls/neondoll-shellbody
-          ref: 655e4ff676f29a9e73a573b0f8825edff818ffa8
+          ref: efecbdafe371da3ecdc09aebb16e147baa393bd1
           path: shellbody
           fetch-depth: 1
 
@@ -76,6 +76,39 @@ jobs:
           else
             echo "external acceptance report was not produced"
           fi
+
+  core5-shellbody-combined:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Core
+        uses: actions/checkout@v4
+        with:
+          path: core
+          fetch-depth: 1
+
+      - name: Checkout pinned Shell Body
+        uses: actions/checkout@v4
+        with:
+          repository: Neon-Dolls/neondoll-shellbody
+          ref: efecbdafe371da3ecdc09aebb16e147baa393bd1
+          path: shellbody
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+          cache-dependency-path: |
+            core/go.sum
+            shellbody/go.sum
+
+      - name: Run Shell Body combined and daemon acceptance
+        working-directory: core
+        env:
+          TMPDIR: /tmp
+        run: make acceptance-shellbody-combined SHELLBODY_SOURCE="$GITHUB_WORKSPACE/shellbody"
 
   core5-telegram-wasm:
     runs-on: ubuntu-latest
@@ -138,7 +171,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Neon-Dolls/neondoll-shellbody
-          ref: 655e4ff676f29a9e73a573b0f8825edff818ffa8
+          ref: efecbdafe371da3ecdc09aebb16e147baa393bd1
           path: shellbody
           fetch-depth: 1
 

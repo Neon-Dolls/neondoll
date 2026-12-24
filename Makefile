@@ -4,7 +4,7 @@ LDFLAGS := -s -w -X github.com/Neon-Dolls/neondoll/pkg/version.Version=$(VERSION
 
 BUILD_DIR ?= build
 
-.PHONY: all build build-daemon build-client build-printspark clean test test-e2e vet lint fmt version acceptance acceptance-external acceptance-telegram acceptance-lifecycle
+.PHONY: all build build-daemon build-client build-printspark clean test test-e2e vet lint fmt version acceptance acceptance-external acceptance-shellbody-combined acceptance-telegram acceptance-lifecycle
 
 all: build test vet
 
@@ -44,13 +44,16 @@ acceptance:
 
 SHELLBODY_SOURCE ?=
 SHELLBODY_BINARY ?=
-SHELLBODY_REVISION ?= 655e4ff676f29a9e73a573b0f8825edff818ffa8
+SHELLBODY_REVISION ?= efecbdafe371da3ecdc09aebb16e147baa393bd1
 
 acceptance-external:
 	ACCEPTANCE_CORE_REVISION="$$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
 		$(GO) run ./cmd/neondoll-acceptance -profile "$(PROFILE)" -external \
 		-shellbody-source "$(SHELLBODY_SOURCE)" -shellbody-binary "$(SHELLBODY_BINARY)" \
 		-shellbody-revision "$(SHELLBODY_REVISION)" -report "$(ACCEPTANCE_REPORT)"
+
+acceptance-shellbody-combined:
+	GO="$(GO)" bash ./test/acceptance-shellbody-combined.sh "$(SHELLBODY_SOURCE)" "$(SHELLBODY_REVISION)"
 
 TELEGRAM_GATEWAY_SOURCE ?=
 TELEGRAM_GATEWAY_WASM ?=
