@@ -46,6 +46,10 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recovery, err := peerService.CreateDollCardRecovery(ctx, "portable primary credential", "independently held recovery proof")
+	if err != nil {
+		t.Fatal(err)
+	}
 	opaquePayload := []byte{0xde, 0xad, 0xbe, 0xef}
 	opaqueIndex, _ := json.Marshal(SectionIndex{ID: "future.notes", Kind: SectionKind("future_notes"), SchemaVersion: 7, Required: false, Entries: []ArchiveEntry{newArchiveEntry("future/notes.bin", opaquePayload)}, UnknownFields: UnknownFields{"vendor": json.RawMessage(`"example"`)}})
 	if err = source.(interface {
@@ -66,12 +70,19 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cardPath := filepath.Join(root, "migration.dollcard")
-	report, err := ExportFullV2File(ctx, cardPath, dollID, source.(FullV2Store), sourceMemory, sourceCatalog, DefaultFullV2Bounds())
+	report, err := ExportFullV2FileWithRecovery(ctx, cardPath, dollID, source.(FullV2Store), sourceMemory, sourceCatalog, recovery, DefaultFullV2Bounds())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !report.Complete {
 		t.Fatalf("export incomplete: %+v", report)
+	}
+	cardBytes, err := os.ReadFile(cardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(cardBytes, []byte("independently held recovery proof")) {
+		t.Fatal("recovery proof was serialized into DollCard")
 	}
 	if len(report.Peers.RequiresDestinationSetup) != 1 {
 		t.Fatalf("credential setup report=%+v", report.Peers)
@@ -107,6 +118,35 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 	}
 	if !restored.Complete || destinationCatalog.Count() != 1 {
 		t.Fatalf("restore=%+v skills=%d", restored, destinationCatalog.Count())
+	}
+	if restored.Operational.Ready || restored.Operational.Status != persistence.MigrationAwaitingRecovery {
+		t.Fatalf("operational=%+v", restored.Operational)
+	}
+	if err = destination.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err == nil {
+		t.Fatal("awaiting-recovery Doll was operational")
+	}
+	destinationPeer, err := peer.NewService(destination.(peer.Store), dollID, peer.WithCredentialKey(bytes.Repeat([]byte{9}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, recovery, "wrong independently held proof", 0, peer.CredentialPassphrase, "new destination credential"); !errors.Is(err, peer.ErrInvalidCredential) {
+		t.Fatalf("wrong recovery proof=%v", err)
+	}
+	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, recovery, "independently held recovery proof", 0, peer.CredentialPassphrase, "new destination credential"); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := destination.(interface {
+		LoadFullDollCardMigration(context.Context, string) (persistence.DollCardMigration, error)
+	}).LoadFullDollCardMigration(ctx, dollID)
+	if err != nil || migration.Status != persistence.MigrationActive {
+		t.Fatalf("migration=%+v err=%v", migration, err)
+	}
+	if err = destination.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err != nil {
+		t.Fatalf("recovered Doll not operational: %v", err)
 	}
 	primaryState, err := destination.(interface {
 		LoadPrimaryState(context.Context, string) (peer.PrimaryState, error)
@@ -191,5 +231,122 @@ func TestFullV2RejectsPartialBeforeDestinationMutation(t *testing.T) {
 	}
 	if _, err = store.LoadDoll(ctx, "partial-doll"); !errors.Is(err, persistence.ErrDollNotFound) {
 		t.Fatalf("partial restore published state: %v", err)
+	}
+}
+
+type interruptedFullStore struct {
+	FullV2Store
+	failStage string
+	failed    bool
+}
+
+func (s *interruptedFullStore) BeginDollCardRestore(ctx context.Context, state *dollstate.DollState, id string) (string, error) {
+	return s.FullV2Store.(restoreCheckpointStore).BeginDollCardRestore(ctx, state, id)
+}
+func (s *interruptedFullStore) CompleteDollCardRestore(ctx context.Context, dollID, id string, staged, final dollstate.Intentions, report []byte) error {
+	return s.FullV2Store.(restoreCheckpointStore).CompleteDollCardRestore(ctx, dollID, id, staged, final, report)
+}
+func (s *interruptedFullStore) LoadDollCardRestoreReport(ctx context.Context, dollID, id string) ([]byte, error) {
+	return s.FullV2Store.(restoreCheckpointStore).LoadDollCardRestoreReport(ctx, dollID, id)
+}
+
+func (s *interruptedFullStore) CommitFullDollCardMigrationStage(ctx context.Context, dollID, restoreID, stage string) error {
+	if stage == s.failStage && !s.failed {
+		s.failed = true
+		return errors.New("injected migration interruption")
+	}
+	return s.FullV2Store.CommitFullDollCardMigrationStage(ctx, dollID, restoreID, stage)
+}
+
+func TestFullV2InterruptedStagesRemainBlockedAndResumeAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dollID := "interrupted-full-doll"
+	sourceRaw, err := persistence.NewStore(filepath.Join(root, "source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceRaw.Close()
+	source := sourceRaw.(FullV2Store)
+	state := minimalPortableState(dollID)
+	if err = source.SaveDoll(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	sourceMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "source-memory.sqlite"), DollID: dollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceMemory.Close()
+	sourceSkills := filepath.Join(root, "source-skills")
+	writeSkillDirectory(t, sourceSkills, "resume-skill", map[string][]byte{"SKILL.md": skillDocumentV2("resume-skill", 1, true, "", "Resume safely.")})
+	sourceCatalog, err := local.Open(skillConfiguration(sourceSkills), local.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := filepath.Join(root, "interrupted.dollcard")
+	if _, err = ExportFullV2File(ctx, card, dollID, source, sourceMemory, sourceCatalog, DefaultFullV2Bounds()); err != nil {
+		t.Fatal(err)
+	}
+	destinationPath := filepath.Join(root, "destination.sqlite")
+	destinationRaw, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := destinationRaw.(FullV2Store)
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "destination-memory.sqlite"), DollID: dollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationMemory.Close()
+	destinationSkills := filepath.Join(root, "destination-skills")
+	if err = os.MkdirAll(destinationSkills, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	destinationCatalog, err := local.Open(skillConfiguration(destinationSkills), local.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing := &interruptedFullStore{FullV2Store: destination, failStage: "skills"}
+	if _, err = RestoreFullV2File(ctx, card, failing, destinationMemory, destinationCatalog, DefaultFullV2Bounds()); err == nil {
+		t.Fatal("expected interruption")
+	}
+	interruptionErr := err
+	migration, err := destination.LoadFullDollCardMigration(ctx, dollID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migration.Status != persistence.MigrationRestoring || !migration.Stages["state_memory"] || !migration.Stages["peers_authority"] || migration.Stages["skills"] {
+		t.Fatalf("migration=%+v restore_err=%v", migration, interruptionErr)
+	}
+	if err = destination.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err == nil {
+		t.Fatal("interrupted migration became operational")
+	}
+	if err = destinationRaw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destinationRaw, err = persistence.NewStore(destinationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationRaw.Close()
+	destination = destinationRaw.(FullV2Store)
+	if err = destination.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err == nil {
+		t.Fatal("restart made interrupted migration operational")
+	}
+	report, err := RestoreFullV2File(ctx, card, destination, destinationMemory, destinationCatalog, DefaultFullV2Bounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Complete || !report.Operational.Ready {
+		t.Fatalf("report=%+v", report)
+	}
+	if err = destination.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err != nil {
+		t.Fatal(err)
 	}
 }

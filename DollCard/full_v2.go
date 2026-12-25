@@ -10,12 +10,15 @@ import (
 	"strings"
 
 	memory "github.com/Neon-Dolls/neondoll/Core/Memory"
+	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	persistence "github.com/Neon-Dolls/neondoll/Core/Persistence"
 	local "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 	dollstate "github.com/Neon-Dolls/neondoll/DollState"
 )
 
 var ErrIncompleteMigration = errors.New("dollcard: full migration incomplete")
+
+const recoveryExtensionKey = "_core.dollcard.primary_recovery"
 
 type FullV2Bounds struct {
 	StateMemory StateMemoryBounds
@@ -31,6 +34,23 @@ type FullV2Store interface {
 	PeerAuthorityStore
 	LoadDollCardOpaqueSections(context.Context, string) ([]persistence.DollCardOpaqueSection, error)
 	SaveDollCardOpaqueSections(context.Context, string, []persistence.DollCardOpaqueSection) error
+	BeginFullDollCardMigration(context.Context, string, string, *peer.MigrationRecovery) (persistence.DollCardMigration, error)
+	CommitFullDollCardMigrationStage(context.Context, string, string, string) error
+	CompleteFullDollCardMigration(context.Context, string, string, []string, []byte) (persistence.DollCardMigrationStatus, error)
+	LoadFullDollCardMigration(context.Context, string) (persistence.DollCardMigration, error)
+}
+
+type MigrationCoverageReport struct {
+	Full bool `json:"full"`
+}
+type MigrationDataReport struct {
+	Complete bool            `json:"complete"`
+	Stages   map[string]bool `json:"stages"`
+}
+type MigrationOperationalReport struct {
+	Ready                   bool                                `json:"ready"`
+	RequiresPrimaryRecovery bool                                `json:"requires_primary_recovery,omitempty"`
+	Status                  persistence.DollCardMigrationStatus `json:"status,omitempty"`
 }
 
 type FullV2ExportReport struct {
@@ -39,6 +59,7 @@ type FullV2ExportReport struct {
 	Skills                      V2ExportReport               `json:"skills"`
 	Complete                    bool                         `json:"complete"`
 	OperationalRecoveryRequired bool                         `json:"operational_recovery_required,omitempty"`
+	Coverage                    MigrationCoverageReport      `json:"coverage"`
 }
 
 type FullV2RestoreReport struct {
@@ -48,12 +69,26 @@ type FullV2RestoreReport struct {
 	Skills                      ImportCompatibilityReport    `json:"skills"`
 	Complete                    bool                         `json:"complete"`
 	OperationalRecoveryRequired bool                         `json:"operational_recovery_required,omitempty"`
+	Coverage                    MigrationCoverageReport      `json:"coverage"`
+	Data                        MigrationDataReport          `json:"data"`
+	Operational                 MigrationOperationalReport   `json:"operational"`
 }
 
 // EncodeFullV2 composes the existing section owners into one full-coverage
 // archive. Nothing is written to dst unless every source can provide a
 // complete snapshot and the final combined index validates.
 func EncodeFullV2(ctx context.Context, dollID string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, dst io.Writer, bounds FullV2Bounds) (FullV2ExportReport, error) {
+	return encodeFullV2(ctx, dollID, store, provider, catalog, nil, dst, bounds)
+}
+
+func EncodeFullV2WithRecovery(ctx context.Context, dollID string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, recovery peer.MigrationRecovery, dst io.Writer, bounds FullV2Bounds) (FullV2ExportReport, error) {
+	if recovery.Validate() != nil || recovery.DollID != dollID {
+		return FullV2ExportReport{}, ErrInvalidArchive
+	}
+	return encodeFullV2(ctx, dollID, store, provider, catalog, &recovery, dst, bounds)
+}
+
+func encodeFullV2(ctx context.Context, dollID string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, recovery *peer.MigrationRecovery, dst io.Writer, bounds FullV2Bounds) (FullV2ExportReport, error) {
 	var report FullV2ExportReport
 	if strings.TrimSpace(dollID) == "" || store == nil || provider == nil || catalog == nil || dst == nil || bounds.StateMemory.validate() != nil {
 		return report, ErrInvalidArchive
@@ -104,8 +139,18 @@ func EncodeFullV2(ctx context.Context, dollID string, store FullV2Store, provide
 	if err != nil {
 		return report, err
 	}
-	if len(state.ExtensionData) > 0 {
-		data, marshalErr := json.Marshal(state.ExtensionData)
+	extensions := make(map[string]any, len(state.ExtensionData)+1)
+	for key, value := range state.ExtensionData {
+		extensions[key] = value
+	}
+	if recovery != nil {
+		if _, collision := extensions[recoveryExtensionKey]; collision {
+			return report, ErrInvalidArchive
+		}
+		extensions[recoveryExtensionKey] = recovery
+	}
+	if len(extensions) > 0 {
+		data, marshalErr := json.Marshal(extensions)
 		if marshalErr != nil {
 			return report, marshalErr
 		}
@@ -144,6 +189,7 @@ func EncodeFullV2(ctx context.Context, dollID string, store FullV2Store, provide
 		return report, err
 	}
 	report.Complete = true
+	report.Coverage.Full = true
 	return report, nil
 }
 
@@ -182,7 +228,6 @@ func copyOwnedSection(kind SectionKind, source *Archive, sections []SectionIndex
 // archive resumes or returns the idempotent result.
 func RestoreFullV2(ctx context.Context, archive *Archive, store FullV2Store, provider memory.Provider, catalog *local.Catalog, bounds FullV2Bounds) (FullV2RestoreReport, error) {
 	var report FullV2RestoreReport
-	var err error
 	if archive == nil || store == nil || provider == nil || catalog == nil {
 		return report, ErrInvalidArchive
 	}
@@ -197,20 +242,54 @@ func RestoreFullV2(ctx context.Context, archive *Archive, store FullV2Store, pro
 	if _, _, _, _, err := decodeStateMemoryArchive(ctx, archive, bounds.StateMemory); err != nil {
 		return report, err
 	}
-	if _, err := decodePeerAuthorityState(archive); err != nil {
+	peerState, err := decodePeerAuthorityState(archive)
+	if err != nil {
 		return report, err
 	}
 	if _, err := decodeSkillPackagesV2(archive); err != nil {
 		return report, err
 	}
-	if _, err := decodeExtensionsV2(archive); err != nil {
+	extensions, err := decodeExtensionsV2(archive)
+	if err != nil {
 		return report, err
 	}
 	opaque, err := decodeOpaqueSections(archive)
 	if err != nil {
 		return report, err
 	}
-	safeArchive, err := reviewGateFullRestoreIntentions(archive)
+	recovery, err := recoveryFromExtensions(extensions)
+	if err != nil {
+		return report, err
+	}
+	primaryState, err := peer.ReplayPrimary(peerState.PrimaryEvents)
+	if err != nil {
+		return report, err
+	}
+	if primaryState.PeerID != "" && recovery == nil {
+		return report, fmt.Errorf("%w: active Primary requires authenticated recovery material", ErrIncompleteMigration)
+	}
+	restoreID, err := stateMemoryRestoreID(archive)
+	if err != nil {
+		return report, err
+	}
+	migration, err := store.BeginFullDollCardMigration(ctx, archive.Index.DollID, restoreID, recovery)
+	if err != nil {
+		return report, err
+	}
+	if migration.Status == persistence.MigrationActive || migration.Status == persistence.MigrationAwaitingRecovery {
+		if len(migration.Report) > 0 {
+			_ = json.Unmarshal(migration.Report, &report)
+		}
+		report.Complete = true
+		report.Data.Complete = true
+		report.Operational.Status = migration.Status
+		report.Operational.Ready = migration.Status == persistence.MigrationActive
+		return report, nil
+	}
+	report.Coverage.Full = true
+	report.Data.Stages = map[string]bool{}
+	report.Operational.RequiresPrimaryRecovery = recovery != nil
+	safeArchive, err := reviewGateFullRestore(archive)
 	if err != nil {
 		return report, err
 	}
@@ -220,28 +299,65 @@ func RestoreFullV2(ctx context.Context, archive *Archive, store FullV2Store, pro
 	if !report.StateMemory.StateActivated {
 		return report, ErrIncompleteMigration
 	}
+	if !report.StateMemory.SourceMemory.Completed || !report.StateMemory.Memory.Completed || memoryImportLacksEvidence(report.StateMemory.Memory) {
+		return report, fmt.Errorf("%w: retained Memory restore was rejected, unsupported, or lossy", ErrIncompleteMigration)
+	}
+	if err = store.CommitFullDollCardMigrationStage(ctx, archive.Index.DollID, restoreID, "state_memory"); err != nil {
+		return report, err
+	}
+	report.Data.Stages["state_memory"] = true
 	if report.Peers, err = RestorePeerAuthorityV2(ctx, archive, store); err != nil {
 		return report, err
 	}
+	if err = store.CommitFullDollCardMigrationStage(ctx, archive.Index.DollID, restoreID, "peers_authority"); err != nil {
+		return report, err
+	}
+	report.Data.Stages["peers_authority"] = true
 	report.OperationalRecoveryRequired = len(report.Peers.RequiresDestinationSetup) > 0
 	if report.Skills, err = ImportSkillsV2(ctx, archive, catalog); err != nil {
 		return report, err
 	}
+	if err = store.CommitFullDollCardMigrationStage(ctx, archive.Index.DollID, restoreID, "skills"); err != nil {
+		return report, err
+	}
+	report.Data.Stages["skills"] = true
 	if err = store.SaveDollCardOpaqueSections(ctx, archive.Index.DollID, opaque); err != nil {
 		return report, err
 	}
+	if err = store.CommitFullDollCardMigrationStage(ctx, archive.Index.DollID, restoreID, "opaque"); err != nil {
+		return report, err
+	}
+	report.Data.Stages["opaque"] = true
+	report.Data.Complete = true
 	report.Complete = true
+	report.OperationalRecoveryRequired = recovery != nil
+	report.Operational.Ready = recovery == nil
+	report.Operational.Status = persistence.MigrationActive
+	if recovery != nil {
+		report.Operational.Status = persistence.MigrationAwaitingRecovery
+	}
+	reportJSON, err := json.Marshal(report)
+	if err != nil {
+		return report, err
+	}
+	status, err := store.CompleteFullDollCardMigration(ctx, archive.Index.DollID, restoreID, []string{"state_memory", "peers_authority", "skills", "opaque"}, reportJSON)
+	if err != nil {
+		return report, err
+	}
+	report.Operational.Status = status
 	return report, nil
 }
 
-func reviewGateFullRestoreIntentions(archive *Archive) (*Archive, error) {
+func reviewGateFullRestore(archive *Archive) (*Archive, error) {
 	section := sectionByKind(archive.Index, SectionIntentions)
-	if section == nil || section.Empty {
-		return archive, nil
-	}
 	var intentions dollstate.Intentions
-	if err := strictJSON(archive.Payloads["intentions/intentions.json"], &intentions); err != nil {
-		return nil, err
+	if section == nil {
+		return nil, ErrInvalidArchive
+	}
+	if !section.Empty {
+		if err := strictJSON(archive.Payloads["intentions/intentions.json"], &intentions); err != nil {
+			return nil, err
+		}
 	}
 	changed := false
 	for index := range intentions.Items {
@@ -251,6 +367,14 @@ func reviewGateFullRestoreIntentions(archive *Archive) (*Archive, error) {
 			item.ResumeReason = "full DollCard restore requires destination review before continuation"
 			changed = true
 		}
+	}
+	extensions, err := decodeExtensionsV2(archive)
+	if err != nil {
+		return nil, err
+	}
+	if _, exists := extensions[recoveryExtensionKey]; exists {
+		delete(extensions, recoveryExtensionKey)
+		changed = true
 	}
 	if !changed {
 		return archive, nil
@@ -267,9 +391,31 @@ func reviewGateFullRestoreIntentions(archive *Archive) (*Archive, error) {
 	for path, value := range archive.Payloads {
 		clone.Payloads[path] = append([]byte(nil), value...)
 	}
-	clone.Payloads["intentions/intentions.json"] = data
+	if !section.Empty {
+		clone.Payloads["intentions/intentions.json"] = data
+	}
+	if len(extensions) == 0 {
+		delete(clone.Payloads, "extensions/extensions.json")
+		for position := range clone.Index.Sections {
+			if clone.Index.Sections[position].Kind == SectionExtensions {
+				clone.Index.Sections[position].Empty = true
+				clone.Index.Sections[position].Entries = nil
+			}
+		}
+	} else {
+		extensionData, marshalErr := json.Marshal(extensions)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		clone.Payloads["extensions/extensions.json"] = extensionData
+		for position := range clone.Index.Sections {
+			if clone.Index.Sections[position].Kind == SectionExtensions {
+				clone.Index.Sections[position].Entries = []ArchiveEntry{newArchiveEntry("extensions/extensions.json", extensionData)}
+			}
+		}
+	}
 	for position := range clone.Index.Sections {
-		if clone.Index.Sections[position].Kind != SectionIntentions {
+		if section.Empty || clone.Index.Sections[position].Kind != SectionIntentions {
 			continue
 		}
 		clone.Index.Sections[position].Entries = append([]ArchiveEntry(nil), clone.Index.Sections[position].Entries...)
@@ -280,6 +426,22 @@ func reviewGateFullRestoreIntentions(archive *Archive) (*Archive, error) {
 		}
 	}
 	return &clone, nil
+}
+
+func recoveryFromExtensions(values map[string]any) (*peer.MigrationRecovery, error) {
+	raw, ok := values[recoveryExtensionKey]
+	if !ok {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var recovery peer.MigrationRecovery
+	if json.Unmarshal(data, &recovery) != nil || recovery.Validate() != nil {
+		return nil, ErrInvalidArchive
+	}
+	return &recovery, nil
 }
 
 func decodeOpaqueSections(archive *Archive) ([]persistence.DollCardOpaqueSection, error) {

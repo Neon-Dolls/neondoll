@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	actionpolicy "github.com/Neon-Dolls/neondoll/Core/ActionPolicy"
 	body "github.com/Neon-Dolls/neondoll/Core/Body"
@@ -20,12 +21,18 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Gateway"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	"github.com/Neon-Dolls/neondoll/Core/Memory"
+	memorysqlite "github.com/Neon-Dolls/neondoll/Core/Memory/SQLite"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/PermissionRequest"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Pulse"
 	coreruntime "github.com/Neon-Dolls/neondoll/Core/Runtime"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
+	"github.com/Neon-Dolls/neondoll/Core/Skill"
+	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
+	"github.com/Neon-Dolls/neondoll/DollCard"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
@@ -36,6 +43,7 @@ const (
 	ScenarioConversation            = "conversation"
 	ScenarioAuthorizedExecution     = "authorized-execution"
 	ScenarioAutonomousCommunication = "autonomous-communication"
+	ScenarioDollCardMigration       = "dollcard-full-migration"
 )
 
 func Core5Profile() Profile {
@@ -55,7 +63,238 @@ func Core5Profile() Profile {
 			{Kind: "gateway", Mode: "simulated", Boundary: "production Gateway.Adapter and Gateway.Ingress"},
 			{Kind: "inference", Mode: "simulated", Boundary: "production inference.Provider"},
 		}, Run: runAutonomousCommunication},
+		{ID: ScenarioDollCardMigration, Description: "a complete Doll migrates between independent Core installations, recovers its Primary offline, restarts, and begins a fresh chat", Participants: []Participant{
+			{Kind: "source-core", Mode: "real", Boundary: "production SQLite, Memory, Skill, Peer, authority, and DollCard export"},
+			{Kind: "destination-core", Mode: "real", Boundary: "production DollCard restore, migration gate, recovery, restart, and Interaction"},
+			{Kind: "gateway", Mode: "simulated", Boundary: "production authenticated Gateway ingress after source shutdown"},
+			{Kind: "inference", Mode: "simulated", Boundary: "production Interaction execution with deterministic inference"},
+		}, Run: runDollCardFullMigration},
 	}}
+}
+
+func runDollCardFullMigration(ctx context.Context) error {
+	root, err := os.MkdirTemp("", "neondoll-acceptance-dollcard-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	const dollID = "acceptance-migrated-doll"
+	const sourcePassphrase = "acceptance source primary credential"
+	const recoveryProof = "independently retained acceptance recovery proof"
+	const destinationPassphrase = "acceptance destination primary credential"
+	if err = os.MkdirAll(filepath.Join(root, "source"), 0o700); err != nil {
+		return err
+	}
+
+	sourceRaw, err := persistence.NewStore(filepath.Join(root, "source", "core.sqlite"))
+	if err != nil {
+		return err
+	}
+	source := sourceRaw.(dollcard.FullV2Store)
+	state := dollstate.NewDollState()
+	state.Identity = dollstate.Identity{DollID: dollID, CanonicalName: "Migrating Acceptance Doll"}
+	state.Soul = dollstate.Soul{Revision: 1, Content: "Remain continuous across installations."}
+	state.Secrets.Items = []dollstate.SecretItem{{Key: "known-code", Value: "portable-secret", Source: "doll"}}
+	state.Intentions.Items = []dollstate.IntentionItem{{ID: "unfinished", Subject: "review a consequential source action", WakeTime: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: dollstate.IntentionStatePending}}
+	if err = source.SaveDoll(ctx, &state); err != nil {
+		return err
+	}
+	sourceMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "source", "memory.sqlite"), DollID: dollID})
+	if err != nil {
+		return err
+	}
+	record := memory.Record{SchemaVersion: memory.SchemaVersion, ID: "migration-memory", Revision: 1, CreatedAt: time.Now().UTC(), Source: memory.Source{Type: "interaction", Ref: "migration-source"}, Content: memory.Content{MediaType: "text/plain", Transport: memory.TransportInline, Data: json.RawMessage(`"remembered before migration"`)}, Metadata: memory.Metadata{Kind: "experience", Subject: "migration"}}
+	if result, rememberErr := sourceMemory.Remember(ctx, memory.RememberRequest{Record: record}); rememberErr != nil || result.Outcome != memory.RememberStored {
+		return fmt.Errorf("source Memory: result=%+v err=%v", result, rememberErr)
+	}
+	sourceSkillsPath := filepath.Join(root, "source", "skills")
+	if err = writeAcceptanceSkill(sourceSkillsPath); err != nil {
+		return err
+	}
+	sourceSkills, err := skilllocal.Open(acceptanceSkillConfiguration(sourceSkillsPath), skilllocal.Options{})
+	if err != nil {
+		return err
+	}
+	sourcePeers, err := peer.NewService(sourceRaw.(peer.Store), dollID, peer.WithCredentialKey([]byte("01234567890123456789012345678901")))
+	if err != nil {
+		return err
+	}
+	evidence, err := sourcePeers.ObserveGateway(ctx, "migration-gateway", "acceptance", "primary-account", time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	bootstrap, err := sourcePeers.BootstrapPrimary(ctx, peer.BootstrapPrimaryRequest{EvidenceID: evidence.EvidenceID, DisplayName: "Original Primary", Passphrase: sourcePassphrase, Provenance: "core-acceptance"})
+	if err != nil {
+		return err
+	}
+	resolution, err := sourcePeers.ResolveEvidenceID(ctx, evidence.EvidenceID)
+	if err != nil || resolution.Binding == nil {
+		return fmt.Errorf("source Primary resolution: %+v %v", resolution, err)
+	}
+	attribution := peer.NewInteractionAttribution(evidence)
+	attribution.SetInitialRecognized(bootstrap.PeerID, resolution.Binding.BindingID)
+	authorityCtx := peer.WithInteractionAttribution(ctx, attribution)
+	action := peer.ActionScope{Capability: "acceptance.echo", Operation: "echo"}
+	if _, err = sourcePeers.IssuePrimaryAuthorityAuthenticated(authorityCtx, peer.PrimaryAuthorityRequest{Effect: peer.EffectProhibit, Action: action}); err != nil {
+		return err
+	}
+	recovery, err := sourcePeers.CreateDollCardRecovery(ctx, sourcePassphrase, recoveryProof)
+	if err != nil {
+		return err
+	}
+	cardPath := filepath.Join(root, "migration.dollcard")
+	if _, err = dollcard.ExportFullV2FileWithRecovery(ctx, cardPath, dollID, source, sourceMemory, sourceSkills, recovery, dollcard.DefaultFullV2Bounds()); err != nil {
+		return err
+	}
+	if err = sourceMemory.Close(); err != nil {
+		return err
+	}
+	if err = sourceRaw.Close(); err != nil {
+		return err
+	}
+
+	destinationPath := filepath.Join(root, "destination", "core.sqlite")
+	if err = os.MkdirAll(filepath.Dir(destinationPath), 0o700); err != nil {
+		return err
+	}
+	destinationRaw, err := persistence.NewStore(destinationPath)
+	if err != nil {
+		return err
+	}
+	destinationMemoryPath := filepath.Join(root, "destination", "memory.sqlite")
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: destinationMemoryPath, DollID: dollID})
+	if err != nil {
+		return err
+	}
+	destinationSkillsPath := filepath.Join(root, "destination", "skills")
+	if err = os.MkdirAll(destinationSkillsPath, 0o700); err != nil {
+		return err
+	}
+	destinationSkills, err := skilllocal.Open(acceptanceSkillConfiguration(destinationSkillsPath), skilllocal.Options{})
+	if err != nil {
+		return err
+	}
+	restore, err := dollcard.RestoreFullV2File(ctx, cardPath, destinationRaw.(dollcard.FullV2Store), destinationMemory, destinationSkills, dollcard.DefaultFullV2Bounds())
+	if err != nil || !restore.Data.Complete || restore.Operational.Ready {
+		return fmt.Errorf("restore report=%+v err=%v", restore, err)
+	}
+	destinationPeers, err := peer.NewService(destinationRaw.(peer.Store), dollID, peer.WithCredentialKey([]byte("abcdefghijklmnopqrstuvwxyzABCDEF")))
+	if err != nil {
+		return err
+	}
+	if _, err = destinationPeers.RecoverDollCardPrimary(ctx, recovery, recoveryProof, 0, peer.CredentialPassphrase, destinationPassphrase); err != nil {
+		return err
+	}
+	if err = destinationRaw.Close(); err != nil {
+		return err
+	}
+	if err = destinationMemory.Close(); err != nil {
+		return err
+	}
+
+	destinationRaw, err = persistence.NewStore(destinationPath)
+	if err != nil {
+		return err
+	}
+	defer destinationRaw.Close()
+	if err = destinationRaw.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, dollID); err != nil {
+		return err
+	}
+	destinationMemory, err = memorysqlite.Open(memorysqlite.Config{Path: destinationMemoryPath, DollID: dollID})
+	if err != nil {
+		return err
+	}
+	defer destinationMemory.Close()
+	recalled, err := destinationMemory.Recall(ctx, memory.RecallRequest{Query: "remembered", Limit: 5})
+	if err != nil || len(recalled.Matches) != 1 {
+		return fmt.Errorf("restored Memory=%+v err=%v", recalled, err)
+	}
+	destinationSkills, err = skilllocal.Open(acceptanceSkillConfiguration(destinationSkillsPath), skilllocal.Options{})
+	if err != nil {
+		return err
+	}
+	if _, err = destinationSkills.Load(ctx, skill.LoadRequest{Reference: skill.Reference{ID: "portable-acceptance", Revision: 1}}); err != nil {
+		return err
+	}
+	restoredState, err := destinationRaw.LoadDoll(ctx, dollID)
+	if err != nil || len(restoredState.Secrets.Items) != 1 || restoredState.Secrets.Items[0].Value != "portable-secret" || restoredState.Intentions.Items[0].ResumeSafety != dollstate.IntentionResumeRequiresReview {
+		return fmt.Errorf("restored state=%+v err=%v", restoredState, err)
+	}
+	destinationPeers, err = peer.NewService(destinationRaw.(peer.Store), dollID, peer.WithCredentialKey([]byte("abcdefghijklmnopqrstuvwxyzABCDEF")))
+	if err != nil {
+		return err
+	}
+	probe, err := destinationPeers.ObserveGateway(ctx, "migration-gateway", "acceptance", "primary-account", time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	probeResolution, err := destinationPeers.Resolve(ctx, probe, peer.ScopeConversation, peer.AssuranceAccount)
+	if err != nil || probeResolution.Status != peer.ResolutionVerified || probeResolution.PeerID != bootstrap.PeerID {
+		bindings, _ := destinationPeers.Bindings(ctx, bootstrap.PeerID)
+		return fmt.Errorf("recovered identity resolution=%+v bindings=%+v err=%v", probeResolution, bindings, err)
+	}
+	authority, err := destinationPeers.ReconcileCurrent(ctx, peer.AuthorityQuery{Action: action})
+	if err != nil || (authority.Effect != peer.EffectiveProhibit && authority.Effect != peer.EffectivePendingVerification) {
+		return fmt.Errorf("restored authority=%+v err=%v", authority, err)
+	}
+	resolver, err := externalidentity.NewPeerResolver(destinationPeers)
+	if err != nil {
+		return err
+	}
+	services, err := coreruntime.NewServices(ctx, destinationRaw.(session.Store), coreruntime.WithExternalIdentityResolver(resolver), coreruntime.WithPeerIdentityService(destinationPeers))
+	if err != nil {
+		return err
+	}
+	provider := &scriptedProvider{responses: []*inference.Response{{Content: "fresh destination response"}}}
+	handler := interaction.New(destinationRaw, provider, logger.New(logger.ErrorLevel, io.Discard), interaction.WithModelConfiguration(acceptanceModel()))
+	router, err := services.InteractionRouter(handler)
+	if err != nil {
+		return err
+	}
+	primaryAuthority, err := peerfixture.PrimaryAuthority(ctx, destinationPeers, string(bootstrap.PeerID))
+	if err != nil {
+		return err
+	}
+	runtime, err := coreruntime.NewGatewayRuntime(ctx, services, destinationRaw.(sessionevent.Store), destinationRaw.(permissionrequest.Store), resolver, router, actionpolicy.Default(), coreruntime.WithPermissionDecisionAuthority(primaryAuthority))
+	if err != nil {
+		return err
+	}
+	defer runtime.Shutdown(context.Background())
+	adapter := &simulatedGateway{id: "migration-gateway"}
+	if err = runtime.Register(ctx, adapter); err != nil {
+		return err
+	}
+	event := events.NewDollMessage("post-migration-chat", dollID, "hello after migration")
+	response, err := adapter.endpoint().HandlePlatformMessage(ctx, "fresh/destination/chat", gateway.VerifiedSender{Platform: "acceptance", SubjectID: "primary-account"}, &event)
+	if err != nil || response == nil || response.Event == nil || response.Event.CorrelationID != event.ID {
+		return fmt.Errorf("fresh chat response=%+v err=%v", response, err)
+	}
+	participants := services.Sessions().(session.ParticipantService)
+	bindings, err := participants.ListParticipants(ctx, response.SessionID)
+	if err != nil || len(bindings) != 1 || string(bindings[0].PrincipalID) != string(bootstrap.PeerID) {
+		return fmt.Errorf("migrated participant=%+v err=%v", bindings, err)
+	}
+	return nil
+}
+
+func acceptanceSkillConfiguration(path string) skill.Configuration {
+	configuration := skill.DefaultConfiguration()
+	configuration.Directory = path
+	return configuration
+}
+
+func writeAcceptanceSkill(root string) error {
+	directory := filepath.Join(root, "portable-acceptance")
+	if err := os.MkdirAll(filepath.Join(directory, "assets"), 0o700); err != nil {
+		return err
+	}
+	document := "---\nname: portable-acceptance\ndescription: Portable acceptance knowledge.\nmetadata:\n  neondoll.revision: \"1\"\n---\n\nUse the migrated knowledge."
+	if err := os.WriteFile(filepath.Join(directory, "SKILL.md"), []byte(document), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(directory, "assets", "marker.bin"), []byte{0, 1, 0xff}, 0o600)
 }
 
 type scriptedProvider struct {

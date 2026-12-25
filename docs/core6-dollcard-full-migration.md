@@ -34,19 +34,37 @@ remain quarantined, so grants cannot become effective merely by serialization
 and unresolved prohibitions continue to fail closed.
 
 Primary allegiance is preserved as the same logical Peer and is never reset by
-restore. The current M10.3 credential representation intentionally contains
-metadata, not passphrase verifiers or TOTP seeds. Consequently a clean
-destination reports `requires_destination_setup`; operational recovery requires
-fresh destination authentication plus the source-authenticated,
-operation-bound continuity proof described in the Peer portability contract.
-Producing and consuming that offline recovery proof is the remaining release
-limitation: it cannot be replaced by administrator access, archive possession,
-or a unilateral allegiance reset.
+restore. Before export, the current Primary authenticates with an enrolled
+credential and supplies a separate, high-entropy recovery proof. Core consumes
+that authentication at the export boundary and places only a salted Argon2id
+verifier and the Primary's portable binding coordinates in the card. The proof
+itself must be retained independently; possession of the card is insufficient.
+On the clean destination, the proof authorizes creation of one destination
+credential and one binding for the already-active logical Primary. Recovery is
+single-use, does not alter allegiance, and offers no administrator override.
 
-## Standalone tooling follow-up
+## Durable activation lifecycle
 
-Once the recovery-proof envelope is finalized, standalone DollCard tooling
-must call these same entry points, surface slice reports and limitations
-verbatim, use restrictive file permissions, and avoid logging archive payloads.
-It must not reimplement ZIP validation or treat a partial card as a complete
-migration.
+Full restore is a durable state machine: `restoring`, `awaiting_recovery`, then
+`active`. Each independently committed section is checkpointed. Core daemon
+startup, initial Primary bootstrap, normal Interaction, and autonomous cognition
+remain unavailable until the migration is `active`. An interruption leaves the
+destination blocked after restart; replaying the identical archive resumes its
+remaining stages. A conflicting archive is rejected. Pending Intentions are
+also marked `requires_review`, so activation does not recreate a source-local
+permission continuation or automatically repeat a consequential action.
+
+Reports deliberately separate three questions: archive `coverage` says whether
+the card represents the full contract, `data` says which restore stages and
+provider records completed, and `operational` says whether this installation is
+ready to run. Memory rejection, unsupported content, incomplete streams, and
+lossy transformation make data restoration incomplete and prevent activation.
+
+## Production administration
+
+`neondollcard export`, `restore`, `recover`, and `status` call the same unified
+entry points and SQLite lifecycle used by the daemon. Credential and recovery
+values are read from named environment variables, never command-line arguments
+or result payloads. Export writes a mode-0600 temporary file, synchronizes it,
+and publishes it atomically. V1 and partial v2 cards remain readable but are
+reported as ineligible for this full restore path.

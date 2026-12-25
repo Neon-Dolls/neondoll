@@ -153,6 +153,12 @@ func createSchema(db *sql.DB) error {
 		FOREIGN KEY(doll_id) REFERENCES dolls(doll_id))`); err != nil {
 		return fmt.Errorf("dollcard_opaque_sections table: %v", err)
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dollcard_full_migrations (
+		doll_id TEXT PRIMARY KEY, restore_id TEXT NOT NULL, status TEXT NOT NULL,
+		stages_json BLOB NOT NULL DEFAULT '{}', recovery_json BLOB, report_json BLOB NOT NULL DEFAULT '{}',
+		recovery_consumed_at TEXT, updated_at TEXT NOT NULL)`); err != nil {
+		return fmt.Errorf("dollcard_full_migrations table: %v", err)
+	}
 
 	// Migrate JSON columns for Drives and Goals (Phase 2).
 	// Use PRAGMA table_info to detect whether each column already exists

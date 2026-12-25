@@ -261,6 +261,14 @@ func run() int {
 	if dollID == "" {
 		dollID = "default"
 	}
+	if gate, ok := store.(interface {
+		RequireDollOperational(context.Context, string) error
+	}); ok {
+		if gateErr := gate.RequireDollOperational(context.Background(), dollID); gateErr != nil {
+			log.Error("Doll migration is not operational", map[string]any{"doll_id": dollID, "error": gateErr.Error()})
+			return 1
+		}
+	}
 	// Create the base context before reconstructing Doll-scoped identity state.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
