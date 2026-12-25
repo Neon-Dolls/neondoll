@@ -56,16 +56,17 @@ PY
 
 combined=TestCombinedTerminalExecutionRecovery
 daemon=TestDaemonLocalChatDetachesAndResumes
+restart=TestDaemonChatAcrossProcessRestart
 (
     cd -- "$body_root"
     "$go_cmd" build -o "$NEONDOLL_SHELLBODY" ./cmd/neondoll-shellbody
     "$go_cmd" test -overlay "$bin/overlay.json" -v -tags=integration -count=1 \
-        -run "^($combined|$daemon)$" ./test/deploy/combined
+        -run "^($combined|$daemon|$restart)$" ./test/deploy/combined
 ) | tee "$bin/tests.log"
 
 # go test can exit zero when -run matches nothing or a test skips.
-for scenario in "$combined" "$daemon"; do
-    if ! grep -qE "^--- PASS: $scenario[[:space:]]" "$bin/tests.log"; then
+for scenario in "$combined" "$daemon" "$restart" "$restart/resume" "$restart/refusal_then_replacement"; do
+    if ! grep -qE "^[[:blank:]]*--- PASS: $scenario[[:blank:]]" "$bin/tests.log"; then
         echo "Required Shell Body scenario did not pass: $scenario" >&2
         exit 1
     fi
