@@ -114,6 +114,32 @@ type Server struct {
 	// writeJSONFn is a test hook. When set, writeJSON delegates to it
 	// instead of writing to the real WebSocket connection.
 	writeJSONFn func(cc *clientConn, event events.Event) error
+	sensorSeen  map[string]sensorAck
+}
+
+type sensorObservation struct {
+	Version         int    `json:"version"`
+	Type            string `json:"type"`
+	ID              string `json:"id"`
+	BodyID          string `json:"body_id,omitempty"`
+	Sensor          string `json:"sensor"`
+	DeduplicationID string `json:"deduplication_id"`
+	Payload         struct {
+		PlaceID          string    `json:"place_id"`
+		PlaceName        string    `json:"place_name"`
+		Transition       string    `json:"transition"`
+		ObservedAt       time.Time `json:"observed_at"`
+		AccuracyMeters   float64   `json:"accuracy_meters"`
+		Latitude         float64   `json:"latitude"`
+		Longitude        float64   `json:"longitude"`
+		SavedPlaceCenter any       `json:"saved_place_center,omitempty"`
+	} `json:"payload"`
+}
+type sensorAck struct {
+	Version       int    `json:"version"`
+	Type          string `json:"type"`
+	ObservationID string `json:"observation_id"`
+	Status        string `json:"status"`
 }
 
 // clientConn tracks a single WebSocket connection.
@@ -174,12 +200,13 @@ type Config struct {
 func New(cfg Config, log Logger, handler SelectedSessionHandler) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
-		conns:     make(map[string]*clientConn),
-		execution: make(map[string]*clientConn),
-		log:       log,
-		listen:    cfg.Listen,
-		mux:       mux,
-		handler:   handler,
+		conns:      make(map[string]*clientConn),
+		execution:  make(map[string]*clientConn),
+		log:        log,
+		listen:     cfg.Listen,
+		mux:        mux,
+		handler:    handler,
+		sensorSeen: make(map[string]sensorAck),
 	}
 	if cfg.AuthenticateExecution != nil {
 		s.authenticateExecution = cfg.AuthenticateExecution
@@ -530,6 +557,31 @@ func (s *Server) readLoop(cc *clientConn) {
 		}
 		if envelope.Type == string(execution.TypeRequest) {
 			s.log.Warn("ws rejected execution request from Body connection", map[string]any{"id": cc.id})
+			continue
+		}
+		if envelope.Type == "body.sensor.observation" {
+			if cc.bodyID == "" {
+				return
+			}
+			var observation sensorObservation
+			if json.Unmarshal(message, &observation) != nil || observation.ID == "" || observation.DeduplicationID == "" || observation.Sensor != "location.place" || observation.Payload.PlaceID == "" || observation.Payload.PlaceName == "" || (observation.Payload.Transition != "enter" && observation.Payload.Transition != "exit") || observation.Payload.ObservedAt.IsZero() || observation.Payload.AccuracyMeters < 0 {
+				continue
+			}
+			// Body identity is transport authority; the wire claim is never trusted.
+			observation.BodyID = cc.bodyID
+			key := cc.bodyID + "\x00" + observation.DeduplicationID
+			s.mu.Lock()
+			ack, duplicate := s.sensorSeen[key]
+			if !duplicate {
+				ack = sensorAck{Version: 1, Type: "body.sensor.ack", ObservationID: observation.ID, Status: "accepted"}
+				s.sensorSeen[key] = ack
+			} else {
+				ack.Status = "duplicate"
+			}
+			s.mu.Unlock()
+			if s.writeValue(cc, ack) != nil {
+				return
+			}
 			continue
 		}
 		if isSessionControlType(envelope.Type) {

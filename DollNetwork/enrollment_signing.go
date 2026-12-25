@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 const signingDomain = "NEONDOLL-SIGN-V1\x00"
@@ -19,6 +21,36 @@ const (
 
 type SignedField struct {
 	Value []byte
+}
+
+func SignEnrollmentNetwork(privateKey ed25519.PrivateKey, coreID, bodyID, membership string, value *EnrollmentNetworkProvision) error {
+	if value == nil || len(value.BodyAddresses) != 1 || len(value.CoreAddresses) != 1 {
+		return errors.New("dollnetwork: invalid network provision")
+	}
+	wg, err := DecodeWgPublicKey(value.CoreWGPublicKey)
+	if err != nil {
+		return err
+	}
+	f, err := fields(coreID, bodyID, membership, value.BodyAddresses[0], value.CoreAddresses[0], wg, value.CoreUDPEndpoint, strconv.Itoa(value.DollLinkPort), strings.Join(value.AllowedIPs, ","))
+	if err != nil {
+		return err
+	}
+	return sign(privateKey, "enrollment.network", &value.Signature, f...)
+}
+
+func VerifyEnrollmentNetwork(publicKey ed25519.PublicKey, coreID, bodyID, membership string, value EnrollmentNetworkProvision) error {
+	wg, err := DecodeWgPublicKey(value.CoreWGPublicKey)
+	if err != nil {
+		return err
+	}
+	if len(value.BodyAddresses) != 1 || len(value.CoreAddresses) != 1 {
+		return errors.New("dollnetwork: invalid network provision")
+	}
+	f, err := fields(coreID, bodyID, membership, value.BodyAddresses[0], value.CoreAddresses[0], wg, value.CoreUDPEndpoint, strconv.Itoa(value.DollLinkPort), strings.Join(value.AllowedIPs, ","))
+	if err != nil {
+		return err
+	}
+	return verify(publicKey, "enrollment.network", value.Signature, f...)
 }
 
 func StringField(value string) (SignedField, error) {

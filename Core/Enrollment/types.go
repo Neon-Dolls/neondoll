@@ -134,9 +134,11 @@ func (denyOwnerAuthorizer) AuthorizeEnrollment(context.Context, string, OwnerAct
 }
 
 type Config struct {
-	PendingLifetime time.Duration
-	MaxPending      int
-	MaxAttempts     int
+	PendingLifetime         time.Duration
+	MaxPending              int
+	MaxAttempts             int
+	DirectWireGuardEndpoint string
+	DollLinkPort            int
 }
 
 func DefaultConfig() Config {
