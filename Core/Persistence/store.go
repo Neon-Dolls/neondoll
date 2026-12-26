@@ -401,6 +401,23 @@ func createSchema(db *sql.DB) error {
 		return fmt.Errorf("permission_request_presentations table: %v", err)
 	}
 
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS body_sensor_observations (
+			body_id TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			observation_json TEXT NOT NULL,
+			delivered INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			delivered_at TEXT,
+			PRIMARY KEY (body_id, event_id)
+		);
+		CREATE INDEX IF NOT EXISTS body_sensor_observations_pending
+			ON body_sensor_observations(delivered, created_at, body_id, event_id);
+	`)
+	if err != nil {
+		return fmt.Errorf("body_sensor_observations table: %v", err)
+	}
+
 	return nil
 }
 

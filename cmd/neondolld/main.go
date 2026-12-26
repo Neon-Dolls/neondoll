@@ -364,7 +364,12 @@ func main() {
 	log.Info("Gateway runtime ready")
 
 	// Create WebSocket transport.
-	wsCfg := ws.Config{Listen: listenAddr}
+	sensorStore, ok := store.(ws.SensorObservationStore)
+	if !ok {
+		log.Error("store does not implement sensor observation persistence")
+		os.Exit(1)
+	}
+	wsCfg := ws.Config{Listen: listenAddr, SensorObservationStore: sensorStore}
 	wsServer := ws.New(wsCfg, log, bodyIngress)
 	invitationStore, ok := store.(invitation.Store)
 	if !ok {
