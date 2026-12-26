@@ -218,6 +218,15 @@ func (s *store) CompleteDollCardPrimaryRecovery(ctx context.Context, dollID stri
 	if json.Unmarshal(stateJSON, &primary) != nil || primary.PeerID != artifact.PrimaryPeerID {
 		return peer.ErrStalePrimary
 	}
+	var evidenceJSON []byte
+	if err = w.conn.QueryRowContext(ctx, `SELECT evidence_json FROM peer_evidence WHERE doll_id=? AND evidence_id=?`, dollID, binding.Evidence.EvidenceID).Scan(&evidenceJSON); err != nil {
+		return peer.ErrInsufficientAssurance
+	}
+	var observed peer.TransportEvidence
+	if json.Unmarshal(evidenceJSON, &observed) != nil || !observed.AuthenticatedAt.Equal(binding.Evidence.AuthenticatedAt) || observed.FreshUntil == nil || !observed.FreshUntil.After(at) ||
+		observed.GatewayInstance != binding.Evidence.GatewayInstance || observed.Transport != binding.Evidence.Transport || observed.AccountNamespace != binding.Evidence.AccountNamespace || observed.AccountSubject != binding.Evidence.AccountSubject {
+		return peer.ErrInsufficientAssurance
+	}
 	bindingJSON, _ := json.Marshal(binding)
 	_, err = w.conn.ExecContext(ctx, `INSERT INTO peer_bindings(doll_id,binding_id,peer_id,gateway_instance,transport,account_namespace,account_subject,binding_json) VALUES(?,?,?,?,?,?,?,?)`, dollID, binding.BindingID, binding.PeerID, binding.Evidence.GatewayInstance, binding.Evidence.Transport, binding.Claim.Namespace, binding.Claim.Subject, bindingJSON)
 	if err != nil {
