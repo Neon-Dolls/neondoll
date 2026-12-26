@@ -364,7 +364,12 @@ func main() {
 	log.Info("Gateway runtime ready")
 
 	// Create WebSocket transport.
-	wsCfg := ws.Config{Listen: listenAddr}
+	sensorStore, ok := store.(ws.SensorObservationStore)
+	if !ok {
+		log.Error("store does not implement sensor observation persistence")
+		os.Exit(1)
+	}
+	wsCfg := ws.Config{Listen: listenAddr, DollID: dollState.Identity.DollID, SensorObservationStore: sensorStore}
 	wsServer := ws.New(wsCfg, log, bodyIngress)
 	invitationStore, ok := store.(invitation.Store)
 	if !ok {
@@ -378,7 +383,11 @@ func main() {
 	}
 	invitationService := invitation.NewService(invitationStore, invitation.RealClock{})
 	ownerBoundary := ownercontrol.NewBoundary()
-	enrollmentService, err := enrollment.NewService(ctx, enrollmentStore, nw, invitationService, ownerBoundary, nil, enrollment.DefaultConfig())
+	enrollmentCfg := enrollment.DefaultConfig()
+	enrollmentCfg.DirectWireGuardEndpoint = cfg.Link.DirectWireGuardEndpoint
+	_, dollLinkPortText, _ := net.SplitHostPort(listenAddr)
+	enrollmentCfg.DollLinkPort, _ = strconv.Atoi(dollLinkPortText)
+	enrollmentService, err := enrollment.NewService(ctx, enrollmentStore, nw, invitationService, ownerBoundary, nil, enrollmentCfg)
 	if err != nil {
 		log.Error("Body enrollment service setup error", map[string]any{"error": err.Error()})
 		os.Exit(1)

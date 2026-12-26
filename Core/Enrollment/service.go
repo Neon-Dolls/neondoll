@@ -209,7 +209,8 @@ func (s *Service) Redeem(ctx context.Context, request dollnetwork.EnrollmentRede
 			return nil, ErrUnauthorized
 		}
 		if existing.Status == StatusEnrolled {
-			return s.store.GetReceipt(ctx, request.RequestID)
+			receipt, err := s.store.GetReceipt(ctx, request.RequestID)
+			return s.withNetwork(receipt), err
 		}
 		inv, err = s.invitations.Validate(ctx, request.InvitationID, request.InvitationSecret)
 		if err != nil {
@@ -227,7 +228,7 @@ func (s *Service) Redeem(ctx context.Context, request dollnetwork.EnrollmentRede
 	}
 	if err := s.store.CreatePending(ctx, pending); err != nil {
 		if receipt, getErr := s.store.GetReceipt(ctx, request.RequestID); getErr == nil && receipt != nil {
-			return receipt, nil
+			return s.withNetwork(receipt), nil
 		}
 		return nil, ErrReplayed
 	}
@@ -443,7 +444,23 @@ func (s *Service) completeLocked(ctx context.Context, pending *PendingEnrollment
 		}
 		return nil, err
 	}
-	return receipt, nil
+	return s.withNetwork(receipt), nil
+}
+
+func (s *Service) withNetwork(receipt *dollnetwork.EnrollmentReceipt) *dollnetwork.EnrollmentReceipt {
+	if receipt == nil || s.config.DirectWireGuardEndpoint == "" || s.config.DollLinkPort <= 0 {
+		return receipt
+	}
+	m := s.network.GetMembership(network.PeerID(receipt.MembershipReference))
+	if m == nil {
+		return receipt
+	}
+	coreKey, _ := dollnetwork.EncodeWgPublicKey(s.network.Core.PublicKey[:])
+	p := &dollnetwork.EnrollmentNetworkProvision{BodyAddresses: []string{m.OverlayAddress.String() + "/128"}, CoreAddresses: []string{s.network.Core.OverlayAddress.String()}, CoreWGPublicKey: coreKey, CoreUDPEndpoint: s.config.DirectWireGuardEndpoint, DollLinkPort: s.config.DollLinkPort, AllowedIPs: []string{s.network.Core.OverlayPrefix.String()}}
+	if dollnetwork.SignEnrollmentNetwork(s.identity.PrivateKey, receipt.CoreID, receipt.BodyID, receipt.MembershipReference, p) == nil {
+		receipt.Network = p
+	}
+	return receipt
 }
 
 func (s *Service) codeVerifier(code string) []byte {

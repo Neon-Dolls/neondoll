@@ -124,7 +124,8 @@ type InferenceConfig struct {
 
 // LinkConfig for transport connectivity.
 type LinkConfig struct {
-	WebSocket WebSocketConfig `json:"websocket"`
+	WebSocket               WebSocketConfig `json:"websocket"`
+	DirectWireGuardEndpoint string          `json:"direct_wireguard_endpoint,omitempty"`
 }
 
 // WebSocketConfig for the WS server.

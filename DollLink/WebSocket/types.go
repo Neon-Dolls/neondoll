@@ -114,6 +114,44 @@ type Server struct {
 	// writeJSONFn is a test hook. When set, writeJSON delegates to it
 	// instead of writing to the real WebSocket connection.
 	writeJSONFn func(cc *clientConn, event events.Event) error
+	sensorStore SensorObservationStore
+	dollID      string
+}
+
+type SensorObservation struct {
+	Version         int    `json:"version"`
+	Type            string `json:"type"`
+	ID              string `json:"id"`
+	BodyID          string `json:"body_id,omitempty"`
+	Sensor          string `json:"sensor"`
+	DeduplicationID string `json:"deduplication_id"`
+	Payload         struct {
+		PlaceID          string    `json:"place_id"`
+		PlaceName        string    `json:"place_name"`
+		Transition       string    `json:"transition"`
+		ObservedAt       time.Time `json:"observed_at"`
+		AccuracyMeters   float64   `json:"accuracy_meters"`
+		Latitude         float64   `json:"latitude"`
+		Longitude        float64   `json:"longitude"`
+		SavedPlaceCenter any       `json:"saved_place_center,omitempty"`
+	} `json:"payload"`
+}
+type SensorAck struct {
+	Version       int    `json:"version"`
+	Type          string `json:"type"`
+	ObservationID string `json:"observation_id"`
+	Status        string `json:"status"`
+}
+
+type SensorAdmission struct {
+	Observation SensorObservation
+	Delivered   bool
+	Duplicate   bool
+}
+
+type SensorObservationStore interface {
+	AdmitSensorObservation(context.Context, string, SensorObservation) (SensorAdmission, error)
+	CommitSensorObservation(context.Context, string, string, string) error
 }
 
 // clientConn tracks a single WebSocket connection.
@@ -141,7 +179,9 @@ type cachedSessionResponse struct {
 
 // Config for the WS server.
 type Config struct {
-	Listen string
+	Listen                 string
+	DollID                 string
+	SensorObservationStore SensorObservationStore
 
 	// AuthenticateExecution may bind a stable, authenticated Body identity to
 	// a connection. The callback is a trust boundary: it must authenticate the
@@ -174,12 +214,14 @@ type Config struct {
 func New(cfg Config, log Logger, handler SelectedSessionHandler) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
-		conns:     make(map[string]*clientConn),
-		execution: make(map[string]*clientConn),
-		log:       log,
-		listen:    cfg.Listen,
-		mux:       mux,
-		handler:   handler,
+		conns:       make(map[string]*clientConn),
+		execution:   make(map[string]*clientConn),
+		log:         log,
+		listen:      cfg.Listen,
+		mux:         mux,
+		handler:     handler,
+		sensorStore: cfg.SensorObservationStore,
+		dollID:      cfg.DollID,
 	}
 	if cfg.AuthenticateExecution != nil {
 		s.authenticateExecution = cfg.AuthenticateExecution
@@ -532,6 +574,40 @@ func (s *Server) readLoop(cc *clientConn) {
 			s.log.Warn("ws rejected execution request from Body connection", map[string]any{"id": cc.id})
 			continue
 		}
+		if envelope.Type == "body.sensor.observation" {
+			if cc.bodyID == "" {
+				return
+			}
+			var observation SensorObservation
+			if json.Unmarshal(message, &observation) != nil || observation.ID == "" || observation.DeduplicationID == "" || observation.Sensor != "location.place" || observation.Payload.PlaceID == "" || observation.Payload.PlaceName == "" || (observation.Payload.Transition != "enter" && observation.Payload.Transition != "exit") || observation.Payload.ObservedAt.IsZero() || observation.Payload.AccuracyMeters < 0 {
+				continue
+			}
+			// Body identity is transport authority; the wire claim is never trusted.
+			observation.BodyID = cc.bodyID
+			if s.sensorStore == nil {
+				continue
+			}
+			admission, err := s.sensorStore.AdmitSensorObservation(context.Background(), cc.bodyID, observation)
+			if err != nil {
+				s.log.Warn("ws sensor observation persistence failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			if !admission.Delivered {
+				if err := s.sensorStore.CommitSensorObservation(context.Background(), cc.bodyID, observation.ID, s.dollID); err != nil {
+					s.log.Warn("ws sensor observation delivery commit failed", map[string]any{"error": err.Error()})
+					continue
+				}
+			}
+			status := "accepted"
+			if admission.Duplicate {
+				status = "duplicate"
+			}
+			ack := SensorAck{Version: 1, Type: "body.sensor.ack", ObservationID: observation.ID, Status: status}
+			if s.writeValue(cc, ack) != nil {
+				return
+			}
+			continue
+		}
 		if isSessionControlType(envelope.Type) {
 			var request sessioncontrol.Request
 			if err := json.Unmarshal(message, &request); err != nil {
@@ -573,6 +649,7 @@ func (s *Server) readLoop(cc *clientConn) {
 				continue
 			}
 			response, selectedSessionID := handler.HandleSessionControl(context.Background(), cc.bodyID, cc.selectedSessionID, request)
+			response.Payload.DollID = s.dollID
 			if request.ID != "" {
 				if cc.sessionResponses == nil {
 					cc.sessionResponses = make(map[string]cachedSessionResponse)

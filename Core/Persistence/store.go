@@ -401,6 +401,39 @@ func createSchema(db *sql.DB) error {
 		return fmt.Errorf("permission_request_presentations table: %v", err)
 	}
 
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS body_sensor_observations (
+			body_id TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			observation_json TEXT NOT NULL,
+			doll_id TEXT NOT NULL DEFAULT '',
+			memory_id TEXT NOT NULL DEFAULT '',
+			delivered INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			delivered_at TEXT,
+			PRIMARY KEY (body_id, event_id)
+		);
+		CREATE INDEX IF NOT EXISTS body_sensor_observations_pending
+			ON body_sensor_observations(delivered, created_at, body_id, event_id);
+	`)
+	if err != nil {
+		return fmt.Errorf("body_sensor_observations table: %v", err)
+	}
+	for _, column := range []struct{ name, statement string }{
+		{"doll_id", "ALTER TABLE body_sensor_observations ADD COLUMN doll_id TEXT NOT NULL DEFAULT ''"},
+		{"memory_id", "ALTER TABLE body_sensor_observations ADD COLUMN memory_id TEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, inspectErr := columnExists(db, "body_sensor_observations", column.name)
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if !exists {
+			if _, alterErr := db.Exec(column.statement); alterErr != nil {
+				return fmt.Errorf("body_sensor_observations %s: %v", column.name, alterErr)
+			}
+		}
+	}
+
 	return nil
 }
 

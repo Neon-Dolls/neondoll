@@ -75,6 +75,7 @@ type Response struct {
 type ResponsePayload struct {
 	Operation MessageType `json:"operation"`
 	Status    Status      `json:"status"`
+	DollID    string      `json:"doll_id,omitempty"`
 	Session   *Session    `json:"session,omitempty"`
 	Sessions  []Session   `json:"sessions,omitempty"`
 	Error     *Error      `json:"error,omitempty"`

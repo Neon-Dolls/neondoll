@@ -58,16 +58,27 @@ type EnrollmentResultRequest struct {
 }
 
 type EnrollmentReceipt struct {
-	Version                  int       `json:"version"`
-	RequestID                string    `json:"request_id"`
-	Status                   string    `json:"status"`
-	BodyID                   string    `json:"body_id"`
-	CoreID                   string    `json:"core_id"`
-	BodyPublicKeyFingerprint string    `json:"body_public_key_fingerprint"`
-	Permissions              []string  `json:"permissions"`
-	MembershipReference      string    `json:"membership_reference"`
-	IssuedAt                 time.Time `json:"issued_at"`
-	Signature                string    `json:"signature"`
+	Version                  int                         `json:"version"`
+	RequestID                string                      `json:"request_id"`
+	Status                   string                      `json:"status"`
+	BodyID                   string                      `json:"body_id"`
+	CoreID                   string                      `json:"core_id"`
+	BodyPublicKeyFingerprint string                      `json:"body_public_key_fingerprint"`
+	Permissions              []string                    `json:"permissions"`
+	MembershipReference      string                      `json:"membership_reference"`
+	IssuedAt                 time.Time                   `json:"issued_at"`
+	Signature                string                      `json:"signature"`
+	Network                  *EnrollmentNetworkProvision `json:"network,omitempty"`
+}
+
+type EnrollmentNetworkProvision struct {
+	BodyAddresses   []string `json:"body_addresses"`
+	CoreAddresses   []string `json:"core_addresses"`
+	CoreWGPublicKey string   `json:"core_wg_public_key"`
+	CoreUDPEndpoint string   `json:"core_udp_endpoint"`
+	DollLinkPort    int      `json:"doll_link_port"`
+	AllowedIPs      []string `json:"allowed_ips"`
+	Signature       string   `json:"signature"`
 }
 
 type EnrollmentResultResponse struct {
