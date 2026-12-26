@@ -36,7 +36,22 @@ type GatewayIngress struct {
 	router       SessionRouter
 	authorizer   SessionAuthorizer
 	decisions    PermissionDecisionHandler
+	recoveryOnly bool
 }
+
+// NewRecoveryGatewayIngress records trusted Gateway observations but never
+// routes content into cognition. Once an observation was durably recorded,
+// an unmapped or invalid association is terminal for that inbound message;
+// resolver/storage failures remain retryable infrastructure failures.
+func NewRecoveryGatewayIngress(gateway externalidentity.GatewayInstanceID, resolver externalidentity.Resolver, participants session.ParticipantService, router SessionRouter) (*GatewayIngress, error) {
+	ingress, err := NewGatewayIngress(gateway, resolver, participants, router)
+	if err == nil {
+		ingress.recoveryOnly = true
+	}
+	return ingress, err
+}
+
+func (i *GatewayIngress) ObservationOnly() bool { return i != nil && i.recoveryOnly }
 
 func NewGatewayIngress(gateway externalidentity.GatewayInstanceID, resolver externalidentity.Resolver, participants session.ParticipantService, router SessionRouter, decisions ...PermissionDecisionHandler) (*GatewayIngress, error) {
 	if strings.TrimSpace(string(gateway)) == "" || resolver == nil || participants == nil || router == nil {

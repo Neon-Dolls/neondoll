@@ -27,6 +27,7 @@ type routingIngress interface {
 type responseIngress interface {
 	EmitInteractionResponse(context.Context, session.ID, *events.Event) error
 }
+type observationOnlyIngress interface{ ObservationOnly() bool }
 type adapterDispatchKey struct{}
 type deliveryCommand struct {
 	ctx      context.Context
@@ -150,6 +151,11 @@ func (a *GatewayAdapter) dispatch(ctx context.Context, messages []GuestMessage, 
 			continue
 		}
 		if !a.pendingContains(id) {
+			if observationOnly, ok := a.ingress.(observationOnlyIngress); ok && observationOnly.ObservationOnly() {
+				incoming.Text = ""
+				incoming.Media = nil
+				message.Payload, _ = json.Marshal(incoming)
+			}
 			a.pending = append(a.pending, message)
 			if err := a.persistPending(ctx); err != nil {
 				a.setError(err)

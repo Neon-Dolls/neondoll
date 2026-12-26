@@ -37,6 +37,12 @@ type Managed struct {
 }
 
 func (m *Managed) Name() string { return m.name }
+func (m *Managed) DollID() string {
+	if identified, ok := m.Provider.(interface{ DollID() string }); ok {
+		return identified.DollID()
+	}
+	return ""
+}
 func (m *Managed) Close() error {
 	if m == nil {
 		return nil

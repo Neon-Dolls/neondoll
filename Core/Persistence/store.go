@@ -147,6 +147,24 @@ func createSchema(db *sql.DB) error {
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dollcard_opaque_sections (
+		doll_id TEXT NOT NULL, section_id TEXT NOT NULL, index_json BLOB NOT NULL,
+		payloads_json BLOB NOT NULL, PRIMARY KEY(doll_id,section_id),
+		FOREIGN KEY(doll_id) REFERENCES dolls(doll_id))`); err != nil {
+		return fmt.Errorf("dollcard_opaque_sections table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dollcard_full_migrations (
+		doll_id TEXT PRIMARY KEY, restore_id TEXT NOT NULL, status TEXT NOT NULL,
+		stages_json BLOB NOT NULL DEFAULT '{}', recovery_json BLOB, report_json BLOB NOT NULL DEFAULT '{}',
+		recovery_consumed_at TEXT, updated_at TEXT NOT NULL)`); err != nil {
+		return fmt.Errorf("dollcard_full_migrations table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dollcard_authority_resolutions (
+		doll_id TEXT NOT NULL, record_id TEXT NOT NULL, resolution TEXT NOT NULL,
+		resolution_decision_id TEXT, resolved_by TEXT NOT NULL, resolved_at TEXT NOT NULL,
+		PRIMARY KEY(doll_id,record_id))`); err != nil {
+		return fmt.Errorf("dollcard_authority_resolutions table: %v", err)
+	}
 
 	// Migrate JSON columns for Drives and Goals (Phase 2).
 	// Use PRAGMA table_info to detect whether each column already exists
@@ -164,6 +182,7 @@ func createSchema(db *sql.DB) error {
 		{"preferences_json", "ALTER TABLE dolls ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}'"},
 		{"secrets_json", "ALTER TABLE dolls ADD COLUMN secrets_json TEXT NOT NULL DEFAULT '{}'"},
 		{"auth_json", "ALTER TABLE dolls ADD COLUMN auth_json TEXT NOT NULL DEFAULT '{}'"},
+		{"extensions_json", "ALTER TABLE dolls ADD COLUMN extensions_json TEXT NOT NULL DEFAULT '{}'"},
 	}
 	for _, c := range cols {
 		exists, err := columnExists(db, "dolls", c.name)
@@ -710,6 +729,10 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if err != nil {
 		return fmt.Errorf("%w: auth: %v", ErrCannotSave, err)
 	}
+	extensionsJSON, err := json.Marshal(state.ExtensionData)
+	if err != nil {
+		return fmt.Errorf("%w: extensions: %v", ErrCannotSave, err)
+	}
 
 	// Marshal Drives and Goals for JSON columns.
 	// We track whether each was explicitly provided (non-nil Items) so we can
@@ -765,11 +788,11 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	// Determine the final JSON values for drives_json and goals_json columns.
 	// If the caller provided non-nil Items we use the marshaled value;
 	// otherwise we read the existing column to preserve it (nil-preserve semantic).
-	var drivesStr, goalsStr, intentionsStr, avatarStr, preferencesStr, secretsStr, authStr string
+	var drivesStr, goalsStr, intentionsStr, avatarStr, preferencesStr, secretsStr, authStr, extensionsStr string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT drives_json, goals_json, intentions_json, avatar_json, preferences_json, secrets_json, auth_json FROM dolls WHERE doll_id = ?`,
+		`SELECT drives_json, goals_json, intentions_json, avatar_json, preferences_json, secrets_json, auth_json, extensions_json FROM dolls WHERE doll_id = ?`,
 		state.Identity.DollID,
-	).Scan(&drivesStr, &goalsStr, &intentionsStr, &avatarStr, &preferencesStr, &secretsStr, &authStr); err != nil {
+	).Scan(&drivesStr, &goalsStr, &intentionsStr, &avatarStr, &preferencesStr, &secretsStr, &authStr, &extensionsStr); err != nil {
 		if err != sql.ErrNoRows {
 			return fmt.Errorf("%w: read existing drives/goals/intentions: %v", ErrCannotSave, err)
 		}
@@ -781,6 +804,7 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 		preferencesStr = "{}"
 		secretsStr = "{}"
 		authStr = "{}"
+		extensionsStr = "{}"
 	}
 	if hasDrives {
 		drivesStr = string(drivesJSON)
@@ -803,10 +827,13 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 	if hasAuth {
 		authStr = string(authJSON)
 	}
+	if state.ExtensionData != nil {
+		extensionsStr = string(extensionsJSON)
+	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, secrets_json, auth_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO dolls (doll_id, version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, secrets_json, auth_json, extensions_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(doll_id) DO UPDATE SET
 			version=excluded.version,
 			identity_json=excluded.identity_json,
@@ -819,10 +846,11 @@ func (s *store) SaveDoll(ctx context.Context, state *dollstate.DollState) error 
 			intentions_json=excluded.intentions_json,
 			secrets_json=excluded.secrets_json,
 			auth_json=excluded.auth_json,
+			extensions_json=excluded.extensions_json,
 			updated_at=excluded.updated_at`,
 		state.Identity.DollID, state.Version,
 		string(identityJSON), string(soulJSON), string(provenanceJSON), string(selfJSON),
-		avatarStr, preferencesStr, drivesStr, goalsStr, intentionsStr, secretsStr, authStr,
+		avatarStr, preferencesStr, drivesStr, goalsStr, intentionsStr, secretsStr, authStr, extensionsStr,
 		now, now,
 	)
 	if err != nil {
@@ -892,10 +920,10 @@ func (s *store) BeginDollCardRestore(ctx context.Context, state *dollstate.DollS
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := conn.ExecContext(ctx, `INSERT INTO dolls
-		(doll_id,version,identity_json,soul_json,provenance_json,self_json,avatar_json,preferences_json,drives_json,goals_json,intentions_json,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(doll_id) DO NOTHING`,
+		(doll_id,version,identity_json,soul_json,provenance_json,self_json,avatar_json,preferences_json,drives_json,goals_json,intentions_json,extensions_json,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(doll_id) DO NOTHING`,
 		state.Identity.DollID, state.Version, encoded.identity, encoded.soul, encoded.provenance, encoded.self,
-		encoded.avatar, encoded.preferences, encoded.drives, encoded.goals, encoded.intentions, now, now)
+		encoded.avatar, encoded.preferences, encoded.drives, encoded.goals, encoded.intentions, encoded.extensions, now, now)
 	if err != nil {
 		return "", fmt.Errorf("%w: create DollCard Doll: %v", ErrCannotSave, err)
 	}
@@ -976,11 +1004,11 @@ func (s *store) LoadDollCardRestoreReport(ctx context.Context, dollID, restoreID
 }
 
 type encodedDollCardState struct {
-	identity, soul, provenance, self, avatar, preferences, drives, goals, intentions string
+	identity, soul, provenance, self, avatar, preferences, drives, goals, intentions, extensions string
 }
 
 func encodeDollCardRestoreState(state *dollstate.DollState) (encodedDollCardState, error) {
-	values := []any{state.Identity, state.Soul, state.Provenance, state.Self, state.Avatar, state.Preferences, state.Drives, state.Goals, state.Intentions}
+	values := []any{state.Identity, state.Soul, state.Provenance, state.Self, state.Avatar, state.Preferences, state.Drives, state.Goals, state.Intentions, state.ExtensionData}
 	encoded := make([]string, len(values))
 	for index, value := range values {
 		data, err := json.Marshal(value)
@@ -989,7 +1017,7 @@ func encodeDollCardRestoreState(state *dollstate.DollState) (encodedDollCardStat
 		}
 		encoded[index] = string(data)
 	}
-	return encodedDollCardState{identity: encoded[0], soul: encoded[1], provenance: encoded[2], self: encoded[3], avatar: encoded[4], preferences: encoded[5], drives: encoded[6], goals: encoded[7], intentions: encoded[8]}, nil
+	return encodedDollCardState{identity: encoded[0], soul: encoded[1], provenance: encoded[2], self: encoded[3], avatar: encoded[4], preferences: encoded[5], drives: encoded[6], goals: encoded[7], intentions: encoded[8], extensions: encoded[9]}, nil
 }
 
 // LoadDoll retrieves a Doll's state by its stable DollID.
@@ -999,16 +1027,16 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	}
 
 	var (
-		version                                int
-		identityJSON, soulJSON, provenanceJSON string
-		selfJSON, avatarJSON, preferencesJSON  string
-		drivesJSON, goalsJSON                  string
-		intentionsJSON, secretsJSON, authJSON  string
+		version                                               int
+		identityJSON, soulJSON, provenanceJSON                string
+		selfJSON, avatarJSON, preferencesJSON                 string
+		drivesJSON, goalsJSON                                 string
+		intentionsJSON, secretsJSON, authJSON, extensionsJSON string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, secrets_json, auth_json
+		`SELECT version, identity_json, soul_json, provenance_json, self_json, avatar_json, preferences_json, drives_json, goals_json, intentions_json, secrets_json, auth_json, extensions_json
 		 FROM dolls WHERE doll_id = ?`, dollID,
-	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &avatarJSON, &preferencesJSON, &drivesJSON, &goalsJSON, &intentionsJSON, &secretsJSON, &authJSON)
+	).Scan(&version, &identityJSON, &soulJSON, &provenanceJSON, &selfJSON, &avatarJSON, &preferencesJSON, &drivesJSON, &goalsJSON, &intentionsJSON, &secretsJSON, &authJSON, &extensionsJSON)
 	if err == sql.ErrNoRows {
 		return nil, ErrDollNotFound
 	}
@@ -1055,6 +1083,11 @@ func (s *store) LoadDoll(ctx context.Context, dollID string) (*dollstate.DollSta
 	if authJSON != "{}" {
 		if err := json.Unmarshal([]byte(authJSON), &state.Auth); err != nil {
 			return nil, fmt.Errorf("%w: auth: %v", ErrCannotDecode, err)
+		}
+	}
+	if extensionsJSON != "{}" && extensionsJSON != "null" {
+		if err := json.Unmarshal([]byte(extensionsJSON), &state.ExtensionData); err != nil {
+			return nil, fmt.Errorf("%w: extensions: %v", ErrCannotDecode, err)
 		}
 	}
 
