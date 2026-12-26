@@ -122,6 +122,18 @@ func exportFullV2File(ctx context.Context, path, dollID string, store FullV2Stor
 }
 
 func RestoreFullV2File(ctx context.Context, path string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, bounds FullV2Bounds) (FullV2RestoreReport, error) {
+	return restoreFullV2File(ctx, path, store, provider, catalog, bounds, nil, "")
+}
+
+// RestoreAuthenticatedMigrationV2File authenticates the exact validated ZIP
+// with independently retained recovery material before the first destination
+// write. It is the production full-migration entry point; RestoreFullV2File is
+// retained for explicitly untrusted/template and test composition.
+func RestoreAuthenticatedMigrationV2File(ctx context.Context, path string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, bounds FullV2Bounds, artifact peer.MigrationRecoveryArtifact, proof string) (FullV2RestoreReport, error) {
+	return restoreFullV2File(ctx, path, store, provider, catalog, bounds, &artifact, proof)
+}
+
+func restoreFullV2File(ctx context.Context, path string, store FullV2Store, provider memory.Provider, catalog *local.Catalog, bounds FullV2Bounds, artifact *peer.MigrationRecoveryArtifact, proof string) (FullV2RestoreReport, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return FullV2RestoreReport{}, err
@@ -134,6 +146,20 @@ func RestoreFullV2File(ctx context.Context, path string, store FullV2Store, prov
 	archive, err := ReadArchive(file, info.Size(), bounds.Archive)
 	if err != nil {
 		return FullV2RestoreReport{}, err
+	}
+	if artifact != nil {
+		extensions, decodeErr := decodeExtensionsV2(archive)
+		if decodeErr != nil {
+			return FullV2RestoreReport{}, decodeErr
+		}
+		recovery, recoveryErr := recoveryFromExtensions(extensions)
+		if recoveryErr != nil || recovery == nil {
+			return FullV2RestoreReport{}, ErrInvalidArchive
+		}
+		archiveID, idErr := stateMemoryRestoreID(archive)
+		if idErr != nil || !artifact.Verify(*recovery, archiveID, proof) {
+			return FullV2RestoreReport{}, ErrInvalidArchive
+		}
 	}
 	return RestoreFullV2(ctx, archive, store, provider, catalog, bounds)
 }

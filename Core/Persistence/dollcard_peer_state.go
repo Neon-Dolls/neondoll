@@ -42,21 +42,34 @@ type PortableQuarantinedRecord struct {
 	Versions []json.RawMessage `json:"versions"`
 }
 
+// PortableAuthorityResolution preserves a destination-authenticated decision
+// about imported authority as migration provenance. A later destination must
+// verify the imported authority again; importing this history never activates
+// a grant or clears a pending prohibition by itself.
+type PortableAuthorityResolution struct {
+	RecordID             string    `json:"record_id"`
+	Resolution           string    `json:"resolution"`
+	ResolutionDecisionID string    `json:"resolution_decision_id,omitempty"`
+	ResolvedBy           peer.ID   `json:"resolved_by"`
+	ResolvedAt           time.Time `json:"resolved_at"`
+}
+
 type PortablePeerAuthorityState struct {
-	Identities           []peer.Identity             `json:"identities"`
-	Relationships        []PortableRelationship      `json:"relationships"`
-	PrimaryEvents        []peer.PrimaryEvent         `json:"primary_events"`
-	Bindings             []peer.Binding              `json:"bindings"`
-	Evidence             []peer.TransportEvidence    `json:"evidence"`
-	Credentials          []PortableCredential        `json:"credentials"`
-	AuthorityDecisions   []peer.AuthorityDecision    `json:"authority_decisions"`
-	DelegationEvents     []peer.DelegationEvent      `json:"delegation_events"`
-	ApprovalConsumptions []peer.ApprovalConsumption  `json:"approval_consumptions"`
-	AuthorityHighWater   time.Time                   `json:"authority_high_water,omitempty"`
-	Secrets              dollstate.Secrets           `json:"secrets"`
-	LegacyOwner          []dollstate.Provenance      `json:"legacy_owner,omitempty"`
-	LegacyAuth           dollstate.Auth              `json:"legacy_auth,omitempty"`
-	Quarantined          []PortableQuarantinedRecord `json:"quarantined,omitempty"`
+	Identities           []peer.Identity               `json:"identities"`
+	Relationships        []PortableRelationship        `json:"relationships"`
+	PrimaryEvents        []peer.PrimaryEvent           `json:"primary_events"`
+	Bindings             []peer.Binding                `json:"bindings"`
+	Evidence             []peer.TransportEvidence      `json:"evidence"`
+	Credentials          []PortableCredential          `json:"credentials"`
+	AuthorityDecisions   []peer.AuthorityDecision      `json:"authority_decisions"`
+	DelegationEvents     []peer.DelegationEvent        `json:"delegation_events"`
+	ApprovalConsumptions []peer.ApprovalConsumption    `json:"approval_consumptions"`
+	AuthorityHighWater   time.Time                     `json:"authority_high_water,omitempty"`
+	Secrets              dollstate.Secrets             `json:"secrets"`
+	LegacyOwner          []dollstate.Provenance        `json:"legacy_owner,omitempty"`
+	LegacyAuth           dollstate.Auth                `json:"legacy_auth,omitempty"`
+	Quarantined          []PortableQuarantinedRecord   `json:"quarantined,omitempty"`
+	AuthorityResolutions []PortableAuthorityResolution `json:"authority_resolutions,omitempty"`
 }
 
 func (s *store) ExportPortablePeerAuthorityState(ctx context.Context, dollID string) (PortablePeerAuthorityState, error) {
@@ -121,6 +134,26 @@ func (s *store) ExportPortablePeerAuthorityState(ctx context.Context, dollID str
 		err = e
 	}
 	if err == nil {
+		rows, e := s.db.QueryContext(ctx, `SELECT record_id,resolution,COALESCE(resolution_decision_id,''),resolved_by,resolved_at FROM dollcard_authority_resolutions WHERE doll_id=? ORDER BY record_id`, dollID)
+		if e != nil {
+			return out, e
+		}
+		for rows.Next() {
+			var v PortableAuthorityResolution
+			var at string
+			if e = rows.Scan(&v.RecordID, &v.Resolution, &v.ResolutionDecisionID, &v.ResolvedBy, &at); e != nil {
+				_ = rows.Close()
+				return out, e
+			}
+			if v.ResolvedAt, e = time.Parse(time.RFC3339Nano, at); e != nil {
+				_ = rows.Close()
+				return out, e
+			}
+			out.AuthorityResolutions = append(out.AuthorityResolutions, v)
+		}
+		if e = rows.Close(); e != nil {
+			return out, e
+		}
 		err = s.mergeQuarantinedPortableState(ctx, dollID, &out)
 	}
 	return out, err
@@ -490,6 +523,17 @@ func (s *store) ImportPortablePeerAuthorityState(ctx context.Context, dollID, im
 		}
 		if _, e = w.conn.ExecContext(ctx, `INSERT INTO dollcard_unverified_records(doll_id,import_id,kind,record_id,record_json) VALUES(?,?,?,?,?)`, dollID, importID, v.Kind, v.RecordID, data); e != nil {
 			return e
+		}
+	}
+	// Resolution history is retained as opaque, untrusted provenance. It does
+	// not populate dollcard_authority_resolutions on this destination.
+	for _, v := range in.AuthorityResolutions {
+		if v.RecordID == "" || (v.Resolution != "dismiss" && v.Resolution != "supersede") || v.ResolvedBy == "" || v.ResolvedAt.IsZero() {
+			return ErrCannotDecode
+		}
+		id := v.RecordID + "@" + v.ResolvedAt.UTC().Format(time.RFC3339Nano)
+		if err = quarantine("authority_resolution", id, v); err != nil {
+			return err
 		}
 	}
 	for i, v := range in.LegacyOwner {

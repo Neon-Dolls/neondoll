@@ -44,6 +44,15 @@ held proof. The card, artifact and proof must be held separately where the
 operator's threat model requires it; card possession alone is insufficient and
 editing either file breaks their binding.
 
+The production restore command authenticates the validated archive before its
+first destination write. It requires the separately stored artifact and proof;
+the artifact MAC binds the exact canonical archive digest, Doll ID, recovery
+ID, and logical Primary ID to recovery metadata inside the archive. Removing
+allegiance or embedded recovery metadata therefore fails authentication rather
+than turning the archive into a new Doll. Applying an untrusted card as a
+template is a distinct, non-migration operation and cannot claim continuity or
+import Primary authority.
+
 The destination accepts recovery only when the persisted migration digest
 matches the artifact and a fresh trusted Gateway observation identifies the
 exact destination account being bound. The destination Gateway/account may
@@ -56,9 +65,12 @@ and offers no administrator override.
 ## Durable activation lifecycle
 
 Full restore is a durable state machine: `restoring`, `awaiting_recovery`, then
-`active`. Each independently committed section is checkpointed. Core daemon
-startup, initial Primary bootstrap, normal Interaction, and autonomous cognition
-remain unavailable until the migration is `active`. An interruption leaves the
+`active`. Each independently committed section is checkpointed. While awaiting
+recovery the daemon starts only a Gateway ingress that records normal trusted
+authentication and accepts `/recover_dollcard` with a JSON proof, method, and
+new-credential payload. It constructs no cognition, ToolExecutor, Body runtime,
+permission replay, autonomous scheduler, normal chat, or Primary bootstrap.
+Those facilities remain unavailable until the migration is `active`. An interruption leaves the
 destination blocked after restart; replaying the identical archive resumes its
 remaining stages. A conflicting archive is rejected. Pending Intentions are
 also marked `requires_review`, so activation does not recreate a source-local
@@ -74,14 +86,23 @@ Imported authority remains quarantined. `core.peers__pending_imported_authority`
 allows inspection; the authenticated current Primary may use
 `core.peers__resolve_imported_authority` to dismiss a record or link it to a
 separately issued destination decision for the exact same scope. The imported
-record is never activated in place.
+record is never activated in place. Destination-authenticated resolution
+history is exported as provenance and becomes quarantined again on the next
+destination. This preserves an A → B → C audit trail without letting B's local
+verification establish trust on C. Versioned quarantine envelopes are decoded
+as sets; supersession is allowed only when the destination decision matches
+every represented version's exact scope.
 
 ## Production administration
 
 `neondollcard export`, `restore`, `recover`, and `status` call the same unified
 entry points and SQLite lifecycle used by the daemon. Credential and recovery
 values are read from named environment variables, never command-line arguments
-or result payloads. Export requires `-recovery-artifact`; recovery requires that
-artifact plus a fresh trusted `-evidence-id`. Export writes mode-0600 temporary
+or result payloads. Export and restore require `-recovery-artifact`; restore
+also requires the independent proof and authenticates the archive before
+mutation. Offline recovery normally proceeds through the daemon's authenticated
+recovery-only Gateway. The administrative `recover` command is only an
+equivalent for fresh evidence already produced by trusted ingress; it cannot
+manufacture an observation. Export writes mode-0600 temporary
 files, synchronizes them, and publishes them atomically. V1 and partial v2 cards remain readable but are
 reported as ineligible for this full restore path.

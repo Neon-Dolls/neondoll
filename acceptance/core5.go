@@ -207,15 +207,26 @@ func runDollCardFullMigration(ctx context.Context) error {
 	if err = destinationRaw.Close(); err != nil {
 		return err
 	}
-	if output, commandErr := acceptanceCommand(ctx, repository, nil, cardBinary, "restore", "-config", destinationConfigPath, "-card", cardPath); commandErr != nil {
+	tamperedArtifactPath := filepath.Join(root, "tampered.recovery.json")
+	tampered := recoveryArtifact
+	tampered.ArchiveID = "tampered-archive"
+	if err = dollcard.WriteMigrationRecoveryArtifact(tamperedArtifactPath, tampered); err != nil {
+		return err
+	}
+	if _, commandErr := acceptanceCommand(ctx, repository, []string{"NEONDOLL_DOLLCARD_RECOVERY=" + recoveryProof}, cardBinary, "restore", "-config", destinationConfigPath, "-card", cardPath, "-recovery-artifact", tamperedArtifactPath); commandErr == nil {
+		return errors.New("tampered recovery material authenticated the migration archive")
+	}
+	if output, commandErr := acceptanceCommand(ctx, repository, []string{"NEONDOLL_DOLLCARD_RECOVERY=" + recoveryProof}, cardBinary, "restore", "-config", destinationConfigPath, "-card", cardPath, "-recovery-artifact", artifactPath); commandErr != nil {
 		return fmt.Errorf("production restore: %v: %s", commandErr, output)
 	}
-	// Production daemon startup must fail while Primary recovery is pending.
+	// Production daemon remains available only as an authenticated recovery
+	// ingress. It must not start normal cognition or bootstrap.
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 3*time.Second)
-	output, commandErr := acceptanceCommand(startupCtx, filepath.Dir(destinationConfigPath), nil, daemonBinary)
+	output, commandErr := acceptanceCommand(startupCtx, filepath.Dir(destinationConfigPath), []string{"NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT=" + artifactPath}, daemonBinary)
+	startupTimedOut := errors.Is(startupCtx.Err(), context.DeadlineExceeded)
 	cancelStartup()
-	if commandErr == nil || errors.Is(startupCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("daemon started incomplete migration: %s", output)
+	if !startupTimedOut || !bytes.Contains(output, []byte("recovery-only Gateway active")) {
+		return fmt.Errorf("daemon did not enter recovery-only mode: %v: %s", commandErr, output)
 	}
 	destinationRaw, err = persistence.NewStore(destinationPath)
 	if err != nil {
@@ -230,20 +241,30 @@ func runDollCardFullMigration(ctx context.Context) error {
 		return err
 	}
 	destinationResolver, err := externalidentity.NewPeerResolver(destinationPeers)
-	if err != nil { return err }
-	_, destinationEvidence, resolutionErr := destinationResolver.ResolveObservation(ctx, externalidentity.PresentedIdentity{Identity: externalidentity.Identity{GatewayInstanceID: "destination-migration-gateway", Platform: "acceptance", SubjectID: "primary-account"}})
-	if !errors.Is(resolutionErr, externalidentity.ErrUnmapped) { return fmt.Errorf("destination authentication observation: %v", resolutionErr) }
-	tamperedArtifactPath := filepath.Join(root, "tampered.recovery.json")
-	tampered := recoveryArtifact
-	tampered.ArchiveID = "tampered-archive"
-	if err = dollcard.WriteMigrationRecoveryArtifact(tamperedArtifactPath, tampered); err != nil {
+	if err != nil {
 		return err
 	}
-	if _, commandErr := acceptanceCommand(ctx, repository, []string{"NEONDOLL_DOLLCARD_RECOVERY=" + recoveryProof, "NEONDOLL_NEW_PRIMARY_CREDENTIAL=" + destinationPassphrase}, cardBinary, "recover", "-config", destinationConfigPath, "-recovery-artifact", tamperedArtifactPath, "-evidence-id", destinationEvidence.EvidenceID); commandErr == nil {
-		return errors.New("tampered recovery artifact was accepted")
+	sessions := session.New(destinationRaw.(session.Store))
+	recoveryHandler, err := interaction.NewRecoveryHandler(destinationPeers, recoveryArtifact)
+	if err != nil {
+		return err
 	}
-	if output, commandErr := acceptanceCommand(ctx, repository, []string{"NEONDOLL_DOLLCARD_RECOVERY=" + recoveryProof, "NEONDOLL_NEW_PRIMARY_CREDENTIAL=" + destinationPassphrase}, cardBinary, "recover", "-config", destinationConfigPath, "-recovery-artifact", artifactPath, "-evidence-id", destinationEvidence.EvidenceID); commandErr != nil {
-		return fmt.Errorf("production recover: %v: %s", commandErr, output)
+	recoveryRouter, err := interaction.NewRouter(sessions, recoveryHandler)
+	if err != nil {
+		return err
+	}
+	ingress, err := interaction.NewGatewayIngress("destination-migration-gateway", destinationResolver, sessions, recoveryRouter)
+	if err != nil {
+		return err
+	}
+	recoverySession, err := sessions.Create(ctx, session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "destination-migration-gateway"}, ExternalConversationRef: "recovery-chat"})
+	if err != nil {
+		return err
+	}
+	recoveryCommand, _ := json.Marshal(map[string]string{"proof": recoveryProof, "method": "passphrase", "credential": destinationPassphrase})
+	recoveryEvent := &events.Event{ID: "recovery-message", Type: events.TypeMessage, Timestamp: time.Now().UTC(), Source: "client", DollID: dollID, Payload: events.MessagePayload{Text: "/recover_dollcard " + string(recoveryCommand)}}
+	if _, err = ingress.HandleVerifiedInteraction(ctx, recoverySession.ID, interaction.VerifiedExternalSender{Platform: "acceptance", SubjectID: "primary-account"}, recoveryEvent); err != nil {
+		return fmt.Errorf("authenticated recovery ingress: %w", err)
 	}
 	if err = destinationRaw.Close(); err != nil {
 		return err

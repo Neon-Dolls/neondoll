@@ -56,12 +56,13 @@ func EncodePeerAuthorityV2(ctx context.Context, dollID string, store PeerAuthori
 		PrimaryEvents []peer.PrimaryEvent                `json:"primary_events"`
 	}{state.Identities, state.Relationships, state.Bindings, state.Evidence, state.Credentials, state.PrimaryEvents}
 	authority := struct {
-		Decisions    []peer.AuthorityDecision                `json:"decisions"`
-		Delegations  []peer.DelegationEvent                  `json:"delegations"`
-		Consumptions []peer.ApprovalConsumption              `json:"consumptions"`
-		HighWater    any                                     `json:"high_water"`
-		Quarantined  []persistence.PortableQuarantinedRecord `json:"quarantined,omitempty"`
-	}{state.AuthorityDecisions, state.DelegationEvents, state.ApprovalConsumptions, state.AuthorityHighWater, state.Quarantined}
+		Decisions    []peer.AuthorityDecision                  `json:"decisions"`
+		Delegations  []peer.DelegationEvent                    `json:"delegations"`
+		Consumptions []peer.ApprovalConsumption                `json:"consumptions"`
+		HighWater    any                                       `json:"high_water"`
+		Quarantined  []persistence.PortableQuarantinedRecord   `json:"quarantined,omitempty"`
+		Resolutions  []persistence.PortableAuthorityResolution `json:"resolutions,omitempty"`
+	}{state.AuthorityDecisions, state.DelegationEvents, state.ApprovalConsumptions, state.AuthorityHighWater, state.Quarantined, state.AuthorityResolutions}
 	setSectionPayload(sections, SectionPeers, map[string][]byte{"peers/peers.json": mustJSON(peers)}, payloads)
 	setSectionPayload(sections, SectionAuthority, map[string][]byte{"authority/authority.json": mustJSON(authority)}, payloads)
 	setSectionPayload(sections, SectionSecrets, map[string][]byte{"secrets/secrets.json": mustJSON(state.Secrets)}, payloads)
@@ -132,11 +133,12 @@ func decodePeerAuthorityState(archive *Archive) (persistence.PortablePeerAuthori
 		PrimaryEvents []peer.PrimaryEvent                `json:"primary_events"`
 	}
 	var authority struct {
-		Decisions    []peer.AuthorityDecision                `json:"decisions"`
-		Delegations  []peer.DelegationEvent                  `json:"delegations"`
-		Consumptions []peer.ApprovalConsumption              `json:"consumptions"`
-		HighWater    json.RawMessage                         `json:"high_water"`
-		Quarantined  []persistence.PortableQuarantinedRecord `json:"quarantined,omitempty"`
+		Decisions    []peer.AuthorityDecision                  `json:"decisions"`
+		Delegations  []peer.DelegationEvent                    `json:"delegations"`
+		Consumptions []peer.ApprovalConsumption                `json:"consumptions"`
+		HighWater    json.RawMessage                           `json:"high_water"`
+		Quarantined  []persistence.PortableQuarantinedRecord   `json:"quarantined,omitempty"`
+		Resolutions  []persistence.PortableAuthorityResolution `json:"resolutions,omitempty"`
 	}
 	if err = decodeOwned(archive, SectionPeers, "peers/peers.json", &peers); err != nil {
 		return state, err
@@ -156,6 +158,7 @@ func decodePeerAuthorityState(archive *Archive) (persistence.PortablePeerAuthori
 	state.Identities, state.Relationships, state.Bindings, state.Evidence, state.Credentials, state.PrimaryEvents = peers.Identities, peers.Relationships, peers.Bindings, peers.Evidence, peers.Credentials, peers.PrimaryEvents
 	state.AuthorityDecisions, state.DelegationEvents, state.ApprovalConsumptions = authority.Decisions, authority.Delegations, authority.Consumptions
 	state.Quarantined = authority.Quarantined
+	state.AuthorityResolutions = authority.Resolutions
 	if len(authority.HighWater) > 0 && string(authority.HighWater) != "null" {
 		if err = json.Unmarshal(authority.HighWater, &state.AuthorityHighWater); err != nil {
 			return state, ErrInvalidArchive
@@ -272,6 +275,11 @@ func validatePeerAuthorityState(dollID string, s persistence.PortablePeerAuthori
 	if err = validateQuarantinedRecords(s.Quarantined); err != nil {
 		return ErrInvalidArchive
 	}
+	for _, value := range s.AuthorityResolutions {
+		if strings.TrimSpace(value.RecordID) == "" || (value.Resolution != "dismiss" && value.Resolution != "supersede") || value.ResolvedBy == "" || value.ResolvedAt.IsZero() || (value.Resolution == "supersede") != (value.ResolutionDecisionID != "") {
+			return ErrInvalidArchive
+		}
+	}
 	quarantined := make(map[string]bool, len(s.Quarantined))
 	for _, value := range s.Quarantined {
 		quarantined[value.Kind+"\x00"+value.RecordID] = true
@@ -366,6 +374,11 @@ func validateQuarantinedRecords(records []persistence.PortableQuarantinedRecord)
 			case "consumption":
 				var value peer.ApprovalConsumption
 				if json.Unmarshal(data, &value) != nil || value.Validate() != nil || value.ConsumptionID != record.RecordID {
+					return ErrInvalidArchive
+				}
+			case "authority_resolution":
+				var value persistence.PortableAuthorityResolution
+				if json.Unmarshal(data, &value) != nil || value.RecordID == "" || (value.Resolution != "dismiss" && value.Resolution != "supersede") || value.ResolvedBy == "" || value.ResolvedAt.IsZero() {
 					return ErrInvalidArchive
 				}
 			default:

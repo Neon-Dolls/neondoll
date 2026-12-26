@@ -118,7 +118,49 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := RestoreFullV2File(ctx, cardPath, destination.(FullV2Store), destinationMemory, destinationCatalog, DefaultFullV2Bounds())
+	// A syntactically valid card with its recovery metadata removed cannot be
+	// reclassified as a new Doll or authenticated by the original artifact.
+	strippedIndex := *archive.Index
+	strippedIndex.Sections = append([]SectionIndex(nil), archive.Index.Sections...)
+	strippedPayloads := make(map[string][]byte, len(archive.Payloads))
+	for path, value := range archive.Payloads {
+		strippedPayloads[path] = append([]byte(nil), value...)
+	}
+	for i := range strippedIndex.Sections {
+		if strippedIndex.Sections[i].Kind == SectionExtensions {
+			strippedIndex.Sections[i].Empty = true
+			for _, entry := range strippedIndex.Sections[i].Entries {
+				delete(strippedPayloads, entry.Path)
+			}
+			strippedIndex.Sections[i].Entries = nil
+		}
+	}
+	strippedPath := filepath.Join(root, "stripped-recovery.dollcard")
+	strippedFile, createErr := os.Create(strippedPath)
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	if createErr = WriteArchiveV2(strippedFile, strippedIndex, strippedPayloads, DefaultImportBounds()); createErr != nil {
+		_ = strippedFile.Close()
+		t.Fatal(createErr)
+	}
+	if createErr = strippedFile.Close(); createErr != nil {
+		t.Fatal(createErr)
+	}
+	if _, err = RestoreAuthenticatedMigrationV2File(ctx, strippedPath, destination.(FullV2Store), destinationMemory, destinationCatalog, DefaultFullV2Bounds(), artifact, "independently held recovery proof"); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("stripped recovery metadata=%v", err)
+	}
+	tamperedArtifact := artifact
+	tamperedArtifact.ArchiveID = strings.Repeat("0", len(tamperedArtifact.ArchiveID))
+	if _, err = RestoreAuthenticatedMigrationV2File(ctx, cardPath, destination.(FullV2Store), destinationMemory, destinationCatalog, DefaultFullV2Bounds(), tamperedArtifact, "independently held recovery proof"); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("tampered archive binding=%v", err)
+	}
+	if _, loadErr := destination.(interface {
+		LoadFullDollCardMigration(context.Context, string) (persistence.DollCardMigration, error)
+	}).LoadFullDollCardMigration(ctx, dollID); !errors.Is(loadErr, sql.ErrNoRows) {
+		t.Fatalf("failed authentication mutated migration state: %v", loadErr)
+	}
+	restored, err := RestoreAuthenticatedMigrationV2File(ctx, cardPath, destination.(FullV2Store), destinationMemory, destinationCatalog, DefaultFullV2Bounds(), artifact, "independently held recovery proof")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -68,12 +68,9 @@ func (s *store) ResolvePendingImportedAuthority(ctx context.Context, dollID, rec
 		}
 		return err
 	}
-	var imported peer.AuthorityDecision
-	if json.Unmarshal(importedJSON, &imported) != nil {
-		var envelope PortableQuarantinedRecord
-		if json.Unmarshal(importedJSON, &envelope) != nil || len(envelope.Versions) != 1 || json.Unmarshal(envelope.Versions[0], &imported) != nil {
-			return peer.ErrInvalidDecision
-		}
+	imported, err := decodeQuarantinedAuthority(importedJSON, recordID)
+	if err != nil {
+		return err
 	}
 	if resolution == "supersede" {
 		var decisionJSON []byte
@@ -81,8 +78,13 @@ func (s *store) ResolvePendingImportedAuthority(ctx context.Context, dollID, rec
 			return peer.ErrInvalidDecision
 		}
 		var replacement peer.AuthorityDecision
-		if json.Unmarshal(decisionJSON, &replacement) != nil || replacement.IssuerPeerID != state.PeerID || replacement.IssuerRoleAtIssue != peer.IssuerPrimaryPeer || replacement.Subject != imported.Subject || replacement.Action != imported.Action {
+		if json.Unmarshal(decisionJSON, &replacement) != nil || replacement.IssuerPeerID != state.PeerID || replacement.IssuerRoleAtIssue != peer.IssuerPrimaryPeer {
 			return peer.ErrInvalidDecision
+		}
+		for _, value := range imported {
+			if replacement.Subject != value.Subject || replacement.Action != value.Action {
+				return peer.ErrInvalidDecision
+			}
 		}
 	}
 	_, err = w.conn.ExecContext(ctx, `INSERT INTO dollcard_authority_resolutions(doll_id,record_id,resolution,resolution_decision_id,resolved_by,resolved_at) VALUES(?,?,?,?,?,?)`, dollID, recordID, resolution, nullableString(resolutionDecisionID), actor.PeerID, at.UTC().Format(time.RFC3339Nano))
@@ -90,6 +92,29 @@ func (s *store) ResolvePendingImportedAuthority(ctx context.Context, dollID, rec
 		return mapPeerWriteError(err)
 	}
 	return w.commit(ctx)
+}
+
+func decodeQuarantinedAuthority(data []byte, recordID string) ([]peer.AuthorityDecision, error) {
+	var direct peer.AuthorityDecision
+	if json.Unmarshal(data, &direct) == nil && direct.Validate() == nil {
+		if direct.DecisionID != recordID {
+			return nil, peer.ErrInvalidDecision
+		}
+		return []peer.AuthorityDecision{direct}, nil
+	}
+	var envelope PortableQuarantinedRecord
+	if json.Unmarshal(data, &envelope) != nil || envelope.Kind != "authority" || envelope.RecordID != recordID || len(envelope.Versions) == 0 {
+		return nil, peer.ErrInvalidDecision
+	}
+	result := make([]peer.AuthorityDecision, 0, len(envelope.Versions))
+	for _, raw := range envelope.Versions {
+		var value peer.AuthorityDecision
+		if json.Unmarshal(raw, &value) != nil || value.Validate() != nil || value.DecisionID != recordID {
+			return nil, peer.ErrInvalidDecision
+		}
+		result = append(result, value)
+	}
+	return result, nil
 }
 
 func nullableString(value string) any {

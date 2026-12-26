@@ -135,6 +135,13 @@ func run(ctx context.Context, args []string) error {
 		}
 		return writeJSON(report)
 	case "restore":
+		if *recoveryArtifactPath == "" {
+			return errors.New("-recovery-artifact is required for an authenticated migration restore")
+		}
+		artifact, artifactErr := dollcard.ReadMigrationRecoveryArtifact(*recoveryArtifactPath)
+		if artifactErr != nil {
+			return artifactErr
+		}
 		card, openErr := os.Open(*cardPath)
 		if openErr != nil {
 			return openErr
@@ -152,7 +159,7 @@ func run(ctx context.Context, args []string) error {
 		if archive.Index == nil || archive.Index.DollID != dollID {
 			return errors.New("archive Doll ID does not match destination configuration")
 		}
-		report, restoreErr := dollcard.RestoreFullV2File(ctx, *cardPath, store, provider, catalog, dollcard.DefaultFullV2Bounds())
+		report, restoreErr := dollcard.RestoreAuthenticatedMigrationV2File(ctx, *cardPath, store, provider, catalog, dollcard.DefaultFullV2Bounds(), artifact, requiredEnv(*recoveryEnv))
 		if restoreErr != nil {
 			return restoreErr
 		}
