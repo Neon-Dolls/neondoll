@@ -369,7 +369,7 @@ func main() {
 		log.Error("store does not implement sensor observation persistence")
 		os.Exit(1)
 	}
-	wsCfg := ws.Config{Listen: listenAddr, SensorObservationStore: sensorStore}
+	wsCfg := ws.Config{Listen: listenAddr, DollID: dollState.Identity.DollID, SensorObservationStore: sensorStore}
 	wsServer := ws.New(wsCfg, log, bodyIngress)
 	invitationStore, ok := store.(invitation.Store)
 	if !ok {

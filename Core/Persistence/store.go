@@ -406,6 +406,8 @@ func createSchema(db *sql.DB) error {
 			body_id TEXT NOT NULL,
 			event_id TEXT NOT NULL,
 			observation_json TEXT NOT NULL,
+			doll_id TEXT NOT NULL DEFAULT '',
+			memory_id TEXT NOT NULL DEFAULT '',
 			delivered INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			delivered_at TEXT,
@@ -416,6 +418,20 @@ func createSchema(db *sql.DB) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("body_sensor_observations table: %v", err)
+	}
+	for _, column := range []struct{ name, statement string }{
+		{"doll_id", "ALTER TABLE body_sensor_observations ADD COLUMN doll_id TEXT NOT NULL DEFAULT ''"},
+		{"memory_id", "ALTER TABLE body_sensor_observations ADD COLUMN memory_id TEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, inspectErr := columnExists(db, "body_sensor_observations", column.name)
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if !exists {
+			if _, alterErr := db.Exec(column.statement); alterErr != nil {
+				return fmt.Errorf("body_sensor_observations %s: %v", column.name, alterErr)
+			}
+		}
 	}
 
 	return nil

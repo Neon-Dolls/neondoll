@@ -143,6 +143,17 @@ func TestSessionControlDuplicateRequestIsNotReapplied(t *testing.T) {
 	}
 }
 
+func TestSessionControlReturnsConfiguredDollID(t *testing.T) {
+	handler := &selectionHandler{}
+	_, url := startWSTestServer(t, Config{AuthenticateExecution: bodyHeaderAuthenticator, DollID: "doll-actual"}, handler)
+	body := dialTestBody(t, url, "body-one")
+	defer body.Close()
+	response := sendControl(t, body, sessioncontrol.Request{Version: 1, Type: sessioncontrol.TypeList, ID: "list-doll"})
+	if response.Payload.DollID != "doll-actual" {
+		t.Fatalf("session result doll_id = %q", response.Payload.DollID)
+	}
+}
+
 func TestSessionControlDuplicateRequestIDRejectsDifferentContent(t *testing.T) {
 	handler := &selectionHandler{}
 	_, url := startWSTestServer(t, Config{AuthenticateExecution: bodyHeaderAuthenticator}, handler)

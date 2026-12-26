@@ -115,6 +115,7 @@ type Server struct {
 	// instead of writing to the real WebSocket connection.
 	writeJSONFn func(cc *clientConn, event events.Event) error
 	sensorStore SensorObservationStore
+	dollID      string
 }
 
 type SensorObservation struct {
@@ -150,7 +151,7 @@ type SensorAdmission struct {
 
 type SensorObservationStore interface {
 	AdmitSensorObservation(context.Context, string, SensorObservation) (SensorAdmission, error)
-	MarkSensorObservationDelivered(context.Context, string, string) error
+	CommitSensorObservation(context.Context, string, string, string) error
 }
 
 // clientConn tracks a single WebSocket connection.
@@ -179,6 +180,7 @@ type cachedSessionResponse struct {
 // Config for the WS server.
 type Config struct {
 	Listen                 string
+	DollID                 string
 	SensorObservationStore SensorObservationStore
 
 	// AuthenticateExecution may bind a stable, authenticated Body identity to
@@ -219,6 +221,7 @@ func New(cfg Config, log Logger, handler SelectedSessionHandler) *Server {
 		mux:         mux,
 		handler:     handler,
 		sensorStore: cfg.SensorObservationStore,
+		dollID:      cfg.DollID,
 	}
 	if cfg.AuthenticateExecution != nil {
 		s.authenticateExecution = cfg.AuthenticateExecution
@@ -590,15 +593,7 @@ func (s *Server) readLoop(cc *clientConn) {
 				continue
 			}
 			if !admission.Delivered {
-				event := events.Event{ID: observation.ID, Type: events.TypeSystem, Timestamp: observation.Payload.ObservedAt, Source: "body.sensor.location.place", Payload: observation.Payload}
-				if s.handler == nil {
-					continue
-				}
-				if _, err := s.handler.HandleSelectedSessionEvent(context.Background(), cc.bodyID, cc.selectedSessionID, &event); err != nil {
-					s.log.Warn("ws sensor observation delivery failed", map[string]any{"error": err.Error()})
-					continue
-				}
-				if err := s.sensorStore.MarkSensorObservationDelivered(context.Background(), cc.bodyID, observation.ID); err != nil {
+				if err := s.sensorStore.CommitSensorObservation(context.Background(), cc.bodyID, observation.ID, s.dollID); err != nil {
 					s.log.Warn("ws sensor observation delivery commit failed", map[string]any{"error": err.Error()})
 					continue
 				}
@@ -654,6 +649,7 @@ func (s *Server) readLoop(cc *clientConn) {
 				continue
 			}
 			response, selectedSessionID := handler.HandleSessionControl(context.Background(), cc.bodyID, cc.selectedSessionID, request)
+			response.Payload.DollID = s.dollID
 			if request.ID != "" {
 				if cc.sessionResponses == nil {
 					cc.sessionResponses = make(map[string]cachedSessionResponse)

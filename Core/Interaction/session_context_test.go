@@ -3,7 +3,9 @@ package interaction
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -22,6 +24,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
+	"github.com/Neon-Dolls/neondoll/DollLink/SessionControl"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
 )
 
@@ -43,6 +46,17 @@ type interactionToolProvider struct {
 }
 
 type sizedInteractionTools struct{ output string }
+
+type mobileLocationTools struct{}
+
+func (mobileLocationTools) Tools() []inference.Tool {
+	return []inference.Tool{{Name: "location.current__read", CapabilityID: "location.current", OperationID: "read", TargetBodyID: "body-mobile"}}
+}
+
+func (mobileLocationTools) ExecuteCall(_ context.Context, call inference.ToolCall, _ *inference.Tool) inference.ToolResult {
+	return inference.ToolResult{ToolCallID: call.ID, ExecutionID: "location-execution", Status: inference.ToolResultSuccess,
+		Result: map[string]any{"latitude": 52.52, "longitude": 13.405, "accuracy": 4.5, "observedAt": "2026-12-26T12:00:00Z"}}
+}
 
 func (tools sizedInteractionTools) Tools() []inference.Tool {
 	return []inference.Tool{
@@ -369,6 +383,35 @@ func TestInteractionUsesUnifiedMultiStepExecutionAndPersistsOneTurn(t *testing.T
 		if message.Role == contextbuilder.RoleTool {
 			t.Fatalf("ephemeral tool exchange was persisted: %+v", stored)
 		}
+	}
+}
+
+func TestMobileChatFrameUsesAcceptedLocationResultInReply(t *testing.T) {
+	store := openStore(t)
+	seedDoll(t, store, "doll-actual", "Mobile Doll")
+	sessions, _ := interactionSessionStores(t, store)
+	created := createInteractionSession(t, sessions, "body-mobile")
+	provider := &interactionToolProvider{responses: []*inference.Response{
+		{ToolCalls: []inference.ToolCall{{ID: "location-call", Name: "location.current__read"}}},
+		{Content: "Your measured location is 52.52, 13.405."},
+	}}
+	wire := fmt.Sprintf(`{"version":1,"type":"interaction","session_id":%q,"event":{"id":"mobile-event","type":"message","timestamp":"2026-12-26T12:00:00Z","source":"body","doll_id":"doll-actual","payload":{"text":"Where am I?"}}}`, created.ID)
+	var interaction sessioncontrol.Interaction
+	if err := json.Unmarshal([]byte(wire), &interaction); err != nil {
+		t.Fatal(err)
+	}
+	service := New(store, provider, logger.New(logger.ErrorLevel, io.Discard),
+		WithModelConfiguration(testModelConfiguration), WithToolExecutor(mobileLocationTools{}))
+	response, err := service.HandleInteraction(context.Background(), created, &interaction.Event)
+	if err != nil || response == nil {
+		t.Fatalf("Mobile interaction response=%+v err=%v", response, err)
+	}
+	if response.DollID != "doll-actual" || response.Payload.(events.MessagePayload).Text != "Your measured location is 52.52, 13.405." {
+		t.Fatalf("Mobile interaction reply=%+v", response)
+	}
+	results := interactionMessageToolResults(provider.requests[1].Messages)
+	if len(results) != 1 || results[0].Status != inference.ToolResultSuccess || results[0].Result["latitude"] != 52.52 {
+		t.Fatalf("accepted Mobile location result=%+v", results)
 	}
 }
 
