@@ -10,7 +10,7 @@ Run the cross-repository profile with the pinned Shell Body checkout:
 
 ```sh
 git clone https://github.com/Neon-Dolls/neondoll-shellbody.git /tmp/neondoll-shellbody
-git -C /tmp/neondoll-shellbody checkout --detach efecbdafe371da3ecdc09aebb16e147baa393bd1
+git -C /tmp/neondoll-shellbody checkout --detach fb1ff409396776b38776e98d396c61d9bbd58a4c
 make acceptance-external PROFILE=core5 SHELLBODY_SOURCE=/tmp/neondoll-shellbody
 ```
 
@@ -38,14 +38,20 @@ within the Unix socket path limit. Run on an isolated host or with WireGuard
 UDP port 51820 free. The target
 builds `neondolld` with `-tags=acceptance` and `neondollctl` from the current
 Core checkout, and builds `neondoll-shellbody` from the pinned checkout. It
-runs `TestCombinedTerminalExecutionRecovery` and
-`TestDaemonLocalChatDetachesAndResumes` directly in Shell Body's
-[`test/deploy/combined` harness](https://github.com/Neon-Dolls/neondoll-shellbody/tree/efecbdafe371da3ecdc09aebb16e147baa393bd1/test/deploy/combined).
-An ephemeral Go overlay sets the daemon test's hard-coded expected Core SHA
+runs `TestCombinedTerminalExecutionRecovery`,
+`TestDaemonLocalChatDetachesAndResumes`, and `TestDaemonChatAcrossProcessRestart`
+directly in Shell Body's
+[`test/deploy/combined` harness](https://github.com/Neon-Dolls/neondoll-shellbody/tree/fb1ff409396776b38776e98d396c61d9bbd58a4c/test/deploy/combined).
+The `resume` subtest verifies the same Body and Session IDs after a daemon restart.
+`refusal_then_replacement` verifies that `/new` restores chat on the same
+authenticated connection while authorized execution continues, and that the
+replacement Session resumes on a further restart.
+An ephemeral Go overlay sets the daemon tests' hard-coded expected Core SHA
 to the current Core checkout. This leaves the pinned checkout untouched and
 keeps its clean-build and revision assertions on both Core binaries intact.
-The target fails if a prerequisite is missing or either test does not report
-a pass. CI runs this separately from the seven-scenario external profile.
+The target fails if a prerequisite is missing or any of the three tests or
+either named restart subtest is missing, skipped, or fails. CI runs this
+separately from the seven-scenario external profile.
 
 ## Structure
 
