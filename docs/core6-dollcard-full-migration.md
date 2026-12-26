@@ -36,12 +36,22 @@ and unresolved prohibitions continue to fail closed.
 Primary allegiance is preserved as the same logical Peer and is never reset by
 restore. Before export, the current Primary authenticates with an enrolled
 credential and supplies a separate, high-entropy recovery proof. Core consumes
-that authentication at the export boundary and places only a salted Argon2id
-verifier and the Primary's portable binding coordinates in the card. The proof
-itself must be retained independently; possession of the card is insufficient.
-On the clean destination, the proof authorizes creation of one destination
-credential and one binding for the already-active logical Primary. Recovery is
-single-use, does not alter allegiance, and offers no administrator override.
+that authentication at the export boundary. After the final archive is
+validated, Core writes a separate mode-0600 recovery artifact containing the
+original Doll ID, logical Primary ID, recovery ID, canonical archive digest and
+salted Argon2id verifier, protected by an HMAC derived from the independently
+held proof. The card, artifact and proof must be held separately where the
+operator's threat model requires it; card possession alone is insufficient and
+editing either file breaks their binding.
+
+The destination accepts recovery only when the persisted migration digest
+matches the artifact and a fresh trusted Gateway observation identifies the
+exact destination account being bound. The destination Gateway/account may
+differ from the source coordinates: continuity comes from the independently
+held artifact and proof, while current account control comes from destination
+authentication. Recovery creates one destination credential and binding for
+the already-active logical Primary. It is single-use, does not alter allegiance,
+and offers no administrator override.
 
 ## Durable activation lifecycle
 
@@ -60,11 +70,18 @@ provider records completed, and `operational` says whether this installation is
 ready to run. Memory rejection, unsupported content, incomplete streams, and
 lossy transformation make data restoration incomplete and prevent activation.
 
+Imported authority remains quarantined. `core.peers__pending_imported_authority`
+allows inspection; the authenticated current Primary may use
+`core.peers__resolve_imported_authority` to dismiss a record or link it to a
+separately issued destination decision for the exact same scope. The imported
+record is never activated in place.
+
 ## Production administration
 
 `neondollcard export`, `restore`, `recover`, and `status` call the same unified
 entry points and SQLite lifecycle used by the daemon. Credential and recovery
 values are read from named environment variables, never command-line arguments
-or result payloads. Export writes a mode-0600 temporary file, synchronizes it,
-and publishes it atomically. V1 and partial v2 cards remain readable but are
+or result payloads. Export requires `-recovery-artifact`; recovery requires that
+artifact plus a fresh trusted `-evidence-id`. Export writes mode-0600 temporary
+files, synchronizes them, and publishes them atomically. V1 and partial v2 cards remain readable but are
 reported as ineligible for this full restore path.

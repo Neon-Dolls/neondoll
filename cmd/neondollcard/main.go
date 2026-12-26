@@ -32,11 +32,12 @@ func run(ctx context.Context, args []string) error {
 	command := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	configPath := command.String("config", "config.json", "Core configuration")
 	cardPath := command.String("card", "", ".dollcard path")
+	recoveryArtifactPath := command.String("recovery-artifact", "", "independently retained recovery artifact path")
 	credentialEnv := command.String("credential-env", "NEONDOLL_PRIMARY_CREDENTIAL", "environment variable containing the current Primary credential")
 	recoveryEnv := command.String("recovery-env", "NEONDOLL_DOLLCARD_RECOVERY", "environment variable containing the independently held recovery proof")
 	newCredentialEnv := command.String("new-credential-env", "NEONDOLL_NEW_PRIMARY_CREDENTIAL", "environment variable containing the destination credential")
 	method := command.String("method", string(peer.CredentialPassphrase), "destination credential method: passphrase or totp")
-	binding := command.Int("binding", 0, "exported Primary binding index to recover")
+	evidenceID := command.String("evidence-id", "", "fresh trusted destination authentication evidence ID")
 	if err := command.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -73,7 +74,14 @@ func run(ctx context.Context, args []string) error {
 		if migration.Recovery == nil {
 			return errors.New("migration has no Primary recovery material")
 		}
-		_, err = peerService.RecoverDollCardPrimary(ctx, *migration.Recovery, requiredEnv(*recoveryEnv), *binding, peer.CredentialMethod(*method), requiredEnv(*newCredentialEnv))
+		if *recoveryArtifactPath == "" || *evidenceID == "" {
+			return errors.New("-recovery-artifact and -evidence-id are required")
+		}
+		artifact, artifactErr := dollcard.ReadMigrationRecoveryArtifact(*recoveryArtifactPath)
+		if artifactErr != nil {
+			return artifactErr
+		}
+		_, err = peerService.RecoverDollCardPrimary(ctx, artifact, requiredEnv(*recoveryEnv), *evidenceID, peer.CredentialMethod(*method), requiredEnv(*newCredentialEnv))
 		if err != nil {
 			return err
 		}
@@ -106,7 +114,11 @@ func run(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "export":
-		recovery, createErr := peerService.CreateDollCardRecovery(ctx, requiredEnv(*credentialEnv), requiredEnv(*recoveryEnv))
+		if *recoveryArtifactPath == "" {
+			return errors.New("-recovery-artifact is required")
+		}
+		proof := requiredEnv(*recoveryEnv)
+		recovery, createErr := peerService.CreateDollCardRecovery(ctx, requiredEnv(*credentialEnv), proof)
 		if createErr != nil {
 			return createErr
 		}
@@ -114,8 +126,32 @@ func run(ctx context.Context, args []string) error {
 		if exportErr != nil {
 			return exportErr
 		}
+		artifact, artifactErr := dollcard.MigrationRecoveryArtifactForFile(*cardPath, recovery, proof, dollcard.DefaultFullV2Bounds())
+		if artifactErr != nil {
+			return artifactErr
+		}
+		if artifactErr = dollcard.WriteMigrationRecoveryArtifact(*recoveryArtifactPath, artifact); artifactErr != nil {
+			return artifactErr
+		}
 		return writeJSON(report)
 	case "restore":
+		card, openErr := os.Open(*cardPath)
+		if openErr != nil {
+			return openErr
+		}
+		info, statErr := card.Stat()
+		if statErr != nil {
+			_ = card.Close()
+			return statErr
+		}
+		archive, inspectErr := dollcard.ReadArchive(card, info.Size(), dollcard.DefaultImportBounds())
+		_ = card.Close()
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if archive.Index == nil || archive.Index.DollID != dollID {
+			return errors.New("archive Doll ID does not match destination configuration")
+		}
 		report, restoreErr := dollcard.RestoreFullV2File(ctx, *cardPath, store, provider, catalog, dollcard.DefaultFullV2Bounds())
 		if restoreErr != nil {
 			return restoreErr

@@ -159,6 +159,12 @@ func createSchema(db *sql.DB) error {
 		recovery_consumed_at TEXT, updated_at TEXT NOT NULL)`); err != nil {
 		return fmt.Errorf("dollcard_full_migrations table: %v", err)
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dollcard_authority_resolutions (
+		doll_id TEXT NOT NULL, record_id TEXT NOT NULL, resolution TEXT NOT NULL,
+		resolution_decision_id TEXT, resolved_by TEXT NOT NULL, resolved_at TEXT NOT NULL,
+		PRIMARY KEY(doll_id,record_id))`); err != nil {
+		return fmt.Errorf("dollcard_authority_resolutions table: %v", err)
+	}
 
 	// Migrate JSON columns for Drives and Goals (Phase 2).
 	// Use PRAGMA table_info to detect whether each column already exists

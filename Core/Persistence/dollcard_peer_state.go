@@ -144,7 +144,10 @@ type authorityVerificationQuerier interface {
 }
 
 func pendingAuthorityVerificationConn(ctx context.Context, q authorityVerificationQuerier, dollID string, subject peer.AuthoritySubject, action peer.ActionScope, at time.Time) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT record_json FROM dollcard_unverified_records WHERE doll_id=? AND kind='authority' ORDER BY record_id`, dollID)
+	rows, err := q.QueryContext(ctx, `SELECT u.record_json FROM dollcard_unverified_records u
+		WHERE u.doll_id=? AND u.kind='authority' AND NOT EXISTS (
+			SELECT 1 FROM dollcard_authority_resolutions r WHERE r.doll_id=u.doll_id AND r.record_id=u.record_id)
+		ORDER BY u.record_id`, dollID)
 	if err != nil {
 		return nil, err
 	}

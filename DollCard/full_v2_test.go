@@ -3,10 +3,12 @@ package dollcard
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +79,10 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 	if !report.Complete {
 		t.Fatalf("export incomplete: %+v", report)
 	}
+	artifact, err := MigrationRecoveryArtifactForFile(cardPath, recovery, "independently held recovery proof", DefaultFullV2Bounds())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cardBytes, err := os.ReadFile(cardPath)
 	if err != nil {
 		t.Fatal(err)
@@ -131,10 +137,19 @@ func TestFullV2RealArchiveRoundTripAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, recovery, "wrong independently held proof", 0, peer.CredentialPassphrase, "new destination credential"); !errors.Is(err, peer.ErrInvalidCredential) {
+	destinationEvidence, err := destinationPeer.ObserveGateway(ctx, "gateway-destination", "matrix", "primary-on-destination", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, artifact, "wrong independently held proof", destinationEvidence.EvidenceID, peer.CredentialPassphrase, "new destination credential"); !errors.Is(err, peer.ErrInvalidCredential) {
 		t.Fatalf("wrong recovery proof=%v", err)
 	}
-	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, recovery, "independently held recovery proof", 0, peer.CredentialPassphrase, "new destination credential"); err != nil {
+	tampered := artifact
+	tampered.ArchiveID = strings.Repeat("0", len(tampered.ArchiveID))
+	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, tampered, "independently held recovery proof", destinationEvidence.EvidenceID, peer.CredentialPassphrase, "new destination credential"); !errors.Is(err, peer.ErrInvalidCredential) {
+		t.Fatalf("tampered artifact=%v", err)
+	}
+	if _, err = destinationPeer.RecoverDollCardPrimary(ctx, artifact, "independently held recovery proof", destinationEvidence.EvidenceID, peer.CredentialPassphrase, "new destination credential"); err != nil {
 		t.Fatal(err)
 	}
 	migration, err := destination.(interface {
@@ -231,6 +246,105 @@ func TestFullV2RejectsPartialBeforeDestinationMutation(t *testing.T) {
 	}
 	if _, err = store.LoadDoll(ctx, "partial-doll"); !errors.Is(err, persistence.ErrDollNotFound) {
 		t.Fatalf("partial restore published state: %v", err)
+	}
+}
+
+func TestFullV2RejectsExistingDestinationWithoutPublishingMigrationGate(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dollID := "conflict-doll"
+	sourceRaw, err := persistence.NewStore(filepath.Join(root, "source.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceRaw.Close()
+	if err = sourceRaw.SaveDoll(ctx, minimalPortableState(dollID)); err != nil {
+		t.Fatal(err)
+	}
+	sourceMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "source-memory.sqlite"), DollID: dollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceMemory.Close()
+	skillsRoot := filepath.Join(root, "source-skills")
+	if err = os.MkdirAll(skillsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sourceSkills, err := local.Open(skillConfiguration(skillsRoot), local.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := filepath.Join(root, "conflict.dollcard")
+	if _, err = ExportFullV2File(ctx, card, dollID, sourceRaw.(FullV2Store), sourceMemory, sourceSkills, DefaultFullV2Bounds()); err != nil {
+		t.Fatal(err)
+	}
+
+	destinationRaw, err := persistence.NewStore(filepath.Join(root, "destination.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationRaw.Close()
+	existing := minimalPortableState("existing-doll")
+	if err = destinationRaw.SaveDoll(ctx, existing); err != nil {
+		t.Fatal(err)
+	}
+	destinationMemory, err := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "destination-memory.sqlite"), DollID: dollID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destinationMemory.Close()
+	if err = os.MkdirAll(filepath.Join(root, "destination-skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	destinationSkills, err := local.Open(skillConfiguration(filepath.Join(root, "destination-skills")), local.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = RestoreFullV2File(ctx, card, destinationRaw.(FullV2Store), destinationMemory, destinationSkills, DefaultFullV2Bounds()); !errors.Is(err, persistence.ErrRestoreConflict) {
+		t.Fatalf("restore error=%v", err)
+	}
+	if _, err = destinationRaw.(FullV2Store).LoadFullDollCardMigration(ctx, dollID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("rejected restore published migration gate: %v", err)
+	}
+	if err = destinationRaw.(interface {
+		RequireDollOperational(context.Context, string) error
+	}).RequireDollOperational(ctx, "existing-doll"); err != nil {
+		t.Fatalf("existing Doll blocked: %v", err)
+	}
+}
+
+func TestFullV2RejectsMemoryProviderDollMismatchBeforeMutation(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dollID := "provider-source"
+	sourceRaw, _ := persistence.NewStore(filepath.Join(root, "source.sqlite"))
+	defer sourceRaw.Close()
+	if err := sourceRaw.SaveDoll(ctx, minimalPortableState(dollID)); err != nil {
+		t.Fatal(err)
+	}
+	sourceMemory, _ := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "source-memory.sqlite"), DollID: dollID})
+	defer sourceMemory.Close()
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := local.Open(skillConfiguration(filepath.Join(root, "skills")), local.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card bytes.Buffer
+	if _, err := EncodeFullV2(ctx, dollID, sourceRaw.(FullV2Store), sourceMemory, skills, &card, DefaultFullV2Bounds()); err != nil {
+		t.Fatal(err)
+	}
+	archive, _ := ReadArchiveBytes(card.Bytes(), DefaultImportBounds())
+	destinationRaw, _ := persistence.NewStore(filepath.Join(root, "destination.sqlite"))
+	defer destinationRaw.Close()
+	wrongMemory, _ := memorysqlite.Open(memorysqlite.Config{Path: filepath.Join(root, "wrong-memory.sqlite"), DollID: "different-doll"})
+	defer wrongMemory.Close()
+	if _, err := RestoreFullV2(ctx, archive, destinationRaw.(FullV2Store), wrongMemory, skills, DefaultFullV2Bounds()); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("mismatch error=%v", err)
+	}
+	if _, err := destinationRaw.(FullV2Store).LoadFullDollCardMigration(ctx, dollID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("provider mismatch mutated lifecycle: %v", err)
 	}
 }
 

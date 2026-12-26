@@ -2,6 +2,7 @@ package dollcard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,71 @@ import (
 	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 	local "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
 )
+
+// MigrationRecoveryArtifactForFile binds independently retained recovery
+// material to the canonical validated contents of one exact DollCard.
+func MigrationRecoveryArtifactForFile(path string, recovery peer.MigrationRecovery, proof string, bounds FullV2Bounds) (peer.MigrationRecoveryArtifact, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return peer.MigrationRecoveryArtifact{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return peer.MigrationRecoveryArtifact{}, err
+	}
+	archive, err := ReadArchive(file, info.Size(), bounds.Archive)
+	if err != nil {
+		return peer.MigrationRecoveryArtifact{}, err
+	}
+	archiveID, err := stateMemoryRestoreID(archive)
+	if err != nil {
+		return peer.MigrationRecoveryArtifact{}, err
+	}
+	return peer.BindMigrationRecoveryArtifact(recovery, archiveID, proof)
+}
+
+func WriteMigrationRecoveryArtifact(path string, artifact peer.MigrationRecoveryArtifact) error {
+	if artifact.Validate() != nil {
+		return ErrInvalidArchive
+	}
+	data, err := json.MarshalIndent(artifact, "", "  ")
+	if err != nil {
+		return err
+	}
+	directory := filepath.Dir(path)
+	temporary, err := os.CreateTemp(directory, ".dollcard-recovery-*")
+	if err != nil {
+		return err
+	}
+	name := temporary.Name()
+	defer os.Remove(name)
+	if err = temporary.Chmod(0o600); err == nil {
+		_, err = temporary.Write(data)
+	}
+	if err == nil {
+		err = temporary.Sync()
+	}
+	if closeErr := temporary.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func ReadMigrationRecoveryArtifact(path string) (peer.MigrationRecoveryArtifact, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return peer.MigrationRecoveryArtifact{}, err
+	}
+	var artifact peer.MigrationRecoveryArtifact
+	if len(data) > 64*1024 || json.Unmarshal(data, &artifact) != nil || artifact.Validate() != nil {
+		return peer.MigrationRecoveryArtifact{}, ErrInvalidArchive
+	}
+	return artifact, nil
+}
 
 // ExportFullV2File publishes a complete .dollcard atomically. A failed export
 // never replaces an existing backup with a partial ZIP.

@@ -231,6 +231,10 @@ func RestoreFullV2(ctx context.Context, archive *Archive, store FullV2Store, pro
 	if archive == nil || store == nil || provider == nil || catalog == nil {
 		return report, ErrInvalidArchive
 	}
+	identity, ok := provider.(interface{ DollID() string })
+	if !ok || strings.TrimSpace(identity.DollID()) == "" || archive.Index != nil && identity.DollID() != archive.Index.DollID {
+		return report, fmt.Errorf("%w: Memory Provider Doll identity mismatch", ErrInvalidArchive)
+	}
 	report.Compatibility.Index = archive.Parsed.Report
 	if archive.Parsed.Version == 1 {
 		return report, fmt.Errorf("%w: DollCard v1 is readable but does not represent full v2 state", ErrIncompleteMigration)

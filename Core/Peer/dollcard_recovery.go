@@ -2,6 +2,10 @@ package peer
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -28,6 +32,66 @@ type MigrationRecovery struct {
 	CreatedAt     time.Time                  `json:"created_at"`
 }
 
+// MigrationRecoveryArtifact is retained separately from the DollCard. Its MAC
+// binds the independently held proof to the exact archive snapshot and logical
+// identity that export authenticated.
+type MigrationRecoveryArtifact struct {
+	Version       int       `json:"version"`
+	RecoveryID    string    `json:"recovery_id"`
+	DollID        string    `json:"doll_id"`
+	PrimaryPeerID ID        `json:"primary_peer_id"`
+	ArchiveID     string    `json:"archive_id"`
+	ProofVerifier []byte    `json:"proof_verifier"`
+	CreatedAt     time.Time `json:"created_at"`
+	MAC           string    `json:"mac"`
+}
+
+func (a MigrationRecoveryArtifact) Validate() error {
+	if a.Version != MigrationRecoveryVersion || strings.TrimSpace(a.RecoveryID) == "" || strings.TrimSpace(a.DollID) == "" || !validID(a.PrimaryPeerID) || strings.TrimSpace(a.ArchiveID) == "" || len(a.ProofVerifier) == 0 || a.CreatedAt.IsZero() || len(a.MAC) != sha256.Size*2 {
+		return ErrInvalidCredential
+	}
+	if _, err := hex.DecodeString(a.MAC); err != nil {
+		return ErrInvalidCredential
+	}
+	return nil
+}
+
+func (a MigrationRecoveryArtifact) authenticatedBytes() []byte {
+	value := struct {
+		Version       int       `json:"version"`
+		RecoveryID    string    `json:"recovery_id"`
+		DollID        string    `json:"doll_id"`
+		PrimaryPeerID ID        `json:"primary_peer_id"`
+		ArchiveID     string    `json:"archive_id"`
+		ProofVerifier []byte    `json:"proof_verifier"`
+		CreatedAt     time.Time `json:"created_at"`
+	}{a.Version, a.RecoveryID, a.DollID, a.PrimaryPeerID, a.ArchiveID, a.ProofVerifier, a.CreatedAt}
+	data, _ := json.Marshal(value)
+	return data
+}
+
+func BindMigrationRecoveryArtifact(recovery MigrationRecovery, archiveID, proof string) (MigrationRecoveryArtifact, error) {
+	if recovery.Validate() != nil || strings.TrimSpace(archiveID) == "" || len(proof) < 24 || !VerifyPassphrase(recovery.ProofVerifier, proof) {
+		return MigrationRecoveryArtifact{}, ErrInvalidCredential
+	}
+	artifact := MigrationRecoveryArtifact{Version: MigrationRecoveryVersion, RecoveryID: recovery.RecoveryID, DollID: recovery.DollID, PrimaryPeerID: recovery.PrimaryPeerID, ArchiveID: archiveID, ProofVerifier: append([]byte(nil), recovery.ProofVerifier...), CreatedAt: recovery.CreatedAt}
+	mac := hmac.New(sha256.New, []byte(proof))
+	_, _ = mac.Write(artifact.authenticatedBytes())
+	artifact.MAC = hex.EncodeToString(mac.Sum(nil))
+	return artifact, nil
+}
+
+func (a MigrationRecoveryArtifact) Verify(recovery MigrationRecovery, archiveID, proof string) bool {
+	if a.Validate() != nil || recovery.Validate() != nil || !VerifyPassphrase(a.ProofVerifier, proof) ||
+		a.RecoveryID != recovery.RecoveryID || a.DollID != recovery.DollID || a.PrimaryPeerID != recovery.PrimaryPeerID || a.ArchiveID != archiveID || !hmac.Equal(a.ProofVerifier, recovery.ProofVerifier) {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(proof))
+	_, _ = mac.Write(a.authenticatedBytes())
+	expected, err := hex.DecodeString(a.MAC)
+	return err == nil && hmac.Equal(mac.Sum(nil), expected)
+}
+
 func (r MigrationRecovery) Validate() error {
 	if r.Version != MigrationRecoveryVersion || strings.TrimSpace(r.RecoveryID) == "" || strings.TrimSpace(r.DollID) == "" || !validID(r.PrimaryPeerID) || len(r.ProofVerifier) == 0 || r.CreatedAt.IsZero() || len(r.Bindings) == 0 {
 		return ErrInvalidCredential
@@ -45,14 +109,14 @@ func (r MigrationRecovery) Validate() error {
 
 type migrationRecoveryStore interface {
 	ConsumeDollCardExportAuthorization(context.Context, string, ID, CredentialAuthorization, time.Time) error
-	CompleteDollCardPrimaryRecovery(context.Context, string, MigrationRecovery, string, Binding, PeerCredential, time.Time) error
+	CompleteDollCardPrimaryRecovery(context.Context, string, MigrationRecoveryArtifact, string, Binding, PeerCredential, time.Time) error
 }
 
 // CreateDollCardRecovery authenticates an export with the current Primary's
 // existing credential. recoveryProof is independently retained by the Peer;
 // only its salted verifier is portable in the DollCard.
 func (s *Service) CreateDollCardRecovery(ctx context.Context, credential, recoveryProof string) (MigrationRecovery, error) {
-	if s == nil || len(recoveryProof) < 12 {
+	if s == nil || len(recoveryProof) < 24 {
 		return MigrationRecovery{}, ErrInvalidCredential
 	}
 	store, ok := s.store.(migrationRecoveryStore)
@@ -95,8 +159,8 @@ func (s *Service) CreateDollCardRecovery(ctx context.Context, credential, recove
 
 // RecoverDollCardPrimary proves continuity without the source Core. It does
 // not alter allegiance: the restored Primary Peer ID must already be active.
-func (s *Service) RecoverDollCardPrimary(ctx context.Context, recovery MigrationRecovery, recoveryProof string, bindingIndex int, method CredentialMethod, newCredential string) (PeerCredential, error) {
-	if s == nil || recovery.Validate() != nil || recovery.DollID != s.dollID || bindingIndex < 0 || bindingIndex >= len(recovery.Bindings) || !VerifyPassphrase(recovery.ProofVerifier, recoveryProof) {
+func (s *Service) RecoverDollCardPrimary(ctx context.Context, artifact MigrationRecoveryArtifact, recoveryProof, evidenceID string, method CredentialMethod, newCredential string) (PeerCredential, error) {
+	if s == nil || artifact.Validate() != nil || artifact.DollID != s.dollID || len(recoveryProof) < 24 || strings.TrimSpace(evidenceID) == "" {
 		return PeerCredential{}, ErrInvalidCredential
 	}
 	store, ok := s.store.(migrationRecoveryStore)
@@ -104,8 +168,12 @@ func (s *Service) RecoverDollCardPrimary(ctx context.Context, recovery Migration
 		return PeerCredential{}, ErrInvalidCredential
 	}
 	now := s.clock().UTC()
-	credential := PeerCredential{CredentialID: uuid.NewString(), PeerID: recovery.PrimaryPeerID, Method: method, CreatedAt: now}
-	var err error
+	evidence, err := s.store.LoadPeerEvidence(ctx, s.dollID, evidenceID)
+	if err != nil || evidence.Method != EvidenceMethodGatewayAccount || evidence.AuthenticatedAt.After(now) || evidence.FreshUntil == nil || !evidence.FreshUntil.After(now) {
+		return PeerCredential{}, ErrInsufficientAssurance
+	}
+	credential := PeerCredential{CredentialID: uuid.NewString(), PeerID: artifact.PrimaryPeerID, Method: method, CreatedAt: now}
+	err = nil
 	switch method {
 	case CredentialPassphrase:
 		credential.Secret, err = HashPassphrase(newCredential)
@@ -122,15 +190,11 @@ func (s *Service) RecoverDollCardPrimary(ctx context.Context, recovery Migration
 	if err != nil {
 		return PeerCredential{}, err
 	}
-	portable := recovery.Bindings[bindingIndex]
-	binding := Binding{SchemaVersion: SchemaVersion, BindingID: uuid.NewString(), PeerID: recovery.PrimaryPeerID,
-		Claim:        Claim{Namespace: portable.Namespace, Subject: portable.Subject, DisplayName: portable.DisplayName},
-		Evidence:     TransportEvidence{EvidenceID: GatewayEvidenceID(portable.GatewayInstance, portable.Namespace, portable.Subject), GatewayInstance: portable.GatewayInstance, Transport: portable.Transport, AccountNamespace: portable.Namespace, AccountSubject: portable.Subject, Method: EvidenceMethodGatewayAccount, AuthenticatedAt: recovery.CreatedAt},
-		Verification: Verification{Method: "dollcard_recovery", Scope: []string{ScopeConversation}, Assurance: AssuranceAccount, VerifiedAt: now, Provenance: "dollcard-recovery:" + recovery.RecoveryID}}
+	binding, err := s.bindingFromEvidence(ctx, BindingRequest{BindingID: uuid.NewString(), PeerID: artifact.PrimaryPeerID, EvidenceID: evidenceID}, "dollcard_recovery:"+artifact.RecoveryID)
 	if err = binding.Validate(); err != nil {
 		return PeerCredential{}, err
 	}
-	if err = store.CompleteDollCardPrimaryRecovery(ctx, s.dollID, recovery, recoveryProof, binding, credential, now); err != nil {
+	if err = store.CompleteDollCardPrimaryRecovery(ctx, s.dollID, artifact, recoveryProof, binding, credential, now); err != nil {
 		return PeerCredential{}, err
 	}
 	return credential, nil

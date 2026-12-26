@@ -51,6 +51,15 @@ func (s *store) BeginFullDollCardMigration(ctx context.Context, dollID, restoreI
 	if !errors.Is(err, sql.ErrNoRows) {
 		return DollCardMigration{}, err
 	}
+	// Migration initialization and destination conflict detection share the
+	// same IMMEDIATE transaction. A rejected restore therefore cannot publish a
+	// gate that blocks an already-existing Doll.
+	var existing string
+	if err = w.conn.QueryRowContext(ctx, `SELECT doll_id FROM dolls LIMIT 1`).Scan(&existing); err == nil {
+		return DollCardMigration{}, ErrRestoreConflict
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return DollCardMigration{}, err
+	}
 	stages, _ := json.Marshal(map[string]bool{})
 	var recoveryJSON any
 	if recovery != nil {
@@ -101,6 +110,15 @@ func (s *store) CompleteFullDollCardMigration(ctx context.Context, dollID, resto
 		if err != nil {
 			return "", err
 		}
+		return "", ErrRestoreConflict
+	}
+	if current.Status == MigrationActive || current.Status == MigrationAwaitingRecovery {
+		if err = w.commit(ctx); err != nil {
+			return "", err
+		}
+		return current.Status, nil
+	}
+	if current.Status != MigrationRestoring {
 		return "", ErrRestoreConflict
 	}
 	for _, stage := range required {
@@ -179,17 +197,17 @@ func (s *store) ConsumeDollCardExportAuthorization(ctx context.Context, dollID s
 	return w.commit(ctx)
 }
 
-func (s *store) CompleteDollCardPrimaryRecovery(ctx context.Context, dollID string, recovery peer.MigrationRecovery, proof string, binding peer.Binding, credential peer.PeerCredential, at time.Time) error {
+func (s *store) CompleteDollCardPrimaryRecovery(ctx context.Context, dollID string, artifact peer.MigrationRecoveryArtifact, proof string, binding peer.Binding, credential peer.PeerCredential, at time.Time) error {
 	w, err := s.beginImmediatePeerWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer w.rollback(context.Background())
 	current, err := loadFullMigrationConn(ctx, w.conn, dollID)
-	if err != nil || current.Status != MigrationAwaitingRecovery || current.Recovery == nil || current.Recovery.RecoveryID != recovery.RecoveryID {
+	if err != nil || current.Status != MigrationAwaitingRecovery || current.Recovery == nil || !artifact.Verify(*current.Recovery, current.RestoreID, proof) {
 		return peer.ErrInvalidCredential
 	}
-	if !peer.VerifyPassphrase(current.Recovery.ProofVerifier, proof) || current.Recovery.PrimaryPeerID != binding.PeerID || credential.PeerID != binding.PeerID {
+	if artifact.PrimaryPeerID != binding.PeerID || credential.PeerID != binding.PeerID {
 		return peer.ErrInvalidCredential
 	}
 	var stateJSON []byte
@@ -197,7 +215,7 @@ func (s *store) CompleteDollCardPrimaryRecovery(ctx context.Context, dollID stri
 		return err
 	}
 	var primary peer.PrimaryState
-	if json.Unmarshal(stateJSON, &primary) != nil || primary.PeerID != recovery.PrimaryPeerID {
+	if json.Unmarshal(stateJSON, &primary) != nil || primary.PeerID != artifact.PrimaryPeerID {
 		return peer.ErrStalePrimary
 	}
 	bindingJSON, _ := json.Marshal(binding)
