@@ -67,8 +67,13 @@ and offers no administrator override.
 Full restore is a durable state machine: `restoring`, `awaiting_recovery`, then
 `active`. Each independently committed section is checkpointed. While awaiting
 recovery the daemon starts only a Gateway ingress that records normal trusted
-authentication and accepts `/recover_dollcard` with a JSON proof, method, and
-new-credential payload. It constructs no cognition, ToolExecutor, Body runtime,
+authentication. The Gateway adapter strips text and media before writing a
+recovery-mode inbound record to its durable queue. Every message is terminally
+acknowledged after that observation is durable; its content is neither
+interpreted nor retained as Doll history or Gateway state.
+Recovery proofs and replacement credentials never traverse this queue. They are
+supplied locally to `neondollcard recover` together with the resulting evidence
+ID. The recovery daemon constructs no cognition, ToolExecutor, Body runtime,
 permission replay, autonomous scheduler, normal chat, or Primary bootstrap.
 Those facilities remain unavailable until the migration is `active`. An interruption leaves the
 destination blocked after restart; replaying the identical archive resumes its
@@ -100,9 +105,11 @@ entry points and SQLite lifecycle used by the daemon. Credential and recovery
 values are read from named environment variables, never command-line arguments
 or result payloads. Export and restore require `-recovery-artifact`; restore
 also requires the independent proof and authenticates the archive before
-mutation. Offline recovery normally proceeds through the daemon's authenticated
-recovery-only Gateway. The administrative `recover` command is only an
-equivalent for fresh evidence already produced by trusted ingress; it cannot
-manufacture an observation. Export writes mode-0600 temporary
+mutation. Offline recovery proceeds by obtaining fresh evidence through the
+daemon's authenticated recovery-only Gateway, then invoking the local `recover`
+command. The command cannot manufacture an observation. Ordinary or malformed
+messages and invalid/revoked associations are terminal once their observation
+is durable; persistence and Gateway runtime failures before that boundary are
+retryable. Export writes mode-0600 temporary
 files, synchronizes them, and publishes them atomically. V1 and partial v2 cards remain readable but are
 reported as ineligible for this full restore path.

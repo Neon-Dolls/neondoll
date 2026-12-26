@@ -91,3 +91,10 @@ func (s *Services) GatewayIngress(gateway externalidentity.GatewayInstanceID, ro
 	}
 	return interaction.NewGatewayIngress(gateway, s.externalIdentities, s.sessions, router, decisions...)
 }
+
+func (s *Services) RecoveryGatewayIngress(gateway externalidentity.GatewayInstanceID, router interaction.SessionRouter) (*interaction.GatewayIngress, error) {
+	if s == nil || s.externalIdentities == nil {
+		return nil, errors.New("runtime services: external identity resolver unavailable")
+	}
+	return interaction.NewRecoveryGatewayIngress(gateway, s.externalIdentities, s.sessions, router)
+}

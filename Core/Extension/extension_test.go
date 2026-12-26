@@ -22,15 +22,18 @@ import (
 )
 
 type testIngress struct {
-	mu            sync.Mutex
-	messages      []gateway.VerifiedSender
-	events        []*events.Event
-	responses     []*events.Event
-	failures      int
-	attempts      int
-	handleEntered chan struct{}
-	handleRelease chan struct{}
+	mu              sync.Mutex
+	messages        []gateway.VerifiedSender
+	events          []*events.Event
+	responses       []*events.Event
+	failures        int
+	attempts        int
+	handleEntered   chan struct{}
+	handleRelease   chan struct{}
+	observationOnly bool
 }
+
+func (i *testIngress) ObservationOnly() bool { return i != nil && i.observationOnly }
 
 func (*testIngress) ResolvePlatformSession(context.Context, string) (session.ID, error) {
 	return "session-1", nil
@@ -746,6 +749,36 @@ func TestAcceptedInboundIsNotReplayedAcrossPersistenceBoundaries(t *testing.T) {
 				t.Fatalf("accepted event replayed into Core %d times", attempts)
 			}
 		})
+	}
+}
+
+func TestRecoveryOnlyAdapterRedactsInboundContentBeforeDurableQueue(t *testing.T) {
+	ctx := context.Background()
+	state := NewFileStateStore(filepath.Join(t.TempDir(), "state"))
+	runtime, err := NewWASMRuntime(ctx, state, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(ctx)
+	adapter := NewGatewayAdapter(testManifest(t, "recovery-redaction"), runtime)
+	adapter.ingress = &testIngress{observationOnly: true}
+	secret := `proof-with-"quotes"-and-replacement-credential`
+	payload, _ := json.Marshal(gatewayIncoming{EventType: "message.incoming", Source: "synthetic", UpdateID: 77, ChatID: 7, SenderID: 9, Text: "/recover_dollcard " + secret})
+	adapter.dispatch(ctx, []GuestMessage{{Version: 0, Type: "outgoing", Payload: payload}}, nil)
+	retained, err := state.Get(ctx, "recovery-redaction", pendingInboundKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(retained), secret) || strings.Contains(string(retained), "recover_dollcard") {
+		t.Fatalf("secret retained in queue: %s", retained)
+	}
+	var pending []GuestMessage
+	if json.Unmarshal(retained, &pending) != nil || len(pending) != 1 {
+		t.Fatalf("pending=%s", retained)
+	}
+	var incoming gatewayIncoming
+	if json.Unmarshal(pending[0].Payload, &incoming) != nil || incoming.UpdateID != 77 || incoming.SenderID != 9 || incoming.Text != "" {
+		t.Fatalf("redacted inbound=%+v", incoming)
 	}
 }
 

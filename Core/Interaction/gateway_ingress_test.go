@@ -6,14 +6,28 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
+	"github.com/Neon-Dolls/neondoll/Core/Peer"
 	"github.com/Neon-Dolls/neondoll/Core/Persistence"
 	"github.com/Neon-Dolls/neondoll/Core/Session"
 	"github.com/Neon-Dolls/neondoll/DollLink/Events"
 	"github.com/Neon-Dolls/neondoll/test/peerfixture"
 )
+
+type recoveryObservationResolver struct {
+	evidence peer.TransportEvidence
+	err      error
+}
+
+func (r recoveryObservationResolver) Resolve(context.Context, externalidentity.PresentedIdentity) (externalidentity.Principal, error) {
+	return externalidentity.Principal{}, r.err
+}
+func (r recoveryObservationResolver) ResolveObservation(context.Context, externalidentity.PresentedIdentity) (externalidentity.Principal, peer.TransportEvidence, error) {
+	return externalidentity.Principal{}, r.evidence, r.err
+}
 
 type principalHandler struct {
 	mu          sync.Mutex
@@ -93,6 +107,39 @@ func TestGatewayIngressResolvesDurablePeerAndPreservesTextRouting(t *testing.T) 
 	bindings, err := sessions.(session.ParticipantService).ListParticipants(context.Background(), sessionID)
 	if err != nil || len(bindings) != 1 || bindings[0].PrincipalID != "owner-zero" {
 		t.Fatalf("participant bindings = %#v, %v", bindings, err)
+	}
+}
+
+func TestRecoveryGatewayIngressTerminallyAcceptsRecordedAuthenticationFailure(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sessions := session.New(store.(session.Store))
+	created, err := sessions.Create(context.Background(), session.CreateRequest{Owner: session.Owner{Kind: session.OwnerGateway, InstanceID: "recovery"}, ExternalConversationRef: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &principalHandler{}
+	router, _ := interaction.NewRouter(sessions, handler)
+	evidence := peer.TransportEvidence{EvidenceID: "observed", GatewayInstance: "recovery", Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: peer.EvidenceMethodGatewayAccount, AuthenticatedAt: time.Now().UTC()}
+	ingress, err := interaction.NewRecoveryGatewayIngress("recovery", recoveryObservationResolver{evidence: evidence, err: externalidentity.ErrUnmapped}, sessions, router)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := events.NewDollMessage("malformed-recovery", "doll", "/recover_dollcard malformed")
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "42"}, &event); err != nil {
+		t.Fatalf("durably observed terminal rejection blocked queue: %v", err)
+	}
+	if !handler.attributed || handler.attribution.EvidenceID != evidence.EvidenceID {
+		t.Fatalf("attribution=%+v", handler.attribution)
+	}
+
+	retryable := errors.New("observation persistence unavailable")
+	ingress, _ = interaction.NewRecoveryGatewayIngress("recovery", recoveryObservationResolver{err: retryable}, sessions, router)
+	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "42"}, &event); !errors.Is(err, retryable) {
+		t.Fatalf("infrastructure failure was terminally accepted: %v", err)
 	}
 }
 

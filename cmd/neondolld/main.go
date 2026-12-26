@@ -317,7 +317,7 @@ func run() int {
 		return 1
 	}
 	if recoveryOnly {
-		return runRecoveryOnly(ctx, cfg, store, coreServices, peerService, log)
+		return runRecoveryOnly(ctx, cfg, store, coreServices, log)
 	}
 	dollState, err := loadProductionDoll(ctx, store, dollID)
 	if err != nil {
@@ -789,7 +789,7 @@ func run() int {
 	return 0
 }
 
-func runRecoveryOnly(ctx context.Context, cfg *config.Config, store persistence.Store, services *runtime.Services, peers *peer.Service, log *logger.Logger) int {
+func runRecoveryOnly(ctx context.Context, cfg *config.Config, store persistence.Store, services *runtime.Services, log *logger.Logger) int {
 	artifactPath := os.Getenv("NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT")
 	if artifactPath == "" {
 		log.Error("recovery-only Gateway requires NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT")
@@ -807,11 +807,7 @@ func runRecoveryOnly(ctx context.Context, cfg *config.Config, store persistence.
 		log.Error("recovery artifact does not match pending migration")
 		return 1
 	}
-	handler, err := interaction.NewRecoveryHandler(peers, artifact)
-	if err != nil {
-		log.Error("recovery handler error", map[string]any{"error": err.Error()})
-		return 1
-	}
+	handler := interaction.NewRecoveryObservationHandler()
 	router, err := services.InteractionRouter(handler)
 	if err != nil {
 		log.Error("recovery router error", map[string]any{"error": err.Error()})
@@ -819,7 +815,7 @@ func runRecoveryOnly(ctx context.Context, cfg *config.Config, store persistence.
 	}
 	host := gateway.NewHost()
 	if err = host.Configure(func(id externalidentity.GatewayInstanceID) (*interaction.GatewayIngress, error) {
-		return services.GatewayIngress(id, router)
+		return services.RecoveryGatewayIngress(id, router)
 	}, func(context.Context) error { return nil }, gateway.WithSessionService(services.Sessions())); err != nil {
 		log.Error("recovery Gateway host error", map[string]any{"error": err.Error()})
 		return 1
