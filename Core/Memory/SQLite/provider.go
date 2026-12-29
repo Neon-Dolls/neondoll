@@ -52,6 +52,8 @@ type Provider struct {
 
 var _ memory.Provider = (*Provider)(nil)
 
+func (p *Provider) DollID() string { return p.dollID }
+
 func Open(config Config) (*Provider, error) {
 	config.Path = strings.TrimSpace(config.Path)
 	config.DollID = strings.TrimSpace(config.DollID)

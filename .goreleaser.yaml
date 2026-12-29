@@ -52,6 +52,20 @@ builds:
     ldflags:
       - -s -w -X github.com/Neon-Dolls/neondoll/pkg/version.Version={{ .Version }}
 
+  - id: neondollcard
+    main: ./cmd/neondollcard
+    binary: neondollcard
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/Neon-Dolls/neondoll/pkg/version.Version={{ .Version }}
+
   - id: printspark
     main: ./cmd/printspark
     binary: printspark
@@ -134,6 +148,7 @@ release:
     |--------|---------|
     | `neondolld` | Main daemon — run this to serve a Doll |
     | `neondoll-client` | CLI client — send messages to a running daemon |
+    | `neondollcard` | Validated DollCard v2 export, restore, status, and offline Primary recovery |
     | `printspark` | Debug tool — print a Doll Card's state |
 
   footer: |

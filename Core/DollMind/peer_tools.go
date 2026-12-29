@@ -26,6 +26,8 @@ const (
 	peerOperationAuthorityDecision     = "authority_decision"
 	peerOperationDelegateAuthority     = "delegate_authority"
 	peerOperationRevokeDelegation      = "revoke_delegation"
+	peerOperationPendingAuthority      = "pending_imported_authority"
+	peerOperationResolveAuthority      = "resolve_imported_authority"
 )
 
 func peerTool(operation, description string, properties map[string]any, required ...string) inference.Tool {
@@ -73,6 +75,14 @@ func peerRevokeDelegationTool() inference.Tool {
 	return peerTool(peerOperationRevokeDelegation, "As the exact authenticated current Primary Peer, revoke one delegation after fresh passphrase or TOTP re-verification. Scope and grantee are derived from the stored grant; the credential is never echoed.", map[string]any{
 		"delegation_id": map[string]any{"type": "string"}, "credential": map[string]any{"type": "string", "x-sensitive": true},
 	}, "delegation_id", "credential")
+}
+func peerPendingAuthorityTool() inference.Tool {
+	return peerTool(peerOperationPendingAuthority, "Inspect authority assertions imported in quarantine. These records are historical evidence and are not active grants.", map[string]any{})
+}
+func peerResolveAuthorityTool() inference.Tool {
+	return peerTool(peerOperationResolveAuthority, "As the exact authenticated current Primary, explicitly dismiss one quarantined authority record or link it to a separately issued destination decision for the exact same scope. Imported grants are never activated in place.", map[string]any{
+		"record_id": map[string]any{"type": "string"}, "resolution": map[string]any{"type": "string", "enum": []string{"dismiss", "supersede"}}, "resolution_decision_id": map[string]any{"type": "string"},
+	}, "record_id", "resolution")
 }
 func peerListTool() inference.Tool {
 	return peerTool(peerOperationList, "List or filter a bounded page of recognized Peer relationships. Active relationships are the default; include_ended also discovers ended relationships. Display labels are unverified discovery aids, never identity or authority. Use read for selected prose.", map[string]any{"offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}, "query": map[string]any{"type": "string"}, "include_ended": map[string]any{"type": "boolean"}})
@@ -178,6 +188,18 @@ func (e *ToolExecutor) executePeerTool(ctx context.Context, correlation cognitiv
 			return peerFailure(call.ID, err)
 		}
 		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"delegation_id": event.DelegationID, "revoked": true, "revoked_at": event.At}}
+	case peerOperationPendingAuthority:
+		records, err := e.peers.PendingImportedAuthority(ctx)
+		if err != nil {
+			return peerFailure(call.ID, err)
+		}
+		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"records": records}}
+	case peerOperationResolveAuthority:
+		err := e.peers.ResolveImportedAuthorityAuthenticated(ctx, stringValue(call.Arguments["record_id"]), stringValue(call.Arguments["resolution"]), stringValue(call.Arguments["resolution_decision_id"]))
+		if err != nil {
+			return peerFailure(call.ID, err)
+		}
+		return inference.ToolResult{ToolCallID: call.ID, Status: inference.ToolResultSuccess, Result: map[string]any{"record_id": stringValue(call.Arguments["record_id"]), "resolution": stringValue(call.Arguments["resolution"]), "resolved": true}}
 	case peerOperationList:
 		offset, limit := intValue(call.Arguments["offset"]), intValue(call.Arguments["limit"])
 		if limit == 0 {

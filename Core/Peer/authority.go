@@ -13,6 +13,8 @@ const (
 	AuthorityManagementDecisionOperation   = "authority_decision"
 	AuthorityManagementDelegateOperation   = "delegate_authority"
 	AuthorityManagementRevocationOperation = "revoke_delegation"
+	AuthorityManagementPendingOperation    = "pending_imported_authority"
+	AuthorityManagementResolveOperation    = "resolve_imported_authority"
 )
 
 var ErrReservedAuthorityManagementScope = errors.New("peer: operation is reserved for authority management")
@@ -59,7 +61,7 @@ func IsReservedAuthorityManagementScope(scope ActionScope) bool {
 		return false
 	}
 	switch strings.TrimSpace(scope.Operation) {
-	case AuthorityManagementDecisionOperation, AuthorityManagementDelegateOperation, AuthorityManagementRevocationOperation:
+	case AuthorityManagementDecisionOperation, AuthorityManagementDelegateOperation, AuthorityManagementRevocationOperation, AuthorityManagementPendingOperation, AuthorityManagementResolveOperation:
 		return true
 	default:
 		return false

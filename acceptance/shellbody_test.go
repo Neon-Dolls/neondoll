@@ -26,7 +26,7 @@ func TestShellBodyDriverFailsWhenExternalParticipantUnavailable(t *testing.T) {
 	if report.Successful() {
 		t.Fatal("unavailable external participant reported success")
 	}
-	for _, result := range report.Scenarios[3:] {
+	for _, result := range report.Scenarios[len(Core5Profile().Scenarios):] {
 		if result.Status != StatusFail {
 			t.Fatalf("external result=%#v", result)
 		}

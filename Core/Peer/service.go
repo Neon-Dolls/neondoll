@@ -123,12 +123,33 @@ func (s *Service) Create(ctx context.Context, identity Identity) error {
 // a stable evidence reference and refreshes only the latest account-level
 // authentication observation; it never changes a Binding or its assurance.
 func (s *Service) ObserveGateway(ctx context.Context, gateway, platform, subject string, at time.Time) (TransportEvidence, error) {
+	return s.observeGateway(ctx, gateway, platform, subject, at, "")
+}
+
+func (s *Service) ObserveRecoveryGateway(ctx context.Context, gateway, platform, subject string, at time.Time, updateID string) error {
+	if strings.TrimSpace(updateID) == "" {
+		return ErrInvalidIdentity
+	}
+	_, err := s.observeGateway(ctx, gateway, platform, subject, at, updateID)
+	return err
+}
+
+func (s *Service) observeGateway(ctx context.Context, gateway, platform, subject string, at time.Time, updateID string) (TransportEvidence, error) {
 	if s == nil || strings.TrimSpace(gateway) == "" || strings.TrimSpace(platform) == "" || strings.TrimSpace(subject) == "" || at.IsZero() {
 		return TransportEvidence{}, ErrInvalidIdentity
 	}
 	at = at.UTC()
 	fresh := at.Add(DefaultAccountEvidenceTTL)
 	evidence := TransportEvidence{EvidenceID: GatewayEvidenceID(gateway, platform, subject), GatewayInstance: strings.TrimSpace(gateway), Transport: "gateway", AccountNamespace: strings.TrimSpace(platform), AccountSubject: strings.TrimSpace(subject), Method: EvidenceMethodGatewayAccount, AuthenticatedAt: at, FreshUntil: &fresh}
+	if updateID != "" {
+		store, ok := s.store.(interface {
+			RecordRecoveryEvidence(context.Context, string, TransportEvidence, string) (TransportEvidence, error)
+		})
+		if !ok {
+			return TransportEvidence{}, ErrInvalidIdentity
+		}
+		return store.RecordRecoveryEvidence(ctx, s.dollID, evidence, updateID)
+	}
 	return s.store.RecordPeerEvidence(ctx, s.dollID, evidence)
 }
 

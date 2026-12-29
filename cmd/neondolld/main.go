@@ -22,6 +22,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/Enrollment"
 	"github.com/Neon-Dolls/neondoll/Core/Extension"
 	"github.com/Neon-Dolls/neondoll/Core/ExternalIdentity"
+	"github.com/Neon-Dolls/neondoll/Core/Gateway"
 	"github.com/Neon-Dolls/neondoll/Core/Inference"
 	"github.com/Neon-Dolls/neondoll/Core/Interaction"
 	"github.com/Neon-Dolls/neondoll/Core/Invitation"
@@ -40,6 +41,7 @@ import (
 	"github.com/Neon-Dolls/neondoll/Core/SessionEvent"
 	"github.com/Neon-Dolls/neondoll/Core/Skill"
 	skilllocal "github.com/Neon-Dolls/neondoll/Core/Skill/Local"
+	"github.com/Neon-Dolls/neondoll/DollCard"
 	"github.com/Neon-Dolls/neondoll/DollLink/WebSocket"
 	"github.com/Neon-Dolls/neondoll/DollState"
 	"github.com/Neon-Dolls/neondoll/pkg/logger"
@@ -261,14 +263,24 @@ func run() int {
 	if dollID == "" {
 		dollID = "default"
 	}
+	recoveryOnly := false
+	if gate, ok := store.(interface {
+		RequireDollOperational(context.Context, string) error
+	}); ok {
+		if gateErr := gate.RequireDollOperational(context.Background(), dollID); gateErr != nil {
+			migration, loadErr := store.(interface {
+				LoadFullDollCardMigration(context.Context, string) (persistence.DollCardMigration, error)
+			}).LoadFullDollCardMigration(context.Background(), dollID)
+			if loadErr != nil || migration.Status != persistence.MigrationAwaitingRecovery {
+				log.Error("Doll migration is not operational", map[string]any{"doll_id": dollID, "error": gateErr.Error()})
+				return 1
+			}
+			recoveryOnly = true
+		}
+	}
 	// Create the base context before reconstructing Doll-scoped identity state.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	dollState, err := loadProductionDoll(ctx, store, dollID)
-	if err != nil {
-		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
-		return 1
-	}
 	peerStore, ok := store.(peer.Store)
 	if !ok {
 		log.Error("store does not implement Peer identity Store")
@@ -302,6 +314,14 @@ func run() int {
 	coreServices, err := runtime.NewServices(ctx, sessionStore, runtime.WithExternalIdentityResolver(externalIdentityResolver), runtime.WithPeerIdentityService(peerService))
 	if err != nil {
 		log.Error("Core runtime services setup error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	if recoveryOnly {
+		return runRecoveryOnly(ctx, cfg, store, coreServices, log)
+	}
+	dollState, err := loadProductionDoll(ctx, store, dollID)
+	if err != nil {
+		log.Error("production Doll state setup error", map[string]any{"doll_id": dollID, "error": err.Error()})
 		return 1
 	}
 	trustedParticipants, ok := coreServices.Sessions().(session.TrustedParticipantService)
@@ -766,5 +786,71 @@ func run() int {
 	}
 
 	log.Info("neondoll stopped")
+	return 0
+}
+
+func runRecoveryOnly(ctx context.Context, cfg *config.Config, store persistence.Store, services *runtime.Services, log *logger.Logger) int {
+	artifactPath := os.Getenv("NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT")
+	if artifactPath == "" {
+		log.Error("recovery-only Gateway requires NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT")
+		return 1
+	}
+	artifact, err := dollcard.ReadMigrationRecoveryArtifact(artifactPath)
+	if err != nil {
+		log.Error("recovery artifact error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	migration, err := store.(interface {
+		LoadFullDollCardMigration(context.Context, string) (persistence.DollCardMigration, error)
+	}).LoadFullDollCardMigration(ctx, artifact.DollID)
+	if err != nil || migration.Status != persistence.MigrationAwaitingRecovery || migration.RestoreID != artifact.ArchiveID || migration.Recovery == nil || migration.Recovery.RecoveryID != artifact.RecoveryID || migration.Recovery.PrimaryPeerID != artifact.PrimaryPeerID {
+		log.Error("recovery artifact does not match pending migration")
+		return 1
+	}
+	handler := interaction.NewRecoveryObservationHandler()
+	router, err := services.InteractionRouter(handler)
+	if err != nil {
+		log.Error("recovery router error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	host := gateway.NewHost()
+	if err = host.Configure(func(id externalidentity.GatewayInstanceID) (*interaction.GatewayIngress, error) {
+		return services.RecoveryGatewayIngress(id, router)
+	}, func(context.Context) error { return nil }, gateway.WithSessionService(services.Sessions())); err != nil {
+		log.Error("recovery Gateway host error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	state := extension.NewFileStateStore(filepath.Join(cfg.Paths.DataDir, "extensions", "state"))
+	wasm, err := extension.NewWASMRuntime(ctx, state, cfg.Paths.SecretsDir)
+	if err != nil {
+		log.Error("recovery Gateway runtime error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	data, err := json.Marshal(cfg.Extensions)
+	var manifests []extension.Manifest
+	if err == nil {
+		err = json.Unmarshal(data, &manifests)
+	}
+	if err != nil {
+		log.Error("recovery Gateway manifest error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	manager, err := extension.NewManager(wasm, host, cfg.Paths.DataDir, manifests, extension.WithContractFilter(extension.ContractGateway))
+	if err == nil {
+		err = manager.LoadEnabled(ctx)
+	}
+	if err != nil {
+		log.Error("recovery Gateway startup error", map[string]any{"error": err.Error()})
+		return 1
+	}
+	defer manager.Shutdown(context.Background())
+	defer host.Shutdown(context.Background())
+	log.Info("Doll awaiting authenticated recovery; recovery-only Gateway active", map[string]any{"doll_id": artifact.DollID})
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case <-ctx.Done():
+	case <-signals:
+	}
 	return 0
 }

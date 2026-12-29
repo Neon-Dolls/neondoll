@@ -43,11 +43,16 @@ type Manager struct {
 	dataRoot, installsRoot string
 	entries                map[string]*installation
 	closing                bool
+	contractFilter         string
 	shutdownDone           chan struct{}
 	shutdownErr            error
 }
 
 type ManagerOption func(*Manager)
+
+func WithContractFilter(contract string) ManagerOption {
+	return func(manager *Manager) { manager.contractFilter = contract }
+}
 
 func WithPackageSourceRegistry(registry *packagesource.Registry) ManagerOption {
 	return func(manager *Manager) { manager.sources = registry }
@@ -77,6 +82,9 @@ func NewManager(runtime *WASMRuntime, host GatewayHost, dataRoot string, configu
 func (m *Manager) add(manifest Manifest) error {
 	if err := manifest.Validate(); err != nil {
 		return err
+	}
+	if m.contractFilter != "" && manifest.Contract != m.contractFilter {
+		return nil
 	}
 	if m.entries[manifest.InstanceID] != nil {
 		return ErrInvalidManifest

@@ -14,6 +14,12 @@ func (s *store) BootstrapPrimary(ctx context.Context, dollID string, identity *p
 		return peer.PrimaryState{}, err
 	}
 	defer w.rollback(context.Background())
+	var migrationStatus string
+	if migrationErr := w.conn.QueryRowContext(ctx, `SELECT status FROM dollcard_full_migrations WHERE doll_id=?`, dollID).Scan(&migrationStatus); migrationErr == nil && migrationStatus != string(MigrationActive) {
+		return peer.PrimaryState{}, peer.ErrStalePrimary
+	} else if migrationErr != nil && migrationErr != sql.ErrNoRows {
+		return peer.PrimaryState{}, migrationErr
+	}
 	var count int
 	if err = w.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM peer_primary_events WHERE doll_id=?`, dollID).Scan(&count); err != nil || count != 0 {
 		if err == nil {

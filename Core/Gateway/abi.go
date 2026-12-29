@@ -103,6 +103,10 @@ type boundIngress struct {
 	responseEmitter ResponseEmitter
 }
 
+func (b *boundIngress) ObservationOnly() bool {
+	return b != nil && b.ingress != nil && b.ingress.ObservationOnly()
+}
+
 // EmitInteractionResponse stages a Core response through the durable Session
 // event transport. The Session was selected by Core for this bound Gateway;
 // adapters cannot supply a trusted Gateway identity through the payload.

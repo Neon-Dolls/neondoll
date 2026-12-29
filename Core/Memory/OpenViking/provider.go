@@ -42,15 +42,15 @@ type Config struct {
 }
 
 type Provider struct {
-	endpoint, apiKey, root string
-	client                 *http.Client
-	maxInline, maxStream   uint64
-	maxReplayKeys          int
-	maxRecallCandidates    uint32
-	timeout                time.Duration
-	mu                     sync.Mutex
-	closeOnce              sync.Once
-	closed                 atomic.Bool
+	endpoint, apiKey, root, dollID string
+	client                         *http.Client
+	maxInline, maxStream           uint64
+	maxReplayKeys                  int
+	maxRecallCandidates            uint32
+	timeout                        time.Duration
+	mu                             sync.Mutex
+	closeOnce                      sync.Once
+	closed                         atomic.Bool
 }
 
 var _ memory.Provider = (*Provider)(nil)
@@ -77,12 +77,15 @@ func Open(cfg Config) (*Provider, error) {
 	}
 	return &Provider{
 		endpoint: cfg.Endpoint, apiKey: cfg.APIKey, client: client,
+		dollID:    cfg.DollID,
 		root:      fmt.Sprintf("viking://user/%s/memories/%s/%s/%s", cfg.UserID, cfg.MemoryType, cfg.Namespace, cfg.DollID),
 		maxInline: cfg.MaxInlineBytes, maxStream: cfg.MaxStreamBytes,
 		maxReplayKeys: cfg.MaxReplayKeys, maxRecallCandidates: cfg.MaxRecallCandidates,
 		timeout: cfg.Timeout,
 	}, nil
 }
+
+func (p *Provider) DollID() string { return p.dollID }
 
 func applyDefaults(cfg *Config) {
 	if cfg.MemoryType == "" {

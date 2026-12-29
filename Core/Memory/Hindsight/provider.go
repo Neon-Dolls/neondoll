@@ -43,17 +43,17 @@ type Config struct {
 }
 
 type Provider struct {
-	endpoint, token, bankID   string
-	client                    *http.Client
-	timeout                   time.Duration
-	maxInline, maxStream      uint64
-	maxRecallTokens, pageSize int
-	maxDocumentMemories       int
-	maxReplayKeys             int
-	maxRecallDocuments        int
-	mu                        sync.Mutex
-	closeOnce                 sync.Once
-	closed                    atomic.Bool
+	endpoint, token, bankID, dollID string
+	client                          *http.Client
+	timeout                         time.Duration
+	maxInline, maxStream            uint64
+	maxRecallTokens, pageSize       int
+	maxDocumentMemories             int
+	maxReplayKeys                   int
+	maxRecallDocuments              int
+	mu                              sync.Mutex
+	closeOnce                       sync.Once
+	closed                          atomic.Bool
 }
 
 var _ memory.Provider = (*Provider)(nil)
@@ -83,12 +83,14 @@ func Open(cfg Config) (*Provider, error) {
 	if client == nil {
 		client = &http.Client{Timeout: cfg.Timeout}
 	}
-	return &Provider{endpoint: cfg.Endpoint, token: cfg.Token, bankID: bankID,
+	return &Provider{endpoint: cfg.Endpoint, token: cfg.Token, bankID: bankID, dollID: cfg.DollID,
 		client: client, timeout: cfg.Timeout, maxInline: cfg.MaxInlineBytes,
 		maxStream: cfg.MaxStreamBytes, maxRecallTokens: cfg.MaxRecallTokens,
 		pageSize: cfg.PageSize, maxDocumentMemories: cfg.MaxDocumentMemories,
 		maxReplayKeys: cfg.MaxReplayKeys, maxRecallDocuments: cfg.MaxRecallDocuments}, nil
 }
+
+func (p *Provider) DollID() string { return p.dollID }
 
 func applyDefaults(cfg *Config) {
 	if cfg.Timeout <= 0 {

@@ -174,6 +174,7 @@ func TestPeerAuthorityV2QuarantineReexportsAndBlocksExactPendingProhibition(t *t
 		Bindings:      []peer.Binding{binding}, Evidence: []peer.TransportEvidence{evidence}, Credentials: []persistence.PortableCredential{{CredentialID: "chain-credential", PeerID: primary, Method: peer.CredentialTOTP, CreatedAt: now}},
 		AuthorityDecisions: []peer.AuthorityDecision{allow, oneTime, prohibit, revoke}, DelegationEvents: []peer.DelegationEvent{grant, delegationRevoke}, ApprovalConsumptions: []peer.ApprovalConsumption{consumption}, AuthorityHighWater: now.Add(2 * time.Hour),
 		LegacyOwner: []dollstate.Provenance{{Kind: "legacy_owner", Source: "v1", Content: "legacy"}}, LegacyAuth: dollstate.Auth{Token: "legacy"},
+		AuthorityResolutions: []persistence.PortableAuthorityResolution{{RecordID: "historical-prohibit", Resolution: "dismiss", ResolvedBy: primary, ResolvedAt: now.Add(90 * time.Minute)}},
 	}
 	archiveA := encodePeerAuthorityArchive(t, dollID, snapshotStore{state})
 	storeB, closeB := freshPeerAuthorityStore(t, dollID)
@@ -219,8 +220,12 @@ func TestPeerAuthorityV2QuarantineReexportsAndBlocksExactPendingProhibition(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(exported.Bindings) != 0 || len(exported.Evidence) != 0 || len(exported.Credentials) != 0 || len(exported.AuthorityDecisions) != 0 || len(exported.DelegationEvents) != 0 || len(exported.ApprovalConsumptions) != 0 || len(exported.Quarantined) != 10 || len(exported.LegacyOwner) != 1 || exported.LegacyAuth.Token != "legacy" {
+	if len(exported.Bindings) != 0 || len(exported.Evidence) != 0 || len(exported.Credentials) != 0 || len(exported.AuthorityDecisions) != 0 || len(exported.DelegationEvents) != 0 || len(exported.ApprovalConsumptions) != 0 || len(exported.Quarantined) != 11 || len(exported.LegacyOwner) != 1 || exported.LegacyAuth.Token != "legacy" {
 		t.Fatalf("A-B-C quarantine loss: %+v", exported)
+	}
+	resolutionRecord := quarantinedRecord(t, exported, "authority_resolution", "historical-prohibit@"+now.Add(90*time.Minute).UTC().Format(time.RFC3339Nano))
+	if len(resolutionRecord.Versions) != 1 {
+		t.Fatalf("resolution provenance versions=%d", len(resolutionRecord.Versions))
 	}
 	evidenceRecord := quarantinedRecord(t, exported, "evidence", evidence.EvidenceID)
 	if len(evidenceRecord.Versions) != 2 {

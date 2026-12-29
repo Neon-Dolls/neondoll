@@ -23,6 +23,39 @@ type pendingAuthorityStore interface {
 	PendingAuthorityVerification(context.Context, string, AuthoritySubject, ActionScope, time.Time) ([]string, error)
 }
 
+type importedAuthorityResolutionStore interface {
+	ListPendingImportedAuthority(context.Context, string) ([]AuthorityDecision, error)
+	ResolvePendingImportedAuthority(context.Context, string, string, string, string, string, InteractionAttributionSnapshot, time.Time) error
+}
+
+func (s *Service) PendingImportedAuthority(ctx context.Context) ([]AuthorityDecision, error) {
+	store, ok := s.store.(importedAuthorityResolutionStore)
+	if s == nil || !ok {
+		return nil, ErrInvalidDecision
+	}
+	return store.ListPendingImportedAuthority(ctx, s.dollID)
+}
+
+// ResolveImportedAuthorityAuthenticated records an explicit destination trust
+// decision. "dismiss" leaves no active decision; "supersede" requires the
+// authenticated Primary to have already issued a destination decision for the
+// exact imported scope. Imported grants are never activated in place.
+func (s *Service) ResolveImportedAuthorityAuthenticated(ctx context.Context, recordID, resolution, resolutionDecisionID string) error {
+	store, ok := s.store.(importedAuthorityResolutionStore)
+	if s == nil || !ok {
+		return ErrInvalidDecision
+	}
+	actor, err := s.authenticatedCredentialActor(ctx)
+	if err != nil {
+		return err
+	}
+	state, err := s.Primary(ctx)
+	if err != nil || state.PeerID == "" || state.PeerID != actor.PeerID {
+		return ErrInsufficientAssurance
+	}
+	return store.ResolvePendingImportedAuthority(ctx, s.dollID, strings.TrimSpace(recordID), strings.TrimSpace(resolution), strings.TrimSpace(resolutionDecisionID), state.LastEventID, actor, s.clock().UTC())
+}
+
 func PermissionReusableDecisionID(requestID string) string {
 	return "permission-reusable:" + strings.TrimSpace(requestID)
 }

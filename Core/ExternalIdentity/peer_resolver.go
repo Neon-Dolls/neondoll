@@ -56,6 +56,20 @@ func (r *PeerResolver) Resolve(ctx context.Context, presented PresentedIdentity)
 	return principal, err
 }
 
+func (r *PeerResolver) ObserveRecovery(ctx context.Context, identity Identity, updateID string) error {
+	valid, err := validatedIdentity(identity)
+	if err != nil {
+		return err
+	}
+	observer, ok := r.peers.(interface {
+		ObserveRecoveryGateway(context.Context, string, string, string, time.Time, string) error
+	})
+	if !ok {
+		return errors.New("external identity: recovery observation unavailable")
+	}
+	return observer.ObserveRecoveryGateway(ctx, string(valid.GatewayInstanceID), valid.Platform, valid.SubjectID, r.clock(), updateID)
+}
+
 func (r *PeerResolver) ResolveObservation(ctx context.Context, presented PresentedIdentity) (Principal, peer.TransportEvidence, error) {
 	identity, err := validatedIdentity(presented.Identity)
 	if err != nil {

@@ -196,6 +196,17 @@ func (s *store) RevokePeerBinding(ctx context.Context, dollID, bindingID string,
 }
 
 func (s *store) RecordPeerEvidence(ctx context.Context, dollID string, evidence peer.TransportEvidence) (peer.TransportEvidence, error) {
+	return s.recordPeerEvidence(ctx, dollID, evidence, "")
+}
+
+func (s *store) RecordRecoveryEvidence(ctx context.Context, dollID string, evidence peer.TransportEvidence, updateID string) (peer.TransportEvidence, error) {
+	if updateID == "" {
+		return peer.TransportEvidence{}, peer.ErrInvalidIdentity
+	}
+	return s.recordPeerEvidence(ctx, dollID, evidence, updateID)
+}
+
+func (s *store) recordPeerEvidence(ctx context.Context, dollID string, evidence peer.TransportEvidence, updateID string) (peer.TransportEvidence, error) {
 	data, err := json.Marshal(evidence)
 	if err != nil {
 		return peer.TransportEvidence{}, err
@@ -205,6 +216,18 @@ func (s *store) RecordPeerEvidence(ctx context.Context, dollID string, evidence 
 		return peer.TransportEvidence{}, err
 	}
 	defer tx.Rollback()
+	if updateID != "" {
+		result, err := tx.ExecContext(ctx, `INSERT INTO dollcard_recovery_updates(doll_id,gateway,update_id,evidence_id)
+			SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM dollcard_full_migrations WHERE doll_id=? AND status=?)
+			ON CONFLICT(doll_id,gateway,update_id) DO NOTHING`, dollID, evidence.GatewayInstance, updateID, evidence.EvidenceID, dollID, MigrationAwaitingRecovery)
+		if err != nil {
+			return peer.TransportEvidence{}, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count == 0 {
+			return peer.TransportEvidence{}, err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO peer_evidence(doll_id,evidence_id,evidence_json) VALUES(?,?,?)`, dollID, evidence.EvidenceID, data)
 	if err != nil {
 		return peer.TransportEvidence{}, err
