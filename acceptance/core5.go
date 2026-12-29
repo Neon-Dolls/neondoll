@@ -241,18 +241,45 @@ func runDollCardFullMigration(ctx context.Context) error {
 	if !startupTimedOut || !bytes.Contains(output, []byte("recovery-only Gateway active")) {
 		return fmt.Errorf("daemon did not enter recovery-only mode: %v: %s", commandErr, output)
 	}
-	destinationEvidenceID := peer.GatewayEvidenceID("destination-migration-gateway", "acceptance", "9")
-	observedStore, openErr := persistence.NewStore(destinationPath)
-	if openErr != nil {
-		return openErr
+	discover := func() (peer.TransportEvidence, error) {
+		output, err := acceptanceCommand(ctx, repository, nil, cardBinary, "recovery-evidence", "-config", destinationConfigPath)
+		var observations []peer.TransportEvidence
+		if err != nil || json.Unmarshal(output, &observations) != nil || len(observations) != 1 {
+			return peer.TransportEvidence{}, fmt.Errorf("discover recovery evidence: %v: %s", err, output)
+		}
+		observation := observations[0]
+		if observation.EvidenceID == "" || observation.GatewayInstance != "destination-migration-gateway" ||
+			observation.AccountNamespace != "acceptance" || observation.AccountSubject != "9" || observation.FreshUntil == nil {
+			return peer.TransportEvidence{}, errors.New("unexpected recovery evidence account")
+		}
+		return observation, nil
 	}
-	firstObservation, loadErr := observedStore.(peer.Store).LoadPeerEvidence(ctx, dollID, destinationEvidenceID)
-	_ = observedStore.Close()
-	if loadErr != nil {
-		return fmt.Errorf("production recovery observation: %w", loadErr)
+	firstObservation, err := discover()
+	if err != nil {
+		return err
 	}
-	// Restart while the guest may replay its last update. The durable accepted
-	// marker must acknowledge it without reprocessing or refreshing evidence.
+	destinationEvidenceID := firstObservation.EvidenceID
+	// Recreate the disk state immediately after the observation committed but
+	// before the adapter wrote its accepted marker or removed the pending item.
+	stateRoot := filepath.Join(root, "destination", "extensions", "state")
+	statePath := filepath.Join(stateRoot, "destination-migration-gateway.json")
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		return err
+	}
+	var durableState map[string][]byte
+	if err = json.Unmarshal(rawState, &durableState); err != nil {
+		return err
+	}
+	delete(durableState, "gateway/inbound-accepted/1")
+	durableState["gateway/pending-inbound"] = []byte(`[{"v":0,"type":"outgoing","payload":{"event_type":"message.incoming","update_id":1,"chat_id":7,"sender_id":9}}]`)
+	interruptedState, err := json.Marshal(durableState)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(statePath, interruptedState, 0o600); err != nil {
+		return err
+	}
 	restartCtx, cancelRestart := context.WithTimeout(ctx, 2*time.Second)
 	restartOutput, restartErr := acceptanceCommand(restartCtx, filepath.Dir(destinationConfigPath), []string{"NEONDOLL_DOLLCARD_RECOVERY_ARTIFACT=" + artifactPath}, daemonBinary)
 	restartTimedOut := errors.Is(restartCtx.Err(), context.DeadlineExceeded)
@@ -260,16 +287,11 @@ func runDollCardFullMigration(ctx context.Context) error {
 	if !restartTimedOut || !bytes.Contains(restartOutput, []byte("recovery-only Gateway active")) {
 		return fmt.Errorf("recovery restart failed: %v: %s", restartErr, restartOutput)
 	}
-	observedStore, openErr = persistence.NewStore(destinationPath)
-	if openErr != nil {
-		return openErr
-	}
-	secondObservation, loadErr := observedStore.(peer.Store).LoadPeerEvidence(ctx, dollID, destinationEvidenceID)
-	_ = observedStore.Close()
-	if loadErr != nil || !secondObservation.AuthenticatedAt.Equal(firstObservation.AuthenticatedAt) {
+	secondObservation, loadErr := discover()
+	if loadErr != nil || !secondObservation.AuthenticatedAt.Equal(firstObservation.AuthenticatedAt) ||
+		!secondObservation.FreshUntil.Equal(*firstObservation.FreshUntil) {
 		return fmt.Errorf("replayed recovery observation changed: first=%+v second=%+v err=%v", firstObservation, secondObservation, loadErr)
 	}
-	stateRoot := filepath.Join(root, "destination", "extensions", "state")
 	gatewayState := extension.NewFileStateStore(stateRoot)
 	if _, acceptedErr := gatewayState.Get(ctx, "destination-migration-gateway", "gateway/inbound-accepted/1"); acceptedErr != nil {
 		return fmt.Errorf("ordinary recovery-mode message was not terminally acknowledged: %w", acceptedErr)

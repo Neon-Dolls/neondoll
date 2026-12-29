@@ -22,6 +22,10 @@ type recoveryObservationResolver struct {
 	err      error
 }
 
+func (r recoveryObservationResolver) ObserveRecovery(context.Context, externalidentity.Identity, string) error {
+	return r.err
+}
+
 func (r recoveryObservationResolver) Resolve(context.Context, externalidentity.PresentedIdentity) (externalidentity.Principal, error) {
 	return externalidentity.Principal{}, r.err
 }
@@ -124,7 +128,7 @@ func TestRecoveryGatewayIngressTerminallyAcceptsRecordedAuthenticationFailure(t 
 	handler := &principalHandler{}
 	router, _ := interaction.NewRouter(sessions, handler)
 	evidence := peer.TransportEvidence{EvidenceID: "observed", GatewayInstance: "recovery", Transport: "gateway", AccountNamespace: "telegram", AccountSubject: "42", Method: peer.EvidenceMethodGatewayAccount, AuthenticatedAt: time.Now().UTC()}
-	ingress, err := interaction.NewRecoveryGatewayIngress("recovery", recoveryObservationResolver{evidence: evidence, err: externalidentity.ErrUnmapped}, sessions, router)
+	ingress, err := interaction.NewRecoveryGatewayIngress("recovery", recoveryObservationResolver{evidence: evidence, err: externalidentity.ErrInvalidIdentity}, sessions, router)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +136,8 @@ func TestRecoveryGatewayIngressTerminallyAcceptsRecordedAuthenticationFailure(t 
 	if _, err = ingress.HandleVerifiedInteraction(context.Background(), created.ID, interaction.VerifiedExternalSender{Platform: "telegram", SubjectID: "42"}, &event); err != nil {
 		t.Fatalf("durably observed terminal rejection blocked queue: %v", err)
 	}
-	if !handler.attributed || handler.attribution.EvidenceID != evidence.EvidenceID {
-		t.Fatalf("attribution=%+v", handler.attribution)
+	if handler.attributed || handler.text != "" {
+		t.Fatal("recovery message entered the Interaction handler")
 	}
 
 	retryable := errors.New("observation persistence unavailable")

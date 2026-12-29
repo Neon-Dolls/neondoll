@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	config "github.com/Neon-Dolls/neondoll/Core/Config"
 	memoryruntime "github.com/Neon-Dolls/neondoll/Core/Memory/Runtime"
@@ -27,7 +28,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: neondollcard export|restore|recover|status [flags]")
+		return errors.New("usage: neondollcard export|restore|recovery-evidence|recover|status [flags]")
 	}
 	command := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	configPath := command.String("config", "config.json", "Core configuration")
@@ -49,7 +50,15 @@ func run(ctx context.Context, args []string) error {
 	if dollID == "" {
 		dollID = "default"
 	}
-	storeRaw, err := persistence.NewStore(filepath.Join(cfg.Paths.DataDir, "neondoll.db"))
+	dbPath := filepath.Join(cfg.Paths.DataDir, "neondoll.db")
+	if args[0] == "recovery-evidence" {
+		evidence, err := persistence.ListFreshRecoveryEvidence(ctx, dbPath, dollID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		return writeJSON(evidence)
+	}
+	storeRaw, err := persistence.NewStore(dbPath)
 	if err != nil {
 		return err
 	}
@@ -165,7 +174,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return writeJSON(report)
 	default:
-		return errors.New("usage: neondollcard export|restore|recover|status [flags]")
+		return errors.New("usage: neondollcard export|restore|recovery-evidence|recover|status [flags]")
 	}
 }
 

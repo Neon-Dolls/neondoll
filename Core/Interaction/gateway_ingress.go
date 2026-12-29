@@ -40,9 +40,8 @@ type GatewayIngress struct {
 }
 
 // NewRecoveryGatewayIngress records trusted Gateway observations but never
-// routes content into cognition. Once an observation was durably recorded,
-// an unmapped or invalid association is terminal for that inbound message;
-// resolver/storage failures remain retryable infrastructure failures.
+// routes content into cognition. Invalid identity input is terminal.
+// Storage failures remain retryable.
 func NewRecoveryGatewayIngress(gateway externalidentity.GatewayInstanceID, resolver externalidentity.Resolver, participants session.ParticipantService, router SessionRouter) (*GatewayIngress, error) {
 	ingress, err := NewGatewayIngress(gateway, resolver, participants, router)
 	if err == nil {
@@ -125,6 +124,19 @@ func (i *GatewayIngress) HandleVerifiedInteraction(ctx context.Context, sessionI
 	presented := externalidentity.PresentedIdentity{
 		Identity: externalidentity.Identity{GatewayInstanceID: i.gateway, Platform: sender.Platform, SubjectID: sender.SubjectID},
 		Claims:   sender.Claims,
+	}
+	if i.recoveryOnly {
+		observer, ok := i.resolver.(interface {
+			ObserveRecovery(context.Context, externalidentity.Identity, string) error
+		})
+		if !ok {
+			return nil, ErrInvalidRoute
+		}
+		err := observer.ObserveRecovery(ctx, presented.Identity, event.ID)
+		if errors.Is(err, peer.ErrInvalidIdentity) || errors.Is(err, externalidentity.ErrInvalidIdentity) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	principal, evidence, err := resolveObservation(ctx, i.resolver, presented)
 	attribution := peer.NewInteractionAttribution(evidence)

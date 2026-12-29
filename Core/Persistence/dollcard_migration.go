@@ -6,10 +6,51 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"time"
 
 	peer "github.com/Neon-Dolls/neondoll/Core/Peer"
 )
+
+// ListFreshRecoveryEvidence reads only observations recorded during recovery.
+func ListFreshRecoveryEvidence(ctx context.Context, path, dollID string, now time.Time) ([]peer.TransportEvidence, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT e.evidence_json FROM peer_evidence e
+		JOIN dollcard_full_migrations m ON m.doll_id=e.doll_id
+		WHERE e.doll_id=? AND m.status=? AND EXISTS (
+			SELECT 1 FROM dollcard_recovery_updates u WHERE u.doll_id=e.doll_id AND u.evidence_id=e.evidence_id)
+		ORDER BY e.evidence_id`, dollID, MigrationAwaitingRecovery)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []peer.TransportEvidence{}
+	for rows.Next() {
+		var data []byte
+		var evidence peer.TransportEvidence
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &evidence); err != nil {
+			return nil, err
+		}
+		if evidence.Method == peer.EvidenceMethodGatewayAccount && !evidence.AuthenticatedAt.After(now) &&
+			evidence.FreshUntil != nil && evidence.FreshUntil.After(now) {
+			result = append(result, evidence)
+		}
+	}
+	return result, rows.Err()
+}
 
 type DollCardMigrationStatus string
 

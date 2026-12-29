@@ -75,6 +75,14 @@ Recovery proofs and replacement credentials never traverse this queue. They are
 supplied locally to `neondollcard recover` together with the resulting evidence
 ID. The recovery daemon constructs no cognition, ToolExecutor, Body runtime,
 permission replay, autonomous scheduler, normal chat, or Primary bootstrap.
+
+Run `neondollcard recovery-evidence -config config.json` on the destination
+to list fresh observations. The command opens SQLite read-only and shows
+the evidence ID, Gateway instance, platform (account namespace), account
+subject and expiry. Check those coordinates and pass the intended ID with
+`neondollcard recover -evidence-id`. Core commits each recovery update ID
+with its observation, so retrying the update after an interrupted Gateway
+acknowledgement leaves both its authentication time and expiry unchanged.
 Those facilities remain unavailable until the migration is `active`. An interruption leaves the
 destination blocked after restart; replaying the identical archive resumes its
 remaining stages. A conflicting archive is rejected. Pending Intentions are
